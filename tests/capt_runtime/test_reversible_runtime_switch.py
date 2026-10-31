@@ -32,6 +32,35 @@ def test_reversible_runtime_switch_keeps_previous(tmp_path):
     assert (backup/"CAPT_SOURCE_HEAD").read_text()==OLD
     assert not candidate.exists()
 
+def test_relocated_virtualenv_console_entrypoint_uses_active_python(tmp_path):
+    active = _venv(tmp_path / "runtime-venv", OLD)
+    candidate = _venv(tmp_path / "candidates" / "candidate", NEW)
+    launcher = candidate / "bin" / "capt"
+    launcher.write_text("#!" + str(candidate / "bin" / "python") + "\nprint('ok')\n")
+    backup = SWITCH(active, candidate, tmp_path / "backups", NEW,
+        lambda: _gate(tmp_path), lambda: _post(tmp_path), lambda: True)
+    assert (active / "bin" / "capt").read_text().startswith(
+        "#!" + str(active / "bin" / "python") + "\n"
+    )
+    assert (backup / "CAPT_SOURCE_HEAD").read_text() == OLD
+
+
+def test_relocation_is_reversed_when_postcheck_fails(tmp_path):
+    active = _venv(tmp_path / "runtime-venv", OLD)
+    candidate = _venv(tmp_path / "candidates" / "candidate", NEW)
+    launcher = candidate / "bin" / "capt"
+    launcher.write_text("#!" + str(candidate / "bin" / "python") + "\nprint('ok')\n")
+    with pytest.raises(RuntimeError, match="failed after entrypoint relocation"):
+        SWITCH(active, candidate, tmp_path / "backups", NEW,
+            lambda: _gate(tmp_path),
+            lambda: (_ for _ in ()).throw(RuntimeError("failed after entrypoint relocation")),
+            lambda: True)
+    assert launcher.read_text().startswith(
+        "#!" + str(candidate / "bin" / "python") + "\n"
+    )
+    assert (active / "CAPT_SOURCE_HEAD").read_text() == OLD
+
+
 def test_postcheck_failure_rolls_back_without_deleting_candidate(tmp_path):
     active=_venv(tmp_path/"runtime-venv",OLD)
     candidate=_venv(tmp_path/"candidates"/"candidate",NEW)
