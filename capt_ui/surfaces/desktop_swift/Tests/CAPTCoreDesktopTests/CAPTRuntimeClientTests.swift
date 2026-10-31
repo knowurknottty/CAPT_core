@@ -82,6 +82,26 @@ final class CAPTRuntimeClientTests: XCTestCase {
         ))
     }
 
+    func testDurablePIResponseHasSeparateBoundedDeadline() {
+        XCTAssertEqual(CAPTRuntimeClient.socketIODeadlineSeconds, 8)
+        XCTAssertEqual(
+            CAPTRuntimeClient.responseDeadlineSeconds(forCommand: "compile_prompt_proposal"),
+            CAPTRuntimeClient.piCommandResponseDeadlineSeconds
+        )
+        XCTAssertGreaterThan(
+            CAPTRuntimeClient.piCommandResponseDeadlineSeconds,
+            CAPTRuntimeClient.socketIODeadlineSeconds
+        )
+        XCTAssertEqual(
+            CAPTRuntimeClient.responseDeadlineSeconds(forCommand: "run_approved_hermes_inspection"),
+            CAPTRuntimeClient.approvedRunResponseDeadlineSeconds
+        )
+        XCTAssertEqual(
+            CAPTRuntimeClient.responseDeadlineSeconds(forCommand: "request_prompt_proposal_approval"),
+            CAPTRuntimeClient.socketIODeadlineSeconds
+        )
+    }
+
     func testSocketIOTimeoutAppliesToSendAndReceive() throws {
         var pair: [Int32] = [-1, -1]
         XCTAssertEqual(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
