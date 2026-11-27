@@ -30,6 +30,7 @@ sys.path.insert(0, str(REPO))
 
 from desktop.desktop_runtime_client import (
     RuntimeClient,
+    _annotate_approval,
     project_mission_view,
     project_approval_queue,
     project_authoritative_state,
@@ -148,13 +149,31 @@ class DesktopApp:
         return self.client.verification()
 
     def get_approval_detail(self, request_id: str) -> Optional[dict]:
-        for a in getattr(self, "m1_approvals", []):
+        return self._lookup_approval_row(request_id)
+
+    def _lookup_approval_row(self, request_id: str) -> Optional[dict]:
+        """Find one approval row by requestId, annotated.
+
+        Searches the annotated queue first, then the raw authoritative
+        state (fallback: expired-awaiting rows are absent from the queue
+        but present in raw state). Raw fallback rows are annotated on the
+        fly, so the caller always sees the derived actionability fields.
+        Getattr-safe: m1_state/m1_approvals may not exist yet on an
+        unconnected app.
+        """
+        for a in getattr(self, "m1_approvals", []) or []:
             if a.get("requestId") == request_id:
                 return a
-        for a in self.m1_state.get("approvals", []):
+        for a in (getattr(self, "m1_state", {}) or {}).get("approvals", []) or []:
             if a.get("requestId") == request_id:
-                return a
+                return _annotate_approval(a)
         return None
+
+    def is_actionable(self, request_id: str) -> bool:
+        """True only when the row is PROVEN actionable (unexpired
+        requested/approved). Unknown rows and unknown ids are False."""
+        row = self._lookup_approval_row(request_id)
+        return bool(row and row.get("actionable"))
 
     # -- GUI handler logic (shared by the visible Tk GUI and the live driver) -
 
@@ -192,6 +211,24 @@ class DesktopApp:
         return self.create_mission(payload)
 
     def gui_decide(self, request_id: str, decision: str, note: Optional[str] = None) -> dict:
+        # Fail-closed guard (BM-C014 coupled fix): never decide a row that
+        # is not PROVEN actionable. Terminal, expired, and unknown-expiry
+        # rows are refused here, before the command layer is reached.
+        row = self._lookup_approval_row(request_id)
+        if row is None:
+            # Lazy refresh: the queue may be stale. If the refresh fails
+            # (not connected), fall through to the runtime layer, which
+            # reports the connection error itself.
+            try:
+                self.refresh_m1()
+            except Exception:  # noqa: BLE001
+                pass
+            row = self._lookup_approval_row(request_id)
+        if row is not None and not row.get("actionable"):
+            raise ValueError(
+                "approval %s is not actionable (state=%s, expired=%s); "
+                "refusing %s" % (request_id, row.get("state"), row.get("expired"), decision)
+            )
         return self.submit_approval_decision(request_id, decision, note)
 
     def gui_cancel(self, kind: str, target_id: str, reason: str = "operator stop") -> dict:
@@ -335,10 +372,11 @@ def render_m1_text(app: Any) -> str:
     out.append("")
     out.append("--- [AUTHORITATIVE] Approval Requests (%d) ---" % len(approvals))
     for a in approvals:
-        out.append("  requestId=%s missionId=%s taskId=%s capability=%s op=%s scope=%s risk=%s state=%s" % (
+        out.append("  requestId=%s missionId=%s taskId=%s capability=%s op=%s scope=%s risk=%s state=%s actionable=%s expired=%s" % (
             a.get("requestId"), a.get("missionId"), a.get("taskId"),
             a.get("requestedCapability"), a.get("operation"), a.get("scope"),
-            a.get("riskClassification"), a.get("state")))
+            a.get("riskClassification"), a.get("state"),
+            a.get("actionable"), a.get("expired")))
     out.append("")
     out.append("--- [AUTHORITATIVE] DriverRuns (%d) ---" % len(st.get("driverRuns", [])))
     for r in st.get("driverRuns", []):
@@ -471,10 +509,11 @@ def run_gui_m1(sock_path: str, token_file: str) -> int:
         app.refresh_m1()
         lines = [trust_tag("authoritative") + " APPROVAL QUEUE"]
         for a in app.m1_approvals:
-            lines.append("  requestId=%s missionId=%s taskId=%s cap=%s op=%s scope=%s risk=%s state=%s expires=%s" % (
+            lines.append("  requestId=%s missionId=%s taskId=%s cap=%s op=%s scope=%s risk=%s state=%s expires=%s actionable=%s expired=%s" % (
                 a.get("requestId"), a.get("missionId"), a.get("taskId"),
                 a.get("requestedCapability"), a.get("operation"), a.get("scope"),
-                a.get("riskClassification"), a.get("state"), a.get("expiresAt")))
+                a.get("riskClassification"), a.get("state"), a.get("expiresAt"),
+                a.get("actionable"), a.get("expired")))
         appr_detail.delete("1.0", "end")
         appr_detail.insert("1.0", "\n".join(lines))
 
@@ -487,15 +526,23 @@ def run_gui_m1(sock_path: str, token_file: str) -> int:
             return
         lines = [trust_tag("authoritative") + " APPROVAL REQUEST DETAIL"]
         for k in ("requestId", "missionId", "taskId", "requestedCapability", "operation",
-                  "resource", "scope", "riskClassification", "policyReason", "expiresAt", "state"):
+                  "resource", "scope", "riskClassification", "policyReason", "expiresAt", "state",
+                  "actionable", "expired", "derivedStale"):
             lines.append("  %s: %s" % (k, sanitize_for_display(str(det.get(k)))))
         # Stale-state feedback: if expired, warn.
         if det.get("state") == "expired":
             lines.append(trust_tag("policy") + " STALE: request expired; approval refused")
+        if not det.get("actionable"):
+            lines.append(trust_tag("policy") + " NOT ACTIONABLE: this row cannot be decided from this surface")
         appr_detail.insert("1.0", "\n".join(lines))
 
     def do_approve():
-        r = app.gui_decide(appr_req.get().strip(), "approve", appr_note.get().strip())
+        try:
+            r = app.gui_decide(appr_req.get().strip(), "approve", appr_note.get().strip())
+        except ValueError as exc:
+            appr_detail.delete("1.0", "end")
+            appr_detail.insert("1.0", trust_tag("policy") + " REFUSED: %s" % sanitize_for_display(str(exc)))
+            return
         appr_detail.delete("1.0", "end")
         appr_detail.insert("1.0", trust_tag("authoritative") + " DECISION RECEIPT\n" + _fmt(r))
         do_refresh_appr()
@@ -507,9 +554,20 @@ def run_gui_m1(sock_path: str, token_file: str) -> int:
         do_refresh_appr()
 
     ttk.Button(appr_btns, text="Detail", command=do_appr_detail).pack(side="left")
-    ttk.Button(appr_btns, text="Approve", command=do_approve).pack(side="left")
+    btn_approve = ttk.Button(appr_btns, text="Approve", command=do_approve)
+    btn_approve.pack(side="left")
     ttk.Button(appr_btns, text="Deny", command=do_deny).pack(side="left")
     ttk.Button(appr_btns, text="Refresh", command=do_refresh_appr).pack(side="left")
+
+    def _sync_approve_state(*_args):
+        # The Approve button follows the entered requestId: disabled
+        # unless that row is PROVEN actionable (BM-C014 coupled fix).
+        btn_approve.configure(
+            state="normal" if app.is_actionable(appr_req.get().strip()) else "disabled"
+        )
+
+    appr_req.bind("<KeyRelease>", _sync_approve_state)
+    _sync_approve_state()
 
     # ---- Tab 3: DriverRun & Cancellation ---------------------------------
     f_cancel = ttk.Frame(notebook)

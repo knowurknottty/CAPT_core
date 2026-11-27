@@ -87,6 +87,8 @@ class ApproxRequest:
     risk: str
     state: str
     policy_reason: str = ""
+    actionable: bool = False
+    expired: Optional[bool] = None
 
 
 @dataclass

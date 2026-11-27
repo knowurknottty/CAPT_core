@@ -857,8 +857,13 @@ class RuntimeQueryService:
                     "expiresInSeconds": None, "expiryUnparseable": True}
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
-        delta = int((when - datetime.now(timezone.utc)).total_seconds())
-        return {"expiresAt": expires_at, "expired": delta <= 0,
+        # Compare the RAW delta first: int() truncation turns a future
+        # expiry <1s (0 < delta < 1) into 0, and 0 <= 0 reads as expired.
+        # expiresInSeconds stays int-truncated for display; the boolean
+        # is decided by the untruncated delta.
+        raw_delta = (when - datetime.now(timezone.utc)).total_seconds()
+        delta = int(raw_delta)
+        return {"expiresAt": expires_at, "expired": raw_delta <= 0,
                 "expiresInSeconds": delta}
 
     def bots(self, request: Dict[str, Any]) -> Dict[str, Any]:
