@@ -126,6 +126,26 @@ def test_stdio_client_propagates_state_root_and_lists_and_calls_tools(tmp_path):
         client.close()
 
 
+def test_stdio_client_does_not_inherit_undeclared_parent_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAPT_AUDIT_MARKER", "parent-secret-value")
+    server = tmp_path / "server.py"
+    server.write_text(
+        """import json, os, sys\nfor line in sys.stdin:\n    req=json.loads(line)\n    method=req.get("method")\n    if method=="notifications/initialized":\n        continue\n    if method=="initialize":\n        result={"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"capt-test","version":"1"},"seenMarker":os.environ.get("CAPT_AUDIT_MARKER"),"seenStateDir":os.environ.get("CAPT_STATE_DIR"),"seenPath":os.environ.get("PATH")}\n    elif method=="tools/list":\n        result={"tools":[]}\n    else:\n        result={}\n    print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":result}), flush=True)\n"""
+    )
+    client = MCPStdioClient(
+        [sys.executable, str(server)],
+        environment={"CAPT_STATE_DIR": str(tmp_path / "edition")},
+        timeout=2,
+    )
+    try:
+        initialized = client.initialize()
+        assert initialized["seenMarker"] is None
+        assert initialized["seenStateDir"] == str(tmp_path / "edition")
+        assert initialized["seenPath"]
+    finally:
+        client.close()
+
+
 from capt_runtime.mcp import MCPToolAdapter, mcp_tool_descriptor
 
 
