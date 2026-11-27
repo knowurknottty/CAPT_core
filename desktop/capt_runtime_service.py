@@ -924,8 +924,9 @@ class RuntimeQueryService:
             if mission_id and agg.get("missionId") != mission_id:
                 continue
             expiration = self._derive_expiry(agg.get("expiresAt"))
-            awaiting_decision = state == "requested"
-            awaiting_consumption = state == "approved"
+            expired = bool(expiration["expired"])
+            awaiting_decision = state == "requested" and not expired
+            awaiting_consumption = state == "approved" and not expired
             entries.append({
                 "requestId": agg.get("requestId"),
                 "missionId": agg.get("missionId"),
@@ -946,8 +947,8 @@ class RuntimeQueryService:
                 **expiration,
                 "awaitingDecision": awaiting_decision,        # derived
                 "awaitingConsumption": awaiting_consumption,  # derived
-                # Stale: the runtime still says approved but the window passed.
-                "derivedStale": bool(awaiting_consumption and expiration["expired"]),
+                # Stale: the window passed, whatever the stored state says.
+                "derivedStale": bool(expired and state in ("requested", "approved")),
             })
             if actionable_only and not (awaiting_decision or awaiting_consumption):
                 entries.pop()
