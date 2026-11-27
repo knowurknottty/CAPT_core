@@ -13,6 +13,7 @@ acceptance harness and by the Tk GUI view.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 import socket
 import time
 import uuid
@@ -250,15 +251,42 @@ def _extract_evidence(mission_events: List[Dict[str, Any]]) -> List[Dict[str, An
 # --------------------------------------------------------------------------
 
 def project_approval_queue(client: RuntimeClient) -> List[Dict[str, Any]]:
-    """Return all HumanApprovalRequest states from authoritative runtime data."""
+    """Return HumanApprovalRequest states from authoritative runtime data.
+
+    Actionable queue: stored requested/approved entries whose window has
+    passed are excluded (derived expiry, same semantics as
+    RuntimeService._derive_expiry). CAPT never drives the ``expired``
+    transition (HumanApprovalAggregate.mark_expired has no caller), so
+    without this filter a past-due approval still reads ``requested`` in
+    stored state and would sit in the operator's queue as if awaiting a
+    decision. Expired entries are stale, not pending. Entries with no (or
+    unparseable) expiresAt are kept: a malformed timestamp must never hide
+    an approval.
+    """
     out = []
     for agg in client.list_aggregates():
         if agg["kind"] != "human_approval":
             continue
         st = client.get_state(agg["streamId"])
-        if st:
+        if st and not _is_expired_awaiting(st):
             out.append(st)
     return out
+
+
+def _is_expired_awaiting(state: Dict[str, Any]) -> bool:
+    """True when a stored requested/approved approval's window has passed."""
+    if state.get("state") not in ("requested", "approved"):
+        return False
+    expires_at = state.get("expiresAt")
+    if not expires_at:
+        return False
+    try:
+        when = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return (when - datetime.now(timezone.utc)).total_seconds() <= 0
 
 
 def project_cancellation_state(client: RuntimeClient, target_id: str, kind: str) -> Optional[Dict[str, Any]]:
