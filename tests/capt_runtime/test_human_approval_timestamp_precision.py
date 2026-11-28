@@ -17,7 +17,7 @@ from capt_runtime.aggregates.human_approval import (
     HumanApprovalAggregate, approval_expired, timestamp_after)
 from capt_runtime.approved_capability_authority import (
     issue_approved_capability_authority)
-from capt_runtime.errors import AuthorityViolation
+from capt_runtime.errors import AuthorityViolation, ContractViolation
 from capt_runtime.services import RuntimeService
 from capt_runtime.store import EventStore
 from capt_runtime.timestamps import parse_rfc3339_nanos
@@ -363,3 +363,89 @@ def test_authority_issued_100ns_past_expiry_refused():
 def test_authority_issued_100ns_before_expiry_allowed():
     auth = _authority(GRANT_EXP, "2026-09-29T03:00:00Z", "a2")
     assert auth.request_id == _intent(GRANT_EXP)["requestId"]
+
+
+# ---- malformed-offset regression tests (Syn mesh 02:33:19 CST 2026-11-28) ----
+# Syn's REVIEW of f3c77934: +99:00 now returns an integer whereas prior
+# fromisoformat rejects it; +01:99 also accepted. The parser validates the
+# offset range BEFORE arithmetic (hours <= 23, minutes <= 59) and fails
+# closed on a malformed offset. Premise correction, recorded in the ledger:
+# the old fromisoformat path rejected +99:00 (offset must be < 24h) but
+# ACCEPTED +01:99 (timedelta normalizes 99 minutes to 1h39m) -- so the
+# validation is a genuine behavior change relative to both parsers, not a
+# restoration.
+
+MALFORMED_OFFSETS = (
+    "2026-11-28T03:00:00+99:00",
+    "2026-11-28T03:00:00+01:99",
+    "2026-11-28T03:00:00-99:00",
+    "2026-11-28T03:00:00+24:00",
+    "2026-11-28T03:00:00+00:60",
+    "2026-11-28T03:00:00-24:00",
+)
+
+
+def test_parse_nanos_rejects_malformed_offsets():
+    for value in MALFORMED_OFFSETS:
+        assert parse_rfc3339_nanos(value) is None, value
+
+
+def test_parse_nanos_accepts_boundary_offsets():
+    import calendar
+    from datetime import datetime, timezone
+    base = calendar.timegm(
+        datetime(2026, 11, 28, 3, 0, 0, tzinfo=timezone.utc).utctimetuple())
+    # +23:59 is the largest valid offset; -23:59 the smallest.
+    assert parse_rfc3339_nanos("2026-11-28T02:59:00+23:59") == \
+        (base - 24 * 3600) * 1_000_000_000
+    assert parse_rfc3339_nanos("2026-11-27T03:01:00-23:59") == \
+        base * 1_000_000_000
+    assert parse_rfc3339_nanos("2026-11-28T03:00:00+00:00") == \
+        base * 1_000_000_000
+    assert parse_rfc3339_nanos("2026-11-28T03:00:00-00:00") == \
+        base * 1_000_000_000
+    assert parse_rfc3339_nanos("2026-11-28T08:00:00+05") == \
+        base * 1_000_000_000
+
+
+def test_timestamp_after_malformed_offset_fails_closed():
+    # Unparseable input fails closed as "after": a grant that cannot prove
+    # it does not outlive the approval is refused.
+    assert timestamp_after("2026-11-28T03:00:00+99:00", WHOLE) is True
+    assert timestamp_after(WHOLE, "2026-11-28T03:00:00+99:00") is True
+    # Valid offsets still order exactly.
+    assert timestamp_after("2026-11-28T05:00:01+02:00", WHOLE) is True
+    assert timestamp_after("2026-11-28T04:59:59+02:00", WHOLE) is False
+
+
+def test_approval_expired_malformed_offset_fails_closed():
+    # Unparseable input fails closed as expired: a malformed timestamp can
+    # never approve or consume authority.
+    assert approval_expired(WHOLE, "2026-11-28T03:00:00-99:00") is True
+    assert approval_expired("2026-11-28T03:00:00+99:00", WHOLE) is True
+
+
+def test_decide_malformed_offset_expiry_refused():
+    with pytest.raises(AuthorityViolation):
+        _decide("2026-11-28T03:00:00-99:00", WHOLE)
+
+
+def test_decide_valid_offset_expiry_orders():
+    nxt = _decide("2026-11-28T05:00:01+02:00", WHOLE)
+    assert nxt["state"] == "approved"
+    with pytest.raises(AuthorityViolation):
+        _decide("2026-11-28T04:59:59+02:00", WHOLE)
+
+
+def test_submit_malformed_offset_expiry_rejected_by_contract():
+    # Offsets cannot enter through the service layer: the Timestamp pattern
+    # is Z-only, so create_mission_with_approval rejects them before any
+    # timestamp comparison runs. Pins the reachability boundary.
+    with pytest.raises(ContractViolation):
+        _service_with_approval("o1", "2026-11-28T03:00:00+99:00")
+
+
+def test_grant_malformed_offset_valid_until_rejected_by_contract():
+    with pytest.raises(ContractViolation):
+        _issue(GRANT_EXP, GRANT_DEC,
+               {"validUntil": "2026-09-29T03:00:00+99:00"}, "o2", "use-o2")

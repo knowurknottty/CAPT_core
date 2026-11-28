@@ -20,6 +20,11 @@ rejected in favor of exact ordering):
   * Other ISO-8601 forms ``datetime.fromisoformat`` accepts (but the
     contract does not use) fall back to microsecond precision, the
     previous behavior. Naive values are read as UTC, as before.
+  * A numeric offset is validated BEFORE arithmetic: RFC 3339
+    time-numoffset is ±HH:MM with HH 00-23 and MM 00-59. An
+    out-of-range offset (+99:00, +01:99, +24:00) is malformed and fails
+    closed (None), never silently arithmetic'd into a bogus instant
+    (Syn's review of f3c77934, mesh 02:33:19 CST 2026-11-28).
 """
 from __future__ import annotations
 
@@ -39,6 +44,16 @@ _RFC3339_RE = re.compile(
 
 
 def _offset_seconds(offset):
+    """Seconds east of UTC for a validated RFC 3339 offset, or None.
+
+    RFC 3339 time-numoffset is ±HH:MM with HH 00-23 and MM 00-59. The
+    range is validated BEFORE arithmetic: an out-of-range offset is
+    malformed and fails closed (None) instead of being arithmetic'd
+    into a bogus instant -- +99:00 previously returned 356400s and
+    +01:99 returned 9540s, so a malformed expiry could read as
+    unexpired and a malformed grant bound could read as on time
+    (Syn's review of f3c77934, mesh 02:33:19 CST 2026-11-28).
+    """
     if offset is None or offset in ("Z", "z"):
         return 0
     sign = 1 if offset[0] == "+" else -1
@@ -47,6 +62,8 @@ def _offset_seconds(offset):
         hours, minutes = int(digits), 0
     else:
         hours, minutes = int(digits[:2]), int(digits[2:])
+    if hours > 23 or minutes > 59:
+        return None
     return sign * (hours * 3600 + minutes * 60)
 
 
@@ -55,8 +72,10 @@ def parse_rfc3339_nanos(value):
     """Parse an RFC 3339 timestamp to integer nanoseconds since the epoch.
 
     Returns None when the value is not a parseable timestamp string, when
-    the date/time fields are out of range, or when the fractional part
-    carries more than 9 digits (beyond the contract Timestamp ceiling).
+    the date/time fields are out of range, when the fractional part
+    carries more than 9 digits (beyond the contract Timestamp ceiling),
+    or when the numeric offset is out of range (hours > 23 or
+    minutes > 59).
     """
     if not isinstance(value, str) or not value:
         return None
@@ -73,7 +92,10 @@ def parse_rfc3339_nanos(value):
         except ValueError:
             return None
         epoch_seconds = calendar.timegm(base.utctimetuple())
-        epoch_seconds -= _offset_seconds(offset)
+        offset_seconds = _offset_seconds(offset)
+        if offset_seconds is None:
+            return None
+        epoch_seconds -= offset_seconds
         return epoch_seconds * NANOS_PER_SECOND + nanos
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))

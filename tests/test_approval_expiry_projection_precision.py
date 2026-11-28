@@ -95,3 +95,38 @@ def test_client_derive_over_nine_digits_unknown():
     assert out["expired"] is None
     assert out["actionable"] is False
     assert out["derivedStale"] is False
+
+
+# ---- malformed-offset regression tests (Syn mesh 02:33:19 CST 2026-11-28) ----
+# A malformed offset fails closed in the parser, so the projections read
+# unknown (expired None, expiryUnparseable True) -- never actionable, never
+# stale. Valid offsets order exactly.
+
+MALFORMED_EXPIRY = "2026-11-28T03:00:00-99:00"
+
+
+def test_derive_expiry_malformed_offset_unknown():
+    d = _service()._derive_expiry(MALFORMED_EXPIRY)
+    assert d["expired"] is None
+    assert d["expiryUnparseable"] is True
+
+
+def test_derive_expiry_plus_24_unknown():
+    d = _service()._derive_expiry("2026-11-28T03:00:00+24:00")
+    assert d["expired"] is None
+    assert d["expiryUnparseable"] is True
+
+
+def test_client_derive_malformed_offset_not_actionable():
+    out = runtime_client._annotate_approval(_row(MALFORMED_EXPIRY))
+    assert out["expired"] is None
+    assert out["actionable"] is False
+    assert out["derivedStale"] is False
+
+
+def test_derive_expiry_valid_offset_orders():
+    d = _service()._derive_expiry("2026-11-28T05:00:01+02:00")
+    assert d["expired"] is False
+    assert d["expiresInSeconds"] == 1
+    d = _service()._derive_expiry("2026-11-28T04:59:59+02:00")
+    assert d["expired"] is True
