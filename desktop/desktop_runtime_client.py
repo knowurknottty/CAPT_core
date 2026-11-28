@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from capt_runtime.timestamps import datetime_to_nanos, parse_rfc3339_nanos
 import socket
 import time
 import uuid
@@ -258,19 +259,20 @@ def _derive_approval_expiry(state: Dict[str, Any]) -> Dict[str, Any]:
     when the expiry is unknown (no expiresAt, or unparseable). Unknown is
     never collapsed to False — a missing timestamp must not read as
     "still awaiting". The raw (untruncated) delta decides the boolean, so
-    a future expiry <1s does not read as expired.
+    a future expiry <1s does not read as expired. Deltas are
+    nanosecond-exact integers (see ``capt_runtime.timestamps``), so a
+    sub-microsecond future deadline does not read as expired.
     """
     expires_at = state.get("expiresAt")
     if not expires_at:
         return {"expiresAt": None, "expired": None, "expiresInSeconds": None}
-    try:
-        when = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
-    except ValueError:
+    when_ns = parse_rfc3339_nanos(expires_at)
+    if when_ns is None:
         return {"expiresAt": expires_at, "expired": None,
                 "expiresInSeconds": None, "expiryUnparseable": True}
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    raw_delta = (when - datetime.now(timezone.utc)).total_seconds()
+    # Nanosecond-exact delta (see _derive_expiry): a sub-microsecond
+    # future deadline does not read as expired.
+    raw_delta = (when_ns - datetime_to_nanos(datetime.now(timezone.utc))) / 1e9
     return {"expiresAt": expires_at, "expired": raw_delta <= 0,
             "expiresInSeconds": int(raw_delta)}
 

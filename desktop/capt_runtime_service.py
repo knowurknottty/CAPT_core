@@ -98,6 +98,7 @@ from capt_runtime.authored_skills import (
     parse_authored_skill_request, prepare_approved_runtime_skill_context, summarize_skill_context,
 )
 from capt_runtime.managed_skills import default_managed_skill_root, verify_managed_skill_pack
+from capt_runtime.timestamps import datetime_to_nanos, parse_rfc3339_nanos
 from desktop.prompt_compiler_provider import build_prompt_compiler
 from desktop.operator_control import OperatorControlStore
 
@@ -850,18 +851,18 @@ class RuntimeQueryService:
         """
         if not expires_at:
             return {"expiresAt": None, "expired": None, "expiresInSeconds": None}
-        try:
-            when = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
-        except ValueError:
+        when_ns = parse_rfc3339_nanos(expires_at)
+        if when_ns is None:
             return {"expiresAt": expires_at, "expired": None,
                     "expiresInSeconds": None, "expiryUnparseable": True}
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=timezone.utc)
         # Compare the RAW delta first: int() truncation turns a future
         # expiry <1s (0 < delta < 1) into 0, and 0 <= 0 reads as expired.
         # expiresInSeconds stays int-truncated for display; the boolean
-        # is decided by the untruncated delta.
-        raw_delta = (when - datetime.now(timezone.utc)).total_seconds()
+        # is decided by the untruncated delta. The delta is computed
+        # from nanosecond-exact integers, so a sub-microsecond future
+        # deadline does not read as expired (the authority orders at
+        # the same precision; see capt_runtime.timestamps).
+        raw_delta = (when_ns - datetime_to_nanos(datetime.now(timezone.utc))) / 1e9
         delta = int(raw_delta)
         return {"expiresAt": expires_at, "expired": raw_delta <= 0,
                 "expiresInSeconds": delta}

@@ -19,10 +19,10 @@ their respective aggregates and the RuntimeService command path.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import Any, Dict, FrozenSet
 
 from ..errors import AuthorityViolation, IllegalTransition
+from ..timestamps import parse_rfc3339_nanos
 
 KIND = "human_approval"
 
@@ -38,35 +38,18 @@ APPROVAL_TRANSITIONS: Dict[str, FrozenSet[str]] = {
 }
 
 
-def _parse_rfc3339(value):
-    """Parse an RFC3339 timestamp to an aware datetime.
-
-    Accepts the contract's Timestamp form (UTC ``Z``, optional fractional
-    seconds) and any other ISO-8601 form ``datetime.fromisoformat`` accepts,
-    including numeric offsets. Naive values are read as UTC. Returns None
-    when the value is not a parseable timestamp string.
-    """
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed
-
-
 def approval_expired(now, expires_at):
     """Chronological expiry: expired at or after ``expires_at``.
 
     Expired at the equality instant, matching the projection's
     ``raw_delta <= 0`` (``_derive_expiry``). Unparseable or missing input
     fails closed (treated as expired) so a malformed timestamp can never
-    approve or consume authority.
+    approve or consume authority. Ordering is nanosecond-exact (see
+    ``capt_runtime.timestamps``): a deadline 100ns in the future is not
+    expired, and one 100ns in the past is.
     """
-    current = _parse_rfc3339(now)
-    deadline = _parse_rfc3339(expires_at)
+    current = parse_rfc3339_nanos(now)
+    deadline = parse_rfc3339_nanos(expires_at)
     if current is None or deadline is None:
         return True
     return current >= deadline
@@ -79,9 +62,10 @@ def timestamp_after(a, b):
     malformed timestamp can never widen authority: a grant that cannot
     prove it does not outlive the approval is refused, and a grant
     that cannot prove it was issued after the decision is refused.
+    Ordering is nanosecond-exact (see ``capt_runtime.timestamps``).
     """
-    first = _parse_rfc3339(a)
-    second = _parse_rfc3339(b)
+    first = parse_rfc3339_nanos(a)
+    second = parse_rfc3339_nanos(b)
     if first is None or second is None:
         return True
     return first > second
