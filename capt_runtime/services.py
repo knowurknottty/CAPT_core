@@ -25,6 +25,7 @@ from .aggregates import (
     TaskAggregate,
     ToolExecutionAggregate,
 )
+from .aggregates.human_approval import approval_expired, timestamp_after
 from .authority import require_authority
 from .contracts import digest, require
 from .driver_run import DriverRunAggregate as _DispatchBoundaryAggregate
@@ -926,7 +927,7 @@ class RuntimeService(object):
 
         if approval.get("state") != "approved":
             raise AuthorityViolation("HUMAN_APPROVAL_NOT_APPROVED")
-        if consumed_at > approval.get("expiresAt", ""):
+        if approval_expired(consumed_at, approval.get("expiresAt", "")):
             raise AuthorityViolation("HUMAN_APPROVAL_EXPIRED")
         if approval.get("remainingUses") != 1:
             raise AuthorityViolation("HUMAN_APPROVAL_ONE_USE_REQUIRED")
@@ -972,9 +973,11 @@ class RuntimeService(object):
             raise AuthorityViolation("HUMAN_APPROVAL_GRANT_MAX_USES_MISMATCH")
         if decision.get("policyBundleDigest") != grant.get("policyBundleDigest"):
             raise AuthorityViolation("HUMAN_APPROVAL_GRANT_POLICY_DIGEST_MISMATCH")
-        if grant.get("issuedAt", "") < approval.get("decidedAt", ""):
+        if timestamp_after(approval.get("decidedAt", ""),
+                          grant.get("issuedAt", "")):
             raise AuthorityViolation("HUMAN_APPROVAL_GRANT_ISSUED_BEFORE_DECISION")
-        if grant.get("validUntil", "") > approval.get("expiresAt", ""):
+        if timestamp_after(grant.get("validUntil", ""),
+                          approval.get("expiresAt", "")):
             raise AuthorityViolation("HUMAN_APPROVAL_GRANT_OUTLIVES_APPROVAL")
 
         approval_commitments = list(approval.get("externalCommitments") or [])
@@ -2229,9 +2232,9 @@ class RuntimeService(object):
             # timestamp: a stale command time must not extend authority, and
             # the aggregate's own check uses the same authoritative value.
             consumed_at = _now_rfc3339()
-            if now > current.get("expiresAt", ""):
+            if approval_expired(now, current.get("expiresAt", "")):
                 raise AuthorityViolation("MODEL_PROMPT_APPROVAL_EXPIRED")
-            if consumed_at > current.get("expiresAt", ""):
+            if approval_expired(consumed_at, current.get("expiresAt", "")):
                 raise AuthorityViolation("MODEL_PROMPT_APPROVAL_EXPIRED")
             if current.get("remainingUses") != 1:
                 raise AuthorityViolation("MODEL_PROMPT_APPROVAL_ONE_USE_REQUIRED")

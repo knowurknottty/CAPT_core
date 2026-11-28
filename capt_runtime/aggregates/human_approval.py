@@ -19,6 +19,7 @@ their respective aggregates and the RuntimeService command path.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any, Dict, FrozenSet
 
 from ..errors import AuthorityViolation, IllegalTransition
@@ -35,6 +36,55 @@ APPROVAL_TRANSITIONS: Dict[str, FrozenSet[str]] = {
     "consumed": frozenset(),
     "revoked": frozenset(),
 }
+
+
+def _parse_rfc3339(value):
+    """Parse an RFC3339 timestamp to an aware datetime.
+
+    Accepts the contract's Timestamp form (UTC ``Z``, optional fractional
+    seconds) and any other ISO-8601 form ``datetime.fromisoformat`` accepts,
+    including numeric offsets. Naive values are read as UTC. Returns None
+    when the value is not a parseable timestamp string.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def approval_expired(now, expires_at):
+    """Chronological expiry: expired at or after ``expires_at``.
+
+    Expired at the equality instant, matching the projection's
+    ``raw_delta <= 0`` (``_derive_expiry``). Unparseable or missing input
+    fails closed (treated as expired) so a malformed timestamp can never
+    approve or consume authority.
+    """
+    current = _parse_rfc3339(now)
+    deadline = _parse_rfc3339(expires_at)
+    if current is None or deadline is None:
+        return True
+    return current >= deadline
+
+
+def timestamp_after(a, b):
+    """True iff ``a`` is strictly after ``b`` chronologically.
+
+    Unparseable or missing input fails closed (treated as after) so a
+    malformed timestamp can never widen authority: a grant that cannot
+    prove it does not outlive the approval is refused, and a grant
+    that cannot prove it was issued after the decision is refused.
+    """
+    first = _parse_rfc3339(a)
+    second = _parse_rfc3339(b)
+    if first is None or second is None:
+        return True
+    return first > second
 
 
 class HumanApprovalAggregate(object):
@@ -105,7 +155,8 @@ class HumanApprovalAggregate(object):
         """Apply an operator decision.
 
         `now` is the decision timestamp (RFC3339); expiry is compared
-        lexically because the timestamp format is fixed-width zero-padded UTC.
+        chronologically (parsed aware datetimes, expired at or after
+        `expiresAt`), matching the projection's `raw_delta <= 0`.
         Idempotent replay (same idempotencyKey) returns state unchanged.
         """
         current = state["state"]
@@ -123,7 +174,7 @@ class HumanApprovalAggregate(object):
 
         decision_value = decision["decision"]
         if decision_value == "approve":
-            if now > state["expiresAt"]:
+            if approval_expired(now, state["expiresAt"]):
                 raise AuthorityViolation(
                     "approval %s expired at %s; approval refused"
                     % (state["requestId"], state["expiresAt"])
@@ -178,7 +229,7 @@ class HumanApprovalAggregate(object):
                 str(state.get("state")),
                 "consumed",
             )
-        if now > state["expiresAt"]:
+        if approval_expired(now, state["expiresAt"]):
             raise AuthorityViolation("MODEL_PROMPT_APPROVAL_EXPIRED")
         remaining = state.get("remainingUses")
         if remaining is None or int(remaining) < 1:
