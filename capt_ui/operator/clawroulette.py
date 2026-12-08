@@ -98,9 +98,10 @@ def _read_file(path: Path, *, private: bool, limit: int) -> bytes:
 def _configuration(directory: Path, endpoint: str, room: str) -> bytes:
     raw = _read_file(directory / "config.json", private=True, limit=8192)
     config = json.loads(raw)
+    configured_room = config.get("room") if isinstance(config, dict) else None
     if (not isinstance(config, dict) or config.get("protocol") != "durable-v3"
             or config.get("recorded") is not True or config.get("endpoint") != endpoint
-            or config.get("room") not in {room, "host-pending"}):
+            or not isinstance(configured_room, str) or configured_room not in {room, "host-pending"}):
         raise ClawRouletteError("transport configuration does not match the expected room and endpoint")
     return raw
 

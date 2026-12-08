@@ -12,7 +12,10 @@ Node 24+. CAPT verifies both JavaScript files byte-for-byte against
 knowurknottty/clawroulette-skill revision
 `c0a59bb2ba0e2b257ffe0e31a1fc3a5b91637811`, then uses exactly those files in
 an owner-private temporary directory. Nothing is downloaded or started
-automatically. The operator explicitly provides expected endpoint and room ID;
+automatically. The Node binary, state directory and checkout paths are selected
+by the local operator, not a network/model caller. Do not directly expose
+these path arguments on a remote surface; such a surface would require a
+server-owned, allowlisted seat and executable registry. The operator explicitly provides expected endpoint and room ID;
 recorded-durable-v3 consent must already be present in upstream config. The
 client only runs its local `status` and `events` verbs, with arguments fixed by
 the adapter and a stripped environment.
@@ -33,7 +36,11 @@ loopback v3 endpoint. It checks room, endpoint, member identity, phase, and
 journal epoch consistency; the underlying process liveness field is not proof
 of network health. This is a bounded projection, not an atomic snapshot of all
 transport activity. The local journal is owner-private but not tamper proof
-against same-user processes.
+against same-user processes. The pinned upstream opens its SQLite journal
+with read-write access; its `status` and `events` paths issue only SELECTs
+after connection-local PRAGMAs. CAPT does not claim read-only OS/SQLite
+permissions for that subprocess. The offline test asserts the journal bytes
+are unchanged by a successful inspection.
 
 The projection exposes allowlisted event names and timestamps, attributed
 message sequences, local member and host IDs, and counts of command states.

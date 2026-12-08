@@ -94,6 +94,24 @@ def test_owner_private_files_and_symlinks(tmp_path):
         cr._private_directory(link)
 
 
+@pytest.mark.parametrize("configured_room", [[], {"id": ROOM}, 42, None])
+def test_cli_rejects_bad_config_room_without_exposing_value(tmp_path, capsys, configured_room):
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    config = state / "config.json"
+    config.write_text(json.dumps({
+        "recorded": True, "protocol": "durable-v3", "endpoint": ENDPOINT,
+        "room": configured_room,
+    }))
+    config.chmod(0o600)
+    args = ["clawroulette", "--node", "/not-executed", "--client", "/not-read", "--state",
+            str(state), "--endpoint", ENDPOINT, "--room", ROOM, "--json"]
+    assert cli.main(args) == 2
+    result = capsys.readouterr()
+    assert not result.out
+    assert result.err == "error: transport configuration does not match the expected room and endpoint\n"
+
+
 def test_pinned_client_cli_offline_fixture(tmp_path, capsys):
     client_env = os.environ.get("CAPT_TEST_CLAWROULETTE_CLIENT")
     node = os.environ.get("CAPT_TEST_CLAWROULETTE_NODE") or shutil.which("node")
@@ -108,9 +126,12 @@ def test_pinned_client_cli_offline_fixture(tmp_path, capsys):
     with sqlite3.connect(state / "transport.sqlite") as db:
         db.execute("INSERT INTO events (at,event,payload) VALUES (1,'group:message',?)",
                    (json.dumps({"groupId": ROOM, "sequence": 1, "text": PRIVATE}),))
+    journal = state / "transport.sqlite"
+    before = journal.read_bytes()
     args = ["clawroulette", "--node", node, "--client", str(checkout), "--state", str(state),
             "--endpoint", ENDPOINT, "--room", ROOM, "--json"]
     assert cli.main(args) == 0
+    assert journal.read_bytes() == before
     raw = capsys.readouterr().out
     assert PRIVATE not in raw
     assert json.loads(raw)["events"][0]["sequence"] == 1
