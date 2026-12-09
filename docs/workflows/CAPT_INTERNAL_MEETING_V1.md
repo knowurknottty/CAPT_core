@@ -1,8 +1,9 @@
 # CAPT internal meetings: owner-only fixture
 
-**Status:** the typed reducer and command/journal port are tested. No production
-event schema, IPC operation, application control, or provider/room transport is
-registered. These Python objects are not an authorization protocol.
+**Status:** the typed reducer, scoped EventStore adapter, and command/journal
+port are tested in an isolated fixture. No IPC operation, application control,
+or provider/room transport is registered in production. These Python objects
+are not an authorization protocol.
 
 | Action | Typed input beyond request ID and expected revision | Journal outcome |
 |---|---|---|
@@ -40,11 +41,11 @@ A fixture receipt is not live evidence.
    on a default runtime or shared development ledger. Require configured human
    peer-UID enforcement. Agent principals get no meeting commands, projections,
    or raw stream access through generic queries.
-2. Add typed meeting event variants to contracts/schema/event.schema.json,
-   regenerate contracts, register meeting replay in capt_runtime/replay.py,
-   and enforce human command authority in capt_runtime/authority.py.
-3. Build the atomic CAPT EventStore adapter with receipt reconciliation and
-   ledger routing. Supply an Arena frozen-subject registry and a contribution
+2. Retain the closed typed meeting event variants and meeting-only replay
+   boundary from this fixture. Enforce human command authority in
+   capt_runtime/authority.py before introducing live commands.
+3. Bind the atomic CAPT EventStore adapter and receipt reconciliation to
+   authorized ledger routing. Supply an Arena frozen-subject registry and a contribution
    store with a byte-verified owner/meeting ACL, expiry/deletion policy, and
    local read path. In-memory fixtures provide none of those live backends.
 4. Add opt-in typed handlers in desktop/m1_command_service.py and
@@ -55,3 +56,38 @@ A fixture receipt is not live evidence.
 The fixtures cover both subjects, token and UID checks, exact subject and
 artifact bindings, sequencing, replay, cross-owner isolation, expiry, lost
 response, and idempotency. They open no live meetings and make no model calls.
+
+## Dedicated EventStore fixture (follow-up)
+
+The follow-up adds a fixture-only encrypted MeetingJournal backed by CAPT
+EventStore, not by a second storage engine. It atomically records the owner,
+scope ID and unique ledger ID in its first event, validates a private directory
+marker before reopening, and requires the exact dedicated test-key digest.
+The fixture never falls back to ambient Keychain/file credentials; it has no
+live registration or outbox publisher. Generic EventStore commit and replay
+reject the reserved meeting events and streams, and the fixture refuses other
+events, mismatching scopes and unverified owner sessions. Direct filesystem
+and key access by the same trusted OS account are outside its protection.
+
+**ME-01 · product NO-GO.** The filesystem marker is not an authenticated,
+pre-attachment database identity. A fabricated matching marker beside an
+unrelated private database using the same key can get past the marker check
+and reach the legacy writable EventStore constructor before durable genesis
+verification rejects it. The constructor may harden permissions, initialize
+its SQLite schema, open WAL sidecars, or run compatibility checks. Do not
+assume that every wrong database is rejected before opening or remains
+byte-identical. The regression fixture proves the constructor can be reached
+and that no MeetingJournal is returned. Use only a trusted, initially new
+scratch directory; do not point this adapter at an existing ledger. Live
+application registration and migration stay blocked pending authenticated,
+read-only pre-attachment verification and separately authorized key bindings.
+
+The typed event variants and meeting-only replay are now implemented in this
+fixture. Tests run native socket token/peer-UID checks on real local Unix
+socket pairs, but not a registered desktop runtime endpoint. A subprocess
+fixture exits after commit and before reply, and a clean reopen recovers
+exactly one original receipt. Same request/meeting IDs in two scopes remain
+separate. Production still needs explicit owner/role routing, private artifact
+access and retention enforcement, an authoritative Arena registry and
+transactionally frozen or rechecked subject and artifact revisions. No
+existing development ledger should be converted or opened by this fixture.

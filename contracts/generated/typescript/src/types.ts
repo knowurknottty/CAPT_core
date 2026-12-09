@@ -4,7 +4,7 @@
 // regenerate:     python3 contracts/tools/generate.py
 // drift check:    python3 contracts/tools/check_drift.py
 // schema version: 1.0.0
-// source digest:  sha256:adee66a628bf008dbf98b4a4d6485306520eb8f0f4b4fbe654844e1070199da7
+// source digest:  sha256:dfdbacd16120e6283ca9354d6240bcf4c9fc334713f09355f5b847dc1531f21b
 //
 // The JSON Schema source is normative (ADR-0101). Edits made here are
 // erased on the next generation and will fail the CI drift check.
@@ -1787,10 +1787,15 @@ export type EventPayload =
   | CloudflareResourceAdoptionApprovalConsumedPayload
   | CloudflareResourceBindingCreatedPayload
   | SandboxLeaseReservedPayload
-  | SandboxLeaseTransitionedPayload;
+  | SandboxLeaseTransitionedPayload
+  | MeetingLedgerBoundPayload
+  | MeetingConvenedPayload
+  | MeetingJoinedPayload
+  | MeetingContributionRecordedPayload
+  | MeetingEndedPayload;
 
 /** Closed set of authoritative event types. A driver-supplied name is not a member and is rejected by the store (ADR-0110). */
-export type EventType = "MissionCreated" | "PolicyEvaluated" | "MissionStateChanged" | "CheckpointCreated" | "MissionResumed" | "TaskCreated" | "TaskTransitioned" | "TaskResultSubmitted" | "CapabilityGranted" | "CapabilityLeaseActivated" | "CapabilityUseReserved" | "CapabilityUseFinalized" | "CapabilityGrantRevoked" | "CapabilityLeaseRevoked" | "DriverRunCreated" | "DriverRunStateChanged" | "DriverRunDispatchBoundaryRecorded" | "ClaimCreated" | "EvidenceRecorded" | "ClaimVerified" | "ClaimGuardDecided" | "HumanApprovalRequested" | "HumanApprovalDecided" | "HumanApprovalRevoked" | "HumanApprovalConsumed" | "HumanApprovalConsumedForCapability" | "PromptProposalCreated" | "PromptProposalRevised" | "PromptProposalCancelled" | "ArtifactPromotionPrepared" | "ArtifactPromotionAuthorized" | "ArtifactPromotionAdopted" | "ArtifactPromotionDiscarded" | "CohortCreated" | "CohortSnapshotPersisted" | "CohortSteered" | "CouncilAdmitted" | "CouncilAnalysisRecorded" | "ReplayForkCreated" | "ToolExecutionPrepared" | "ToolExecutionAdmitted" | "ToolExecutionDispatching" | "ToolExecutionEffectObserved" | "ToolExecutionSettling" | "ToolExecutionTerminated" | "BotRegistered" | "CognitiveCandidateProposed" | "CognitiveCandidateDecided" | "SkillCandidateCreated" | "SkillCandidateTransitioned" | "LabBoardItemCreated" | "LabBoardItemTransitioned" | "DelegateAssigned" | "DelegateAssignmentTransitioned" | "CloudflareResourceAdoptionApprovalConsumed" | "CloudflareResourceBindingCreated" | "SandboxLeaseReserved" | "SandboxLeaseTransitioned";
+export type EventType = "MissionCreated" | "PolicyEvaluated" | "MissionStateChanged" | "CheckpointCreated" | "MissionResumed" | "TaskCreated" | "TaskTransitioned" | "TaskResultSubmitted" | "CapabilityGranted" | "CapabilityLeaseActivated" | "CapabilityUseReserved" | "CapabilityUseFinalized" | "CapabilityGrantRevoked" | "CapabilityLeaseRevoked" | "DriverRunCreated" | "DriverRunStateChanged" | "DriverRunDispatchBoundaryRecorded" | "ClaimCreated" | "EvidenceRecorded" | "ClaimVerified" | "ClaimGuardDecided" | "HumanApprovalRequested" | "HumanApprovalDecided" | "HumanApprovalRevoked" | "HumanApprovalConsumed" | "HumanApprovalConsumedForCapability" | "PromptProposalCreated" | "PromptProposalRevised" | "PromptProposalCancelled" | "ArtifactPromotionPrepared" | "ArtifactPromotionAuthorized" | "ArtifactPromotionAdopted" | "ArtifactPromotionDiscarded" | "CohortCreated" | "CohortSnapshotPersisted" | "CohortSteered" | "CouncilAdmitted" | "CouncilAnalysisRecorded" | "ReplayForkCreated" | "ToolExecutionPrepared" | "ToolExecutionAdmitted" | "ToolExecutionDispatching" | "ToolExecutionEffectObserved" | "ToolExecutionSettling" | "ToolExecutionTerminated" | "BotRegistered" | "CognitiveCandidateProposed" | "CognitiveCandidateDecided" | "SkillCandidateCreated" | "SkillCandidateTransitioned" | "LabBoardItemCreated" | "LabBoardItemTransitioned" | "DelegateAssigned" | "DelegateAssignmentTransitioned" | "CloudflareResourceAdoptionApprovalConsumed" | "CloudflareResourceBindingCreated" | "SandboxLeaseReserved" | "SandboxLeaseTransitioned" | "MeetingLedgerBound" | "MeetingConvened" | "MeetingJoined" | "MeetingContributionRecorded" | "MeetingEnded";
 export const EventTypeValues = [
   "MissionCreated",
   "PolicyEvaluated",
@@ -1850,6 +1855,11 @@ export const EventTypeValues = [
   "CloudflareResourceBindingCreated",
   "SandboxLeaseReserved",
   "SandboxLeaseTransitioned",
+  "MeetingLedgerBound",
+  "MeetingConvened",
+  "MeetingJoined",
+  "MeetingContributionRecorded",
+  "MeetingEnded",
 ] as const;
 
 /** EvidenceRecordedPayload */
@@ -1903,6 +1913,96 @@ export interface LabBoardItemTransitionedPayload {
   readonly toState: LabBoardState;
   readonly reason?: string | null;
 }
+
+/** MeetingArenaSubject */
+export interface MeetingArenaSubject {
+  readonly arenaCoreCommit: string;
+  readonly campaignId: string;
+  readonly campaignProfileSha256: string;
+  readonly integrationContractSha256: string;
+  readonly kind: unknown;
+  readonly revision: number;
+  readonly roundConfigSha256: string;
+  readonly roundId: string;
+}
+
+/** MeetingContributionRecordedPayload */
+export interface MeetingContributionRecordedPayload {
+  readonly artifactId: string;
+  readonly contentSha256: string;
+  readonly eventType: unknown;
+  readonly ledgerId: string;
+  readonly meetingId: string;
+  readonly occurredAtMs: number;
+  readonly ownerId: string;
+  readonly replyToVersion: number | null;
+  readonly requestFingerprint: string;
+  readonly requestId: string;
+  readonly scopeId: string;
+}
+
+/** MeetingConvenedPayload */
+export interface MeetingConvenedPayload {
+  readonly eventType: unknown;
+  readonly expiresAtMs: number;
+  readonly ledgerId: string;
+  readonly meetingId: string;
+  readonly occurredAtMs: number;
+  readonly ownerId: string;
+  readonly purposeSha256: string;
+  readonly requestFingerprint: string;
+  readonly requestId: string;
+  readonly retentionPolicyId: string;
+  readonly scopeId: string;
+  readonly subject: MeetingSubject;
+}
+
+/** MeetingCouncilSubject */
+export interface MeetingCouncilSubject {
+  readonly councilDigest: string;
+  readonly councilId: string;
+  readonly kind: unknown;
+  readonly revision: number;
+}
+
+/** MeetingEndedPayload */
+export interface MeetingEndedPayload {
+  readonly eventType: unknown;
+  readonly ledgerId: string;
+  readonly meetingId: string;
+  readonly occurredAtMs: number;
+  readonly ownerId: string;
+  readonly reason: unknown;
+  readonly requestFingerprint: string;
+  readonly requestId: string;
+  readonly scopeId: string;
+}
+
+/** MeetingJoinedPayload */
+export interface MeetingJoinedPayload {
+  readonly eventType: unknown;
+  readonly ledgerId: string;
+  readonly meetingId: string;
+  readonly occurredAtMs: number;
+  readonly ownerId: string;
+  readonly requestFingerprint: string;
+  readonly requestId: string;
+  readonly scopeId: string;
+}
+
+/** MeetingLedgerBoundPayload */
+export interface MeetingLedgerBoundPayload {
+  readonly eventType: unknown;
+  readonly ledgerId: string;
+  readonly ownerId: string;
+  readonly scopeId: string;
+}
+
+/** MeetingSubject */
+/** Discriminated on `kind`. */
+export type MeetingSubject =
+  | MeetingCouncilSubject
+  | MeetingArenaSubject;
 
 /** MissionCreatedPayload */
 export interface MissionCreatedPayload {
