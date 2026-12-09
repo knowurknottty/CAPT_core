@@ -4,7 +4,7 @@
 # regenerate:     python3 contracts/tools/generate.py
 # drift check:    python3 contracts/tools/check_drift.py
 # schema version: 1.0.0
-# source digest:  sha256:adee66a628bf008dbf98b4a4d6485306520eb8f0f4b4fbe654844e1070199da7
+# source digest:  sha256:dfdbacd16120e6283ca9354d6240bcf4c9fc334713f09355f5b847dc1531f21b
 #
 # The JSON Schema source is normative (ADR-0101). Edits made here are
 # erased on the next generation and will fail the CI drift check.
@@ -2076,6 +2076,80 @@ class LabBoardItemTransitionedPayload(object):
 
 
 @dataclass(frozen=True)
+class MeetingContributionRecordedPayload(object):
+    """MeetingContributionRecordedPayload"""
+
+    artifactId: str
+    contentSha256: str
+    eventType: Any
+    ledgerId: str
+    meetingId: str
+    occurredAtMs: int
+    ownerId: str
+    replyToVersion: Optional[int]
+    requestFingerprint: str
+    requestId: str
+    scopeId: str
+
+
+@dataclass(frozen=True)
+class MeetingConvenedPayload(object):
+    """MeetingConvenedPayload"""
+
+    eventType: Any
+    expiresAtMs: int
+    ledgerId: str
+    meetingId: str
+    occurredAtMs: int
+    ownerId: str
+    purposeSha256: str
+    requestFingerprint: str
+    requestId: str
+    retentionPolicyId: str
+    scopeId: str
+    subject: MeetingSubject
+
+
+@dataclass(frozen=True)
+class MeetingEndedPayload(object):
+    """MeetingEndedPayload"""
+
+    eventType: Any
+    ledgerId: str
+    meetingId: str
+    occurredAtMs: int
+    ownerId: str
+    reason: Any
+    requestFingerprint: str
+    requestId: str
+    scopeId: str
+
+
+@dataclass(frozen=True)
+class MeetingJoinedPayload(object):
+    """MeetingJoinedPayload"""
+
+    eventType: Any
+    ledgerId: str
+    meetingId: str
+    occurredAtMs: int
+    ownerId: str
+    requestFingerprint: str
+    requestId: str
+    scopeId: str
+
+
+@dataclass(frozen=True)
+class MeetingLedgerBoundPayload(object):
+    """MeetingLedgerBoundPayload"""
+
+    eventType: Any
+    ledgerId: str
+    ownerId: str
+    scopeId: str
+
+
+@dataclass(frozen=True)
 class MissionCreatedPayload(object):
     """MissionCreatedPayload"""
 
@@ -2259,7 +2333,7 @@ class ToolExecutionTerminatedPayload(object):
 
 
 # discriminated on 'eventType'
-EventPayload = Union[MissionCreatedPayload, PolicyEvaluatedPayload, MissionStateChangedPayload, CheckpointCreatedPayload, MissionResumedPayload, TaskCreatedPayload, TaskTransitionedPayload, TaskResultSubmittedPayload, CapabilityGrantedPayload, CapabilityLeaseActivatedPayload, CapabilityUseReservedPayload, CapabilityUseFinalizedPayload, CapabilityGrantRevokedPayload, CapabilityLeaseRevokedPayload, DriverRunCreatedPayload, DriverRunStateChangedPayload, DriverRunDispatchBoundaryRecordedPayload, ClaimCreatedPayload, EvidenceRecordedPayload, ClaimVerifiedPayload, ClaimGuardDecidedPayload, HumanApprovalRequestedPayload, HumanApprovalDecidedPayload, HumanApprovalRevokedPayload, HumanApprovalConsumedPayload, HumanApprovalConsumedForCapabilityPayload, ArtifactPromotionPreparedPayload, ArtifactPromotionAuthorizedPayload, ArtifactPromotionAdoptedPayload, ArtifactPromotionDiscardedPayload, CohortCreatedPayload, CohortSnapshotPersistedPayload, CohortSteeredPayload, CouncilAdmittedPayload, CouncilAnalysisRecordedPayload, ReplayForkCreatedPayload, ToolExecutionPreparedPayload, ToolExecutionAdmittedPayload, ToolExecutionDispatchingPayload, ToolExecutionEffectObservedPayload, ToolExecutionSettlingPayload, ToolExecutionTerminatedPayload, PromptProposalCreatedPayload, PromptProposalRevisedPayload, PromptProposalCancelledPayload, BotRegisteredPayload, CognitiveCandidateProposedPayload, CognitiveCandidateDecidedPayload, SkillCandidateCreatedPayload, SkillCandidateTransitionedPayload, LabBoardItemCreatedPayload, LabBoardItemTransitionedPayload, DelegateAssignedPayload, DelegateAssignmentTransitionedPayload, CloudflareResourceAdoptionApprovalConsumedPayload, CloudflareResourceBindingCreatedPayload, SandboxLeaseReservedPayload, SandboxLeaseTransitionedPayload]
+EventPayload = Union[MissionCreatedPayload, PolicyEvaluatedPayload, MissionStateChangedPayload, CheckpointCreatedPayload, MissionResumedPayload, TaskCreatedPayload, TaskTransitionedPayload, TaskResultSubmittedPayload, CapabilityGrantedPayload, CapabilityLeaseActivatedPayload, CapabilityUseReservedPayload, CapabilityUseFinalizedPayload, CapabilityGrantRevokedPayload, CapabilityLeaseRevokedPayload, DriverRunCreatedPayload, DriverRunStateChangedPayload, DriverRunDispatchBoundaryRecordedPayload, ClaimCreatedPayload, EvidenceRecordedPayload, ClaimVerifiedPayload, ClaimGuardDecidedPayload, HumanApprovalRequestedPayload, HumanApprovalDecidedPayload, HumanApprovalRevokedPayload, HumanApprovalConsumedPayload, HumanApprovalConsumedForCapabilityPayload, ArtifactPromotionPreparedPayload, ArtifactPromotionAuthorizedPayload, ArtifactPromotionAdoptedPayload, ArtifactPromotionDiscardedPayload, CohortCreatedPayload, CohortSnapshotPersistedPayload, CohortSteeredPayload, CouncilAdmittedPayload, CouncilAnalysisRecordedPayload, ReplayForkCreatedPayload, ToolExecutionPreparedPayload, ToolExecutionAdmittedPayload, ToolExecutionDispatchingPayload, ToolExecutionEffectObservedPayload, ToolExecutionSettlingPayload, ToolExecutionTerminatedPayload, PromptProposalCreatedPayload, PromptProposalRevisedPayload, PromptProposalCancelledPayload, BotRegisteredPayload, CognitiveCandidateProposedPayload, CognitiveCandidateDecidedPayload, SkillCandidateCreatedPayload, SkillCandidateTransitionedPayload, LabBoardItemCreatedPayload, LabBoardItemTransitionedPayload, DelegateAssignedPayload, DelegateAssignmentTransitionedPayload, CloudflareResourceAdoptionApprovalConsumedPayload, CloudflareResourceBindingCreatedPayload, SandboxLeaseReservedPayload, SandboxLeaseTransitionedPayload, MeetingLedgerBoundPayload, MeetingConvenedPayload, MeetingJoinedPayload, MeetingContributionRecordedPayload, MeetingEndedPayload]
 
 
 class EventType(str, Enum):
@@ -2323,6 +2397,39 @@ class EventType(str, Enum):
     CLOUDFLARERESOURCEBINDINGCREATED = "CloudflareResourceBindingCreated"
     SANDBOXLEASERESERVED = "SandboxLeaseReserved"
     SANDBOXLEASETRANSITIONED = "SandboxLeaseTransitioned"
+    MEETINGLEDGERBOUND = "MeetingLedgerBound"
+    MEETINGCONVENED = "MeetingConvened"
+    MEETINGJOINED = "MeetingJoined"
+    MEETINGCONTRIBUTIONRECORDED = "MeetingContributionRecorded"
+    MEETINGENDED = "MeetingEnded"
+
+
+@dataclass(frozen=True)
+class MeetingArenaSubject(object):
+    """MeetingArenaSubject"""
+
+    arenaCoreCommit: str
+    campaignId: str
+    campaignProfileSha256: str
+    integrationContractSha256: str
+    kind: Any
+    revision: int
+    roundConfigSha256: str
+    roundId: str
+
+
+@dataclass(frozen=True)
+class MeetingCouncilSubject(object):
+    """MeetingCouncilSubject"""
+
+    councilDigest: str
+    councilId: str
+    kind: Any
+    revision: int
+
+
+# discriminated on 'kind'
+MeetingSubject = Union[MeetingCouncilSubject, MeetingArenaSubject]
 
 
 @dataclass(frozen=True)

@@ -66,7 +66,12 @@
         "CloudflareResourceAdoptionApprovalConsumed",
         "CloudflareResourceBindingCreated",
         "SandboxLeaseReserved",
-        "SandboxLeaseTransitioned"
+        "SandboxLeaseTransitioned",
+        "MeetingLedgerBound",
+        "MeetingConvened",
+        "MeetingJoined",
+        "MeetingContributionRecorded",
+        "MeetingEnded"
       ]
     },
     "EventPayload": {
@@ -1317,6 +1322,404 @@
             },
             "lease": {
               "$ref": "sandbox.schema.json#/$defs/SandboxLease"
+            }
+          }
+        },
+        {
+          "title": "MeetingLedgerBoundPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "scopeId",
+            "ledgerId",
+            "ownerId"
+          ],
+          "properties": {
+            "eventType": {
+              "const": "MeetingLedgerBound"
+            },
+            "scopeId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "ledgerId": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{32}$",
+              "maxLength": 32
+            },
+            "ownerId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            }
+          }
+        },
+        {
+          "title": "MeetingConvenedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "scopeId",
+            "ledgerId",
+            "ownerId",
+            "meetingId",
+            "requestId",
+            "requestFingerprint",
+            "occurredAtMs",
+            "subject",
+            "purposeSha256",
+            "retentionPolicyId",
+            "expiresAtMs"
+          ],
+          "properties": {
+            "eventType": {
+              "const": "MeetingConvened"
+            },
+            "scopeId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "ledgerId": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{32}$",
+              "maxLength": 32
+            },
+            "ownerId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "meetingId": {
+              "type": "string",
+              "pattern": "^mtg-[a-f0-9]{32}$",
+              "maxLength": 36
+            },
+            "requestId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "requestFingerprint": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$",
+              "maxLength": 64
+            },
+            "occurredAtMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "subject": {
+              "$ref": "event.schema.json#/$defs/MeetingSubject"
+            },
+            "purposeSha256": {
+              "type": "string",
+              "pattern": "^(?:sha256:)?[a-f0-9]{64}$",
+              "maxLength": 71
+            },
+            "retentionPolicyId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "expiresAtMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          }
+        },
+        {
+          "title": "MeetingJoinedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "scopeId",
+            "ledgerId",
+            "ownerId",
+            "meetingId",
+            "requestId",
+            "requestFingerprint",
+            "occurredAtMs"
+          ],
+          "properties": {
+            "eventType": {
+              "const": "MeetingJoined"
+            },
+            "scopeId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "ledgerId": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{32}$",
+              "maxLength": 32
+            },
+            "ownerId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "meetingId": {
+              "type": "string",
+              "pattern": "^mtg-[a-f0-9]{32}$",
+              "maxLength": 36
+            },
+            "requestId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "requestFingerprint": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$",
+              "maxLength": 64
+            },
+            "occurredAtMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          }
+        },
+        {
+          "title": "MeetingContributionRecordedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "scopeId",
+            "ledgerId",
+            "ownerId",
+            "meetingId",
+            "requestId",
+            "requestFingerprint",
+            "occurredAtMs",
+            "artifactId",
+            "contentSha256",
+            "replyToVersion"
+          ],
+          "properties": {
+            "eventType": {
+              "const": "MeetingContributionRecorded"
+            },
+            "scopeId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "ledgerId": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{32}$",
+              "maxLength": 32
+            },
+            "ownerId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "meetingId": {
+              "type": "string",
+              "pattern": "^mtg-[a-f0-9]{32}$",
+              "maxLength": 36
+            },
+            "requestId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "requestFingerprint": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$",
+              "maxLength": 64
+            },
+            "occurredAtMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "artifactId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "contentSha256": {
+              "type": "string",
+              "pattern": "^(?:sha256:)?[a-f0-9]{64}$",
+              "maxLength": 71
+            },
+            "replyToVersion": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "title": "MeetingEndedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "scopeId",
+            "ledgerId",
+            "ownerId",
+            "meetingId",
+            "requestId",
+            "requestFingerprint",
+            "occurredAtMs",
+            "reason"
+          ],
+          "properties": {
+            "eventType": {
+              "const": "MeetingEnded"
+            },
+            "scopeId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "ledgerId": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{32}$",
+              "maxLength": 32
+            },
+            "ownerId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "meetingId": {
+              "type": "string",
+              "pattern": "^mtg-[a-f0-9]{32}$",
+              "maxLength": 36
+            },
+            "requestId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "requestFingerprint": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$",
+              "maxLength": 64
+            },
+            "occurredAtMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "reason": {
+              "enum": [
+                "completed",
+                "cancelled",
+                "expired"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "MeetingSubject": {
+      "title": "MeetingSubject",
+      "x-discriminator": "kind",
+      "oneOf": [
+        {
+          "title": "MeetingCouncilSubject",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "councilId",
+            "councilDigest",
+            "revision"
+          ],
+          "properties": {
+            "kind": {
+              "const": "council"
+            },
+            "councilId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "councilDigest": {
+              "type": "string",
+              "pattern": "^(?:sha256:)?[a-f0-9]{64}$",
+              "maxLength": 71
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          }
+        },
+        {
+          "title": "MeetingArenaSubject",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "campaignId",
+            "arenaCoreCommit",
+            "campaignProfileSha256",
+            "integrationContractSha256",
+            "roundConfigSha256",
+            "roundId",
+            "revision"
+          ],
+          "properties": {
+            "kind": {
+              "const": "arena2"
+            },
+            "campaignId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "arenaCoreCommit": {
+              "type": "string",
+              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$",
+              "maxLength": 64
+            },
+            "campaignProfileSha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$",
+              "maxLength": 64
+            },
+            "integrationContractSha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$",
+              "maxLength": 64
+            },
+            "roundConfigSha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$",
+              "maxLength": 64
+            },
+            "roundId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$",
+              "maxLength": 96
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
             }
           }
         }

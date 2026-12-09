@@ -36,7 +36,7 @@ from .checkpoint import verify_checkpoint
 from .driver_run import DriverRunAggregate as _DispatchBoundaryAggregate
 from .contracts import digest
 from .errors import IntegrityViolation
-from .store import GENESIS_CHAIN, EventStore, chain_next
+from .store import GENESIS_CHAIN, MEETING_EVENT_TYPES, EventStore, chain_next
 
 
 class ReplayState(object):
@@ -86,6 +86,11 @@ def _apply(state: ReplayState, envelope: Dict[str, Any]) -> None:
 
     payload = envelope["payload"]
     event_type = payload["eventType"]
+    if (
+        stream_id.startswith("meeting-") or event_type in MEETING_EVENT_TYPES
+        or envelope["eventType"] in MEETING_EVENT_TYPES
+    ):
+        raise IntegrityViolation("private meeting events require meeting-only replay")
     current = state.aggregates.get(stream_id)
 
     _CREATION_EVENTS = (

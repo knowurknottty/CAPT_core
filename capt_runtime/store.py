@@ -105,6 +105,11 @@ CREATE INDEX IF NOT EXISTS idx_security_rejections ON security_rejections (rejec
 """
 
 GENESIS_CHAIN = "sha256:" + "0" * 64
+# These variants belong only to the explicit private Meeting EventStore.
+MEETING_EVENT_TYPES = frozenset({
+    "MeetingLedgerBound", "MeetingConvened", "MeetingJoined",
+    "MeetingContributionRecorded", "MeetingEnded",
+})
 
 
 def chain_next(previous: str, payload_digest: str, event_id: str) -> str:
@@ -547,6 +552,16 @@ class EventStore(object):
 
 
 
+    def _validate_event_admission(self, append: AppendRequest, envelope: Dict[str, Any]) -> None:
+        """The default EventStore does not host private meeting streams."""
+        if (
+            append.stream_id.startswith("meeting-")
+            or envelope["streamId"].startswith("meeting-")
+            or envelope["eventType"] in MEETING_EVENT_TYPES
+            or envelope["payload"]["eventType"] in MEETING_EVENT_TYPES
+        ):
+            raise IntegrityViolation("meeting event requires a bound private ledger")
+
     def commit_command(
         self,
         appends: List[AppendRequest],
@@ -650,6 +665,7 @@ class EventStore(object):
                     # contract before it becomes durable. An invalid event can
                     # never reach the ledger.
                     require("EventEnvelope", envelope)
+                    self._validate_event_admission(append, envelope)
 
                     chain = chain_next(chain, envelope["payloadDigest"], envelope["eventId"])
                     conn.execute(
