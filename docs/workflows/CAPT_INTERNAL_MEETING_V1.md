@@ -69,6 +69,19 @@ reject the reserved meeting events and streams, and the fixture refuses other
 events, mismatching scopes and unverified owner sessions. Direct filesystem
 and key access by the same trusted OS account are outside its protection.
 
+**ME-01 · product NO-GO.** The filesystem marker is not an authenticated,
+pre-attachment database identity. A fabricated matching marker beside an
+unrelated private database using the same key can get past the marker check
+and reach the legacy writable EventStore constructor before durable genesis
+verification rejects it. The constructor may harden permissions, initialize
+its SQLite schema, open WAL sidecars, or run compatibility checks. Do not
+assume that every wrong database is rejected before opening or remains
+byte-identical. The regression fixture proves the constructor can be reached
+and that no MeetingJournal is returned. Use only a trusted, initially new
+scratch directory; do not point this adapter at an existing ledger. Live
+application registration and migration stay blocked pending authenticated,
+read-only pre-attachment verification and separately authorized key bindings.
+
 The typed event variants and meeting-only replay are now implemented in this
 fixture. Tests run native socket token/peer-UID checks on real local Unix
 socket pairs, but not a registered desktop runtime endpoint. A subprocess

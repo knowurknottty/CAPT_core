@@ -17,7 +17,7 @@ from capt_runtime.contracts import require
 from capt_runtime.errors import ConcurrencyConflict, ContractViolation, IntegrityViolation
 from capt_runtime.meeting_event_store import MeetingLedgerBinding, PrivateMeetingJournal
 from capt_runtime.meeting_service import InternalMeetingService
-from capt_runtime.replay import full_replay
+from capt_runtime.replay import ReplayState, _apply, full_replay
 from capt_runtime.store import AppendRequest, EventStore
 from desktop.ipc_principal import (
     PRINCIPAL_HUMAN, human_peer_denial, match_principal, peer_uid,
@@ -263,6 +263,24 @@ def test_reopen_does_not_follow_symlinked_store_file(local):
         _reopen(local)
 
 
+@pytest.mark.parametrize("stream,header,payload_type", [
+    ("meeting-mtg-ordinary", None, "MissionResumed"),
+    ("mission-synthetic", "MeetingJoined", "MissionResumed"),
+    ("mission-synthetic", None, "MeetingJoined"),
+])
+def test_generic_fold_rejects_meeting_in_any_discriminant_when_header_is_optional(
+    stream, header, payload_type
+):
+    event = {"streamId": stream, "streamVersion": 1, "payload": {"eventType": payload_type}}
+    if header is not None:
+        event["eventType"] = header
+    state = ReplayState()
+    with pytest.raises(IntegrityViolation, match="meeting-only replay"):
+        _apply(state, event)
+    assert state.aggregates == {}
+    assert state.applied == 0
+
+
 def test_existing_generic_database_path_is_never_opened_via_private_reopen(local):
     root, key_sha, boundary = local
     default_root = root / "generic"
@@ -276,6 +294,32 @@ def test_existing_generic_database_path_is_never_opened_via_private_reopen(local
             default_root, _binding(), boundary=boundary, fixture_key_sha256=key_sha,
         )
     assert db.read_bytes() == before
+
+
+def test_me01_fabricated_matching_marker_can_reach_constructor_then_fails_genesis(
+    local, monkeypatch,
+):
+    root, _, _ = local
+    directory = root / "unrelated-same-key"
+    directory.mkdir(mode=0o700)
+    db = directory / "meeting-events.sqlite3"
+    generic = EventStore(str(db))
+    generic.close()
+    marker = directory / "meeting-scope.v1"
+    marker.write_bytes(_binding().marker)
+    marker.chmod(0o600)
+
+    constructor_calls = []
+    original = EventStore.__init__
+
+    def observed_constructor(store, path):
+        constructor_calls.append(path)
+        return original(store, path)
+
+    monkeypatch.setattr(EventStore, "__init__", observed_constructor)
+    with pytest.raises(IntegrityViolation, match="has no binding"):
+        _reopen(local, dirname=directory.name)
+    assert constructor_calls == [str(db)]
 
 
 @pytest.mark.parametrize("token,wrong_uid", [("fixture-agent", False), ("fixture-human", True)])

@@ -86,9 +86,13 @@ def _apply(state: ReplayState, envelope: Dict[str, Any]) -> None:
 
     payload = envelope["payload"]
     event_type = payload["eventType"]
+    # Historical replay projections may carry only the payload discriminant.
+    # Inspect an optional envelope discriminant without making it mandatory.
+    envelope_type = envelope.get("eventType")
     if (
-        stream_id.startswith("meeting-") or event_type in MEETING_EVENT_TYPES
-        or envelope["eventType"] in MEETING_EVENT_TYPES
+        stream_id.startswith("meeting-")
+        or (isinstance(event_type, str) and event_type in MEETING_EVENT_TYPES)
+        or (isinstance(envelope_type, str) and envelope_type in MEETING_EVENT_TYPES)
     ):
         raise IntegrityViolation("private meeting events require meeting-only replay")
     current = state.aggregates.get(stream_id)
