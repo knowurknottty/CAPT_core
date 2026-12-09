@@ -17,6 +17,7 @@ from .aggregates.meeting_state import (
     MeetingAction, MeetingError, MeetingEvent, MeetingState, apply_event, identifier, integer,
     meeting_identifier,
 )
+from .errors import ConcurrencyConflict
 
 
 class AuthenticatedOwnerBoundary(Protocol):
@@ -57,6 +58,8 @@ class MeetingJournal(Protocol):
     Return the original persisted event on an exact duplicate; return a
     conflict for same owner/request ID with different fingerprint. A transport
     failure after commit must not be translated into success or auto-replayed.
+    A typed stale CAS conflict can be reconciled only by an exact receipt read.
+    This does not require or imply a shared snapshot across separate port calls.
     """
 
     def lookup(self, owner_id: str, request_id: str) -> MeetingEvent | None: ...
@@ -153,12 +156,20 @@ class InternalMeetingService:
         fingerprint = _hash("capt-meeting-request-v1", [
             owner, meeting_id, request_id, expected_version, type(action).__name__, asdict(action),
         ])
-        prior = self._journal.lookup(owner, request_id)
-        if prior is not None:
+        def existing_receipt() -> MeetingReceipt | None:
+            if self._boundary.owner_id() != owner:
+                raise MeetingError("native owner authentication required")
+            prior = self._journal.lookup(owner, request_id)
+            if prior is None:
+                return None
             self._check_receipt_binding(
                 prior, owner, request_id, meeting_id, expected_version, fingerprint, action,
             )
             return _receipt(prior)
+
+        receipt = existing_receipt()
+        if receipt is not None:
+            return receipt
 
         current: MeetingState | None = None
         for persisted in self._journal.history(meeting_id):
@@ -167,6 +178,11 @@ class InternalMeetingService:
             raise MeetingError("meeting owner or identity mismatch")
         version = current.version if current is not None else 0
         if expected_version != version:
+            # A winning exact duplicate may have committed after the initial
+            # lookup; only its historical receipt can resolve this stale read.
+            receipt = existing_receipt()
+            if receipt is not None:
+                return receipt
             raise MeetingError("stale meeting revision")
 
         now = self._dependencies.now_ms()
@@ -190,7 +206,13 @@ class InternalMeetingService:
                 or not now < ref.expires_at_ms <= next_state.specification.expires_at_ms
             ):
                 raise MeetingError("unverified or out-of-scope contribution artifact")
-        committed = self._journal.append(version, event)
+        try:
+            committed = self._journal.append(version, event)
+        except ConcurrencyConflict:
+            receipt = existing_receipt()
+            if receipt is not None:
+                return receipt
+            raise
         self._check_receipt_binding(
             committed, owner, request_id, meeting_id, expected_version, fingerprint, action,
         )

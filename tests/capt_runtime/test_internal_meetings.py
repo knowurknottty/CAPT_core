@@ -10,6 +10,7 @@ from capt_runtime.aggregates.meeting_state import (
     ArenaSubject, Contribute, Convene, CouncilSubject, End, EndReason, MeetingError, apply_event,
 )
 from capt_runtime.arena2_clawroulette import ArenaCampaignIdentity
+from capt_runtime.errors import ConcurrencyConflict, IdempotencyConflict, IntegrityViolation
 from capt_runtime.meeting_service import InternalMeetingService, StoredContribution
 from desktop.ipc_principal import PRINCIPAL_HUMAN, human_peer_denial, match_principal
 
@@ -271,3 +272,107 @@ def test_replay_does_not_accept_wrong_owner_stale_time_or_wrong_stream(world):
         apply_event(base, replace(joined, version=3))
     with pytest.raises(MeetingError, match="not convened"):
         apply_event(None, joined)
+
+
+@pytest.mark.parametrize("window", ["before-history", "before-cas"])
+@pytest.mark.parametrize("winner_kind", ["exact", "different-fingerprint", "other-request"])
+def test_admission_race_recovers_only_exact_persisted_receipt(world, monkeypatch, window, winner_kind):
+    _, deps, journal, api = world
+    meeting = _convene(world).meeting_id
+    api.join("join", meeting, 1)
+    action = deps.private_artifact(meeting)
+    alternate = deps.private_artifact(meeting, b"another contribution", artifact_id="other-note")
+    real_history, real_append = journal.history, journal.append
+    winner = None
+    attempts = 0
+
+    def commit_winner():
+        nonlocal winner
+        deps.now = 101
+        winner = api.participate(
+            "other-request" if winner_kind == "other-request" else "p",
+            meeting, 2, alternate if winner_kind == "different-fingerprint" else action,
+        )
+        deps.now = 102
+
+    def race_history(meeting_id):
+        monkeypatch.setattr(journal, "history", real_history)
+        commit_winner()
+        return real_history(meeting_id)
+
+    def race_append(version, event):
+        nonlocal attempts
+        attempts += 1
+        monkeypatch.setattr(journal, "append", real_append)
+        commit_winner()
+        # The transactional CAS sees the winner. The original must not append again.
+        monkeypatch.setattr(journal, "append", lambda *_: pytest.fail("mutation retried"))
+        raise ConcurrencyConflict(event.meeting_id, version, version + 1)
+
+    if window == "before-history":
+        monkeypatch.setattr(journal, "history", race_history)
+    else:
+        monkeypatch.setattr(journal, "append", race_append)
+
+    if winner_kind == "exact":
+        assert api.participate("p", meeting, 2, action) == winner
+        assert winner.occurred_at_ms == 101
+    elif winner_kind == "different-fingerprint":
+        with pytest.raises(MeetingError, match="identity conflict"):
+            api.participate("p", meeting, 2, action)
+    elif window == "before-history":
+        with pytest.raises(MeetingError, match="stale meeting revision"):
+            api.participate("p", meeting, 2, action)
+    else:
+        with pytest.raises(ConcurrencyConflict):
+            api.participate("p", meeting, 2, action)
+    assert attempts == (window == "before-cas")
+    assert len(journal.history(meeting)) == 3
+
+
+def test_race_recovery_reauthenticates_before_receipt_lookup(world, monkeypatch):
+    boundary, _, journal, api = world
+    meeting = _convene(world).meeting_id
+    real_history, lookup = journal.history, journal.lookup
+    lookup_count = 0
+
+    def racing_history(meeting_id):
+        monkeypatch.setattr(journal, "history", real_history)
+        api.join("same", meeting, 1)
+        boundary.uid = -1
+        return real_history(meeting_id)
+
+    def count_lookup(*args):
+        nonlocal lookup_count
+        lookup_count += 1
+        return lookup(*args)
+
+    monkeypatch.setattr(journal, "history", racing_history)
+    monkeypatch.setattr(journal, "lookup", count_lookup)
+    with pytest.raises(MeetingError, match="native owner authentication required"):
+        api.join("same", meeting, 1)
+    assert lookup_count == 2  # original miss plus winner lookup, not a recovery read
+
+
+@pytest.mark.parametrize("error_type", [IntegrityViolation, IdempotencyConflict, ConnectionError, MeetingError])
+def test_append_errors_other_than_stale_cas_are_not_receipt_recovery(world, monkeypatch, error_type):
+    _, _, journal, api = world
+    meeting = _convene(world).meeting_id
+    append, lookup = journal.append, journal.lookup
+    external_lookups = 0
+
+    def count_lookup(*args):
+        nonlocal external_lookups
+        external_lookups += 1
+        return lookup(*args)
+
+    def append_then_raise(version, event):
+        append(version, event)
+        raise error_type("synthetic append boundary failure")
+
+    monkeypatch.setattr(journal, "lookup", count_lookup)
+    monkeypatch.setattr(journal, "append", append_then_raise)
+    with pytest.raises(error_type, match="synthetic append boundary failure"):
+        api.join("same", meeting, 1)
+    assert external_lookups == 1
+    assert len(journal.history(meeting)) == 2

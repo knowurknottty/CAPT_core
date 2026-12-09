@@ -455,3 +455,36 @@ os._exit(80)
         assert journal._store.head_sequence() == 2
     finally:
         journal.close()
+
+
+def test_durable_exact_receipt_wins_between_journal_lookup_and_history(local, monkeypatch):
+    _, _, boundary = local
+    original = _open(local)
+    duplicate = _reopen(local)
+    deps = FixtureDependencies()
+    original_api = InternalMeetingService(boundary, deps, original)
+    duplicate_api = InternalMeetingService(boundary, deps, duplicate)
+    try:
+        meeting = _convene(original_api, deps).meeting_id
+        real_lookup = original.lookup
+        misses = 0
+        winner = None
+
+        def interleaved_lookup(owner_id, request_id):
+            nonlocal misses, winner
+            prior = real_lookup(owner_id, request_id)
+            if request_id == "same-join" and prior is None:
+                misses += 1
+                if misses == 2:
+                    deps.now = 102
+                    winner = duplicate_api.join(request_id, meeting, 1)
+            return prior
+
+        monkeypatch.setattr(original, "lookup", interleaved_lookup)
+        assert original_api.join("same-join", meeting, 1) == winner
+        assert misses == 2
+        assert original.history(meeting)[-1].occurred_at_ms == 102
+        assert len(original.history(meeting)) == 2
+    finally:
+        original.close()
+        duplicate.close()
