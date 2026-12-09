@@ -84,6 +84,19 @@ def cmd_council(args) -> int:
     return 0
 
 
+
+def cmd_clawroulette(args) -> int:
+    from capt_ui.operator.clawroulette import ClawRouletteError, inspect
+    try:
+        outcome = inspect(node=args.node, checkout=args.client, state=args.state,
+                          endpoint=args.endpoint, room=args.room, after=args.after)
+    except ClawRouletteError as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+    _out(outcome, args.json)
+    return 0
+
+
 def cmd_dashboard(args) -> int:
     op = _op()
     d = op.dashboard()
@@ -200,6 +213,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     c.add_argument("--preview", type=int, default=64)
     c.add_argument("--json", action="store_true")
 
+    claw = sub.add_parser("clawroulette", help="inspect a pinned local v3 council journal")
+    claw.add_argument("--node", type=Path, required=True)
+    claw.add_argument("--client", type=Path, required=True)
+    claw.add_argument("--state", type=Path, required=True)
+    claw.add_argument("--endpoint", required=True)
+    claw.add_argument("--room", required=True)
+    claw.add_argument("--after", type=int, default=0)
+    claw.add_argument("--json", action="store_true")
+
     d = sub.add_parser("dashboard")
     d.add_argument("--json", action="store_true")
 
@@ -234,6 +256,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = p.parse_args(argv)
     handlers = {
         "status": cmd_status, "council": cmd_council, "dashboard": cmd_dashboard,
+        "clawroulette": cmd_clawroulette,
         "providers": cmd_providers, "capabilities": cmd_capabilities,
         "models": cmd_models,
         "verbosity": cmd_verbosity, "memory": cmd_memory, "onramp": cmd_onramp,
