@@ -23,7 +23,7 @@ from .aggregates.meeting_state import (
 )
 from .arena2_clawroulette import ArenaCampaignIdentity
 from .contracts import require
-from .errors import IntegrityViolation
+from .errors import ConcurrencyConflict, IntegrityViolation
 from .meeting_service import AuthenticatedOwnerBoundary
 from .store import AppendRequest, EventStore, MEETING_EVENT_TYPES
 
@@ -386,6 +386,9 @@ class PrivateMeetingJournal:
         current = None
         for persisted in self.history(event.meeting_id):
             current = apply_event(current, persisted)
+        actual_version = current.version if current is not None else 0
+        if actual_version != expected_version:
+            raise ConcurrencyConflict(stream, expected_version, actual_version)
         state = apply_event(current, event)
         at = _timestamp(event.occurred_at_ms)
         cid = _command_id(self._binding, event.request_id)
