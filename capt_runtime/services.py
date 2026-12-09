@@ -249,8 +249,8 @@ class RuntimeService(object):
         }
 
     def _build_task_from_intent(self, intent: Dict[str, Any], task_id: str) -> Dict[str, Any]:
-        scope = intent.get("scope") or {"kind": "filesystem", "rootPath": "/tmp", "recursive": False}
-        if "recursive" not in scope:
+        scope = intent.get("scope", {"kind": "filesystem", "rootPath": "/tmp", "recursive": False})
+        if scope.get("kind") == "filesystem" and "recursive" not in scope:
             scope = {**scope, "recursive": False}
         return {
             "taskId": task_id,
@@ -275,8 +275,8 @@ class RuntimeService(object):
     def _build_approval_request_from_intent(
         self, intent: Dict[str, Any], task_id: str, request_id: str
     ) -> Dict[str, Any]:
-        scope = intent.get("scope") or {"kind": "filesystem", "rootPath": "/tmp", "recursive": False}
-        if "recursive" not in scope:
+        scope = intent.get("scope", {"kind": "filesystem", "rootPath": "/tmp", "recursive": False})
+        if scope.get("kind") == "filesystem" and "recursive" not in scope:
             scope = {**scope, "recursive": False}
         return {
             "schemaVersion": "1.0.0",
