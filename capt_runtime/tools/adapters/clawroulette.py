@@ -199,6 +199,33 @@ class ClawRouletteFixtureAdapter:
         self._require_previous_settled()
         self._transport.check(effect)
 
+    def _confirmation_matches(self, effect: RoomEffect, proof: object) -> bool:
+        if not isinstance(proof, dict):
+            return False
+        seat = self._transport.seat
+        required = {
+            "protocol": "recorded-durable-v3", "room_id": seat.room_id,
+            "host_member_id": seat.host_member_id, "endpoint": seat.endpoint,
+            "seat_id": seat.seat_id, "command_id": effect.command_id,
+            "data_digest": effect.data_digest, "network_attested": False,
+        }
+        if (any(proof.get(key) != value for key, value in required.items())
+                or proof.get("network_attested") is not False
+                or type(proof.get("sequence")) is not int
+                or not 0 <= proof["sequence"] <= 2**53 - 1):
+            return False
+        fields = set(required) | {"kind", "member_id", "sequence"}
+        if effect.operation == JOIN:
+            return (set(proof) == fields and proof.get("kind") == "join_and_roster"
+                    and isinstance(proof.get("member_id"), str) and _UUID.fullmatch(proof["member_id"]) is not None
+                    and proof["member_id"] != seat.host_member_id)
+        return (set(proof) == fields | {"reply_to", "wire_sha256"}
+                and isinstance(proof.get("kind"), str)
+                and proof["kind"] in {"own_echo", "durable_lookup", "durable_replay"}
+                and proof.get("reply_to") is None and proof.get("member_id") == effect.member_id
+                and proof["sequence"] > 0 and isinstance(proof.get("wire_sha256"), str)
+                and re.fullmatch(r"[a-f0-9]{64}", proof["wire_sha256"]) is not None)
+
     def execute_observed(self, request: dict, observe_effect) -> dict:
         effect = RoomEffect.from_request(request, self._transport.seat)
         with self._transport.lock():
@@ -211,7 +238,7 @@ class ClawRouletteFixtureAdapter:
             self._transport.bind_execution(ToolBroker.execution_id(request["idempotencyKey"]))
             self._transport.enqueue(effect)
             state, proof = self._transport.confirmation(effect)
-            if state == "confirmed" and proof is not None:
+            if state == "confirmed" and self._confirmation_matches(effect, proof):
                 identity = digest(proof)
                 observe_effect(identity)
                 return {
@@ -223,6 +250,8 @@ class ClawRouletteFixtureAdapter:
                     ],
                     "error": None,
                 }
+            if state not in ("queued", "inflight", "unknown"):
+                state = "unknown"
             # Even a failed local command may have reached the durable queue.
             # Never make retry possible by projecting negatives as no effect.
             return {

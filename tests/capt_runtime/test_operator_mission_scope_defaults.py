@@ -51,7 +51,7 @@ def test_scope_defaults_apply_to_filesystem_only(tmp_path, scope, expected):
 
 
 @pytest.mark.parametrize("scope", [
-    {}, {"kind": "unsupported"}, {"kind": "tool", "toolIds": ["fixture.tool"], "recursive": False},
+    None, [], 7, {}, {"kind": "unsupported"}, {"kind": "tool", "toolIds": ["fixture.tool"], "recursive": False},
     {"kind": "filesystem", "rootPath": "relative"},
     {"kind": "filesystem", "rootPath": "/tmp/fixture", "recursive": "false"},
 ])

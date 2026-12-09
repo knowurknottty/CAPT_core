@@ -39,6 +39,7 @@ class FixtureTransport:
         self.actions = []
         self.fence = None
         self.outcome = "confirmed"
+        self.proof_override = {}
 
     def lock(self):
         return nullcontext()
@@ -60,7 +61,10 @@ class FixtureTransport:
             "protocol": "recorded-durable-v3", "room_id": ROOM, "member_id": MEMBER,
             "command_id": effect.command_id, "kind": "own_echo", "sequence": 11,
             "reply_to": None, "wire_sha256": sha256(SECRET).hexdigest(),
+            "endpoint": self.seat.endpoint, "host_member_id": HOST, "seat_id": self.seat.seat_id,
+            "data_digest": effect.data_digest, "network_attested": False,
         }
+        proof.update(self.proof_override)
         return self.outcome, proof if self.outcome == "confirmed" else None
 
 
@@ -177,6 +181,23 @@ def test_wrong_target_session_payload_or_command_denied(fixture_broker, mutation
     request["operationFingerprint"] = tool_request_fingerprint(request)
     assert _fire(runtime, request, operator, session)["status"] == "denied"
     assert transport.actions == []
+
+
+@pytest.mark.parametrize("patch", [
+    {"room_id": HOST}, {"host_member_id": MEMBER}, {"seat_id": "wrong"},
+    {"command_id": "capt-wrong"}, {"data_digest": _sha(b"wrong")},
+    {"member_id": HOST}, {"sequence": True}, {"wire_sha256": "malformed"},
+    {"unexpected": SECRET.decode()}, {"network_attested": True},
+])
+def test_broker_never_upgrades_wrong_or_unsafe_confirmation(fixture_broker, patch):
+    runtime, transport = fixture_broker
+    transport.proof_override = patch
+    request, operator, session = _admit(runtime, transport)
+    result = _fire(runtime, request, operator, session)
+    assert result["status"] == "indeterminate"
+    assert result["result"]["sideEffectIdentity"] is None
+    assert SECRET.decode() not in str(result)
+    assert len(transport.actions) == 1
 
 
 @pytest.mark.parametrize("outcome", ["queued", "inflight", "unknown"])

@@ -213,7 +213,7 @@ class PinnedLoopbackSeatTransport:
             "protocol": "recorded-durable-v3", "endpoint": self.seat.endpoint,
             "room_id": self.seat.room_id, "host_member_id": self.seat.host_member_id,
             "seat_id": self.seat.seat_id, "command_id": effect.command_id,
-            "network_attested": False,
+            "data_digest": effect.data_digest, "network_attested": False,
         }
         if not (isinstance(body, dict) and isinstance(detail, dict) and _uuid(detail.get("member"))):
             return "unknown", None
