@@ -16,7 +16,7 @@ from .models import (
 from .provider_runner import BoundedPromptCompilerRunner
 from .router import PromptRoute, route_stages
 from .stages import StructuredStageResult, render_execution_prompt
-from .repository_intelligence import stage_repository_context
+from .engineering import ENGINEERING_STAGES, EngineeringCompilation
 
 
 class PromptCompiler:
@@ -85,21 +85,29 @@ class PromptCompiler:
         records = []
         unresolved = []
         acceptance_criteria = ()
+        previous_stage = None
+        # FORGE/SIGMA share one pinned repository snapshot and pass through
+        # deterministic admission (engineering.py) before they can shape the
+        # execution prompt. OMNI/META handling below is unchanged.
+        engineering = EngineeringCompilation(request.original_prompt, request.target_root)
         for stage in route:
             stage_context = None
-            if stage in (PromptStageName.FORGE, PromptStageName.SIGMA):
-                expectations = list(acceptance_criteria)
-                if not expectations:
-                    expectations = [
-                        "Implement the operator objective and produce evidence satisfying its stated success criteria."
-                    ]
-                stage_context = stage_repository_context(
-                    request.target_root, request.original_prompt, expectations
-                )
+            if stage in ENGINEERING_STAGES:
+                stage_context = engineering.stage_context(stage, acceptance_criteria, previous_stage)
             result = self._runner.run(
                 stage, request, self._provider, current_prompt=current_prompt, stage_context=stage_context
             )
             self.admit_stage_result(request, result)
+            if stage in ENGINEERING_STAGES:
+                step = engineering.admit(stage, current_prompt, result)
+                records.append(self._record(
+                    stage, current_prompt, step.prompt, True, evidence_digest=step.evidence_digest
+                ))
+                unresolved.extend(step.unresolved)
+                acceptance_criteria = step.acceptance_criteria
+                current_prompt = step.prompt
+                previous_stage = stage
+                continue
             # META critiques and learns from OMNI; it does not rewrite the execution prompt.
             next_prompt = (
                 current_prompt
@@ -110,6 +118,7 @@ class PromptCompiler:
             unresolved.extend(result.ambiguities)
             acceptance_criteria = result.success_criteria
             current_prompt = next_prompt
+            previous_stage = stage
 
         # Model-generated ambiguities are advisory review notes, not approval vetoes.
         # True clarification blockers are handled before model execution by
@@ -140,6 +149,8 @@ class PromptCompiler:
         input_prompt: str,
         output_prompt: str,
         execution_enabled: bool,
+        *,
+        evidence_digest: str = "",
     ) -> PromptStageRecord:
         provider = self._provider or CompilerProvider("", "", "")
         return PromptStageRecord(
@@ -151,6 +162,7 @@ class PromptCompiler:
             provider_id=provider.provider_id,
             model=provider.model,
             endpoint_class=provider.endpoint_class,
+            evidence_digest=evidence_digest,
         )
 
     def _disabled_records(
