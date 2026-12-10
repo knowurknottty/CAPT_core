@@ -23,25 +23,49 @@ def _require_human(metadata: Dict[str, Any]) -> None:
         raise AuthorityViolation("PROMPT_PROPOSAL_MUST_BE_HUMAN_AUTHORED")
 
 
+_STAGE_RATIONALE_MAX = 8192
+
+
 def _stage_record(record: Any, proposal: Any) -> Dict[str, Any]:
+    """Project one compiler stage record into the durable contract shape.
+
+    Every per-stage field carries what *that* stage produced. Earlier code
+    copied proposal-wide questions and the final acceptance criteria into
+    every record, credited disabled stages with them, and wrote constant
+    empty assumptions/constraints, so the ledger could not show which stage
+    introduced which criterion. ``confidence`` is not a calibrated model
+    probability; the contract requires a number, so it encodes execution
+    (1.0 executed, 0.0 not executed) and ``limitations`` says so.
+    """
     provenance = {"stage": record.stage.value, "version": record.version,
                   "inputDigest": record.input_digest, "outputDigest": record.output_digest,
                   "provider": record.provider_id, "model": record.model,
                   "endpointClass": record.endpoint_class,
                   "executionEnabled": record.execution_enabled}
+    executed = bool(record.execution_enabled)
+    summary = str(getattr(record, "summary", "") or "")
+    rationale = proposal.rationale or "Bounded prompt-intelligence stage."
+    if executed and summary:
+        rationale = (rationale + " Stage outcome: " + summary)[:_STAGE_RATIONALE_MAX]
+    limitations = ["Advisory compilation only; no execution or verification authority.",
+                   "confidence encodes stage execution (1.0 executed, 0.0 not executed); "
+                   "it is not a calibrated model confidence."]
+    if not executed:
+        limitations.append("Stage did not execute; it contributed no assumptions, questions, or criteria.")
     return {
         "stage": record.stage.value, "version": record.version,
         "proposedPromptDigest": record.output_digest,
-        "rationale": proposal.rationale or "Bounded prompt-intelligence stage.",
-        "assumptions": [], "unresolvedQuestions": list(proposal.unresolved_questions),
-        "constraintsAdded": [],
-        "acceptanceCriteriaAdded": list(proposal.verification_contract.acceptance_criteria),
-        "confidence": 1.0 if record.execution_enabled else 0.0,
-        "limitations": ["Advisory compilation only; no execution or verification authority."],
+        "rationale": rationale,
+        "assumptions": list(getattr(record, "assumptions", ()) or ()),
+        "unresolvedQuestions": list(getattr(record, "ambiguities", ()) or ()),
+        "constraintsAdded": list(getattr(record, "constraints_added", ()) or ()),
+        "acceptanceCriteriaAdded": list(getattr(record, "acceptance_criteria_added", ()) or ()),
+        "confidence": 1.0 if executed else 0.0,
+        "limitations": limitations,
         "provenanceDigest": digest(provenance),
         "provider": record.provider_id or None, "model": record.model or None,
         "endpointClass": record.endpoint_class or None,
-        "executionEnabled": bool(record.execution_enabled),
+        "executionEnabled": executed,
         "inputDigest": record.input_digest,
     }
 

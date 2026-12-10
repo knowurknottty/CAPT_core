@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import http.client
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, replace
@@ -336,17 +337,50 @@ class OpenAICompatiblePromptCompilerTransport:
             if self.selection.endpoint_class == "remote":
                 raise OSError("prompt compiler response envelope interrupted") from exc
             raise ValueError("prompt compiler returned malformed response envelope") from exc
-        choices = envelope.get("choices") if isinstance(envelope, dict) else None
-        first_choice = (choices or [{}])[0] if isinstance(choices, list) else {}
-        if isinstance(first_choice, dict) and first_choice.get("finish_reason") == "length":
-            raise ValueError("prompt compiler structured response truncated at output token limit")
-        content = first_choice.get("message", {}).get("content") if isinstance(first_choice, dict) else None
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("prompt compiler returned no structured content")
-        result = json.loads(content)
-        if not isinstance(result, dict):
-            raise ValueError("prompt compiler stage output must be an object")
-        return result
+        return _structured_content(envelope)
+
+
+_FENCED_JSON = re.compile(r"\A```(?:json)?[ \t]*\n(?P<body>.*)\n```\Z", re.DOTALL | re.IGNORECASE)
+
+
+def _structured_content(envelope: Any) -> Mapping[str, Any]:
+    """Extract exactly one JSON object from a chat-completions envelope.
+
+    Every malformed shape maps to ValueError (STRUCTURED_RESPONSE_INVALID), so
+    FailoverPromptCompiler can record a safe diagnostic. Previously a
+    ``"message": null`` choice raised AttributeError, which escaped the
+    failover's (OSError, TimeoutError, ValueError) handler and aborted the
+    whole proposal command instead of degrading to compiler_unavailable.
+    """
+    choices = envelope.get("choices") if isinstance(envelope, dict) else None
+    first_choice = choices[0] if isinstance(choices, list) and choices else None
+    if not isinstance(first_choice, dict):
+        raise ValueError("prompt compiler returned no completion choice")
+    if first_choice.get("finish_reason") == "length":
+        raise ValueError("prompt compiler structured response truncated at output token limit")
+    message = first_choice.get("message")
+    if not isinstance(message, dict):
+        raise ValueError("prompt compiler returned no message")
+    if isinstance(message.get("refusal"), str) and message["refusal"].strip():
+        # Never copy refusal text: it can echo prompt fragments.
+        raise ValueError("prompt compiler refused the structured stage")
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("prompt compiler returned no structured content")
+    text = content.strip()
+    # Some local OpenAI-compatible servers ignore response_format and wrap the
+    # object in one Markdown fence. Unwrap only a fence spanning the whole
+    # reply; any prose before or after the object still fails closed.
+    fenced = _FENCED_JSON.match(text)
+    if fenced:
+        text = fenced.group("body").strip()
+    try:
+        result = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("prompt compiler returned malformed structured content") from exc
+    if not isinstance(result, dict):
+        raise ValueError("prompt compiler stage output must be an object")
+    return result
 
 
 def _compiler_from_selection(selection: PromptCompilerSelection):

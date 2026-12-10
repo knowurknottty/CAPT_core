@@ -15,7 +15,8 @@ from .models import (
 )
 from .provider_runner import BoundedPromptCompilerRunner
 from .router import PromptRoute, route_stages
-from .stages import StructuredStageResult, render_execution_prompt
+from .models import _dedupe
+from .stages import STAGE_CONTRACT_VERSION, StructuredStageResult, render_execution_prompt
 from .repository_intelligence import stage_repository_context
 
 
@@ -83,8 +84,9 @@ class PromptCompiler:
 
         current_prompt = request.original_prompt
         records = []
-        unresolved = []
-        acceptance_criteria = ()
+        unresolved: list[str] = []
+        acceptance_criteria: Tuple[str, ...] = ()
+        omni_result: Optional[StructuredStageResult] = None
         for stage in route:
             stage_context = None
             if stage in (PromptStageName.FORGE, PromptStageName.SIGMA):
@@ -96,25 +98,45 @@ class PromptCompiler:
                 stage_context = stage_repository_context(
                     request.target_root, request.original_prompt, expectations
                 )
+            elif stage is PromptStageName.META and omni_result is not None:
+                # META critiques OMNI's structure, not only its rendering.
+                stage_context = {"omniResult": omni_result.as_context()}
             result = self._runner.run(
                 stage, request, self._provider, current_prompt=current_prompt, stage_context=stage_context
             )
             self.admit_stage_result(request, result)
-            # META critiques and learns from OMNI; it does not rewrite the execution prompt.
-            next_prompt = (
-                current_prompt
-                if stage is PromptStageName.META
-                else render_execution_prompt(current_prompt, result)
-            )
-            records.append(self._record(stage, current_prompt, next_prompt, True))
+            if stage is PromptStageName.META:
+                # META critiques and learns from OMNI; it never rewrites the
+                # execution prompt. Its criteria are additive verification
+                # checks, so they extend (never replace) the contract: an
+                # empty or partial META list must not erase OMNI's criteria
+                # that the execution prompt still states.
+                next_prompt = current_prompt
+                added = tuple(
+                    item for item in _dedupe(acceptance_criteria + result.success_criteria)
+                    if item not in acceptance_criteria
+                )
+                acceptance_criteria = acceptance_criteria + added
+            else:
+                next_prompt = render_execution_prompt(
+                    current_prompt, result, original_prompt=request.original_prompt
+                )
+                added = result.success_criteria
+                acceptance_criteria = result.success_criteria
+            if stage is PromptStageName.OMNI:
+                omni_result = result
+            records.append(self._record(
+                stage, current_prompt, next_prompt, True, result=result, criteria_added=added
+            ))
             unresolved.extend(result.ambiguities)
-            acceptance_criteria = result.success_criteria
             current_prompt = next_prompt
 
         # Model-generated ambiguities are advisory review notes, not approval vetoes.
         # True clarification blockers are handled before model execution by
-        # _requires_clarification(route), where CAPT can prove the operator
-        # objective/scope is too underspecified to bind safely.
+        # route.requires_clarification, where CAPT can prove the operator
+        # objective/scope is too underspecified to bind safely. Advisory
+        # questions are still rendered into the execution prompt (see
+        # render_execution_prompt) so the executor cannot silently decide them.
         status = "ready_for_approval"
         return self._proposal(
             request,
@@ -123,16 +145,13 @@ class PromptCompiler:
             proposed_prompt=current_prompt,
             stage_records=tuple(records),
             requested_capabilities=request.requested_capabilities,
-            unresolved_questions=tuple(unresolved),
+            unresolved_questions=_dedupe(unresolved),
             verification_contract=PromptVerificationContract(acceptance_criteria),
         )
 
     @staticmethod
     def _requires_clarification(route: PromptRoute) -> bool:
-        return (
-            route.stage_chain == (PromptStageName.OMNI,)
-            and "clarification" in route.rationale.lower()
-        )
+        return bool(getattr(route, "requires_clarification", False))
 
     def _record(
         self,
@@ -140,17 +159,25 @@ class PromptCompiler:
         input_prompt: str,
         output_prompt: str,
         execution_enabled: bool,
+        *,
+        result: Optional[StructuredStageResult] = None,
+        criteria_added: Tuple[str, ...] = (),
     ) -> PromptStageRecord:
         provider = self._provider or CompilerProvider("", "", "")
         return PromptStageRecord(
             stage=stage,
-            version="1",
+            version=STAGE_CONTRACT_VERSION,
             execution_enabled=execution_enabled,
             input_digest=digest(input_prompt),
             output_digest=digest(output_prompt),
             provider_id=provider.provider_id,
             model=provider.model,
             endpoint_class=provider.endpoint_class,
+            summary=result.outcome if result is not None else "",
+            assumptions=result.assumptions if result is not None else (),
+            ambiguities=result.ambiguities if result is not None else (),
+            constraints_added=result.constraints if result is not None else (),
+            acceptance_criteria_added=tuple(criteria_added),
         )
 
     def _disabled_records(
