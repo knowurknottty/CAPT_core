@@ -620,7 +620,14 @@ class CaptTUI(App):
             return
         engine = str(self.query_one("#enhancement-select", Select).value)
         if engine != "OFF" and not self._enhancement_ready:
-            if self._prompt_proposal.get("status") == "clarification_required":
+            if self._prompt_proposal.get("status") == "blocked":
+                self._show_output(
+                    "Approval blocked locally: the enhanced prompt is blocked (refused FORGE/SIGMA stage or an "
+                    "operator decision is required). Review the [BLOCKED] items, or set enhancement OFF to approve "
+                    "your original prompt."
+                )
+                self.notify("Enhanced prompt is blocked.", severity="warning")
+            elif self._prompt_proposal.get("status") == "clarification_required":
                 self._show_output(
                     "Approval blocked locally: clarification is required before this PromptProposal can be approved."
                 )

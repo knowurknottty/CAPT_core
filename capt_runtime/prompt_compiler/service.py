@@ -99,7 +99,9 @@ class PromptCompiler:
             )
             self.admit_stage_result(request, result)
             if stage in ENGINEERING_STAGES:
-                step = engineering.admit(stage, current_prompt, result)
+                step = engineering.admit(
+                    stage, current_prompt, result, upstream_criteria=acceptance_criteria
+                )
                 records.append(self._record(
                     stage, current_prompt, step.prompt, True, evidence_digest=step.evidence_digest
                 ))
@@ -125,6 +127,14 @@ class PromptCompiler:
         # _requires_clarification(route), where CAPT can prove the operator
         # objective/scope is too underspecified to bind safely.
         status = "ready_for_approval"
+        # FORGE/SIGMA blockers are deterministic, not model opinions: a stage
+        # contract refused by admission, or a reserved decision only the
+        # operator can make. The enhanced prompt is then not eligible for
+        # approval (enforced again in request_prompt_proposal_approval).
+        blockers = engineering.blockers
+        if blockers:
+            status = "blocked"
+            unresolved.extend("[BLOCKED] " + reason for reason in blockers)
         return self._proposal(
             request,
             route,

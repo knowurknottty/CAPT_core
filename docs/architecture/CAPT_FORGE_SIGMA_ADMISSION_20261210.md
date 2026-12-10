@@ -48,6 +48,30 @@ shared loop noted below.
   ambiguities carried from every engineering stage; operator decisions
   section; items SIGMA dropped shown for review; a completion rule.
 
+## Revision 2: Intent Compiler Integration Mandate R1 (FORGE/SIGMA items)
+
+Admission version `forge-sigma-admission/2`. OMNI/META items in the mandate
+belong to PR #269 and are not addressed here.
+
+| Mandate item | Status in this PR | Evidence |
+|---|---|---|
+| IC-03 refused stage carried forward as ready; A11, B8 | Closed for FORGE/SIGMA. New `compilationStatus` value `blocked` (schema + regenerated bindings) | `test_a11_*`, `test_forge_completion_claim_*` |
+| IC-04 approval builder reachable from ineligible state; B14, B22 | Closed for `blocked` only: `request_prompt_proposal_approval` refuses `selection=upgrade` before the approval builder, and execution-time binding re-checks. Original/edited stay available. `clarification_required` semantics are unchanged (OMNI/META scope) | `test_b14_*`, `test_b22_*`, `test_execution_time_check_*` |
+| IC-06 later stage erases or demotes earlier items; A13 | Closed for FORGE/SIGMA: constraints, criteria, and inputs from earlier stages (including the criteria handed in from OMNI/META) are conserved; omitted ones stay binding and are listed as carried | `test_a13_*`, `test_items_sigma_omits_*` |
+| IC-07 category mention treated as permission; B1–B4 | Partly closed: per-clause, all-category checks; operator prohibition is never permission (`E-REQ-RESERVED-CONFLICT`); affirmative terms must match the operator's own affirmative terms; repository text never counts. Still lexical: no typed operator decision records yet | `test_b1_*`..`test_b4_*` |
+| IC-08 admitted inputs omitted | Closed: rendered and conserved | `test_b7_*` |
+| IC-11 snapshot bounds and refusal identity; B12 | Partly closed: entry and wall-clock bounds, excluded-list cap, recorded truncation reasons, digest on refused stages. Not done: execution-time tree re-check | `test_b12_*` |
+| IC-12 case folding; A12 | Closed in the engineering layer (exact comparison). PR #269's `_model_strings` case-folds and NFC-normalizes all stage items, which would re-break A12 after merge | `test_a12_*` |
+| IC-14 advisory vs blocker | Partly closed: refusal and open reserved decisions are deterministic blockers. Model-reported ambiguities stay advisory (no deterministic basis to block on them) | `test_open_reserved_decision_*` |
+| B17 quoted lifecycle literal | Closed: a state token the operator wrote verbatim is a literal | `test_b17_*` |
+| IC-01 actual SDR artifact | Not done. Needs a SIGMA-specific output schema, a persisted artifact type, and UI; scoped as the next increment | — |
+| IC-05 integrate #269 and #270 | Not done here | — |
+
+UI note: the TUI explains `blocked`. The Swift surfaces treat unknown status as
+not selectable (fail closed), so a blocked proposal can only be approved there
+by recompiling or turning enhancement off; a Swift change to offer
+original/edited for `blocked` is not in this PR (no Swift toolchain here).
+
 ## Known limits
 
 * Lexicons are English regular expressions. The seeded-fault corpus in

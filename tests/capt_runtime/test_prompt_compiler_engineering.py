@@ -122,6 +122,9 @@ def test_forge_completion_claim_refuses_stage_and_does_not_advance_prompt(tmp_pa
     # SIGMA still ran on the un-advanced prompt and its admitted contract is final.
     assert sigma.input_digest == forge.input_digest
     assert proposal.proposed_prompt_digest == sigma.output_digest
+    # A refused required stage blocks enhanced eligibility even though SIGMA
+    # later returned a valid-looking contract (IC-03, B8).
+    assert proposal.status == "blocked"
 
 
 def test_legacy_state_tokens_are_never_admitted_into_contract(tmp_path):
@@ -217,15 +220,18 @@ def test_forge_ambiguities_survive_sigma_reconciliation(tmp_path):
     assert "Timeout: 30 min or 30000 ms?" in proposal.unresolved_questions
 
 
-def test_items_sigma_drops_from_forge_are_visible(tmp_path):
+def test_items_sigma_omits_from_forge_are_conserved_not_dropped(tmp_path):
     root = _repo(tmp_path)
     proposal = _compile(root, {
         "FORGE": _stage("FORGE", constraints=["Do not change the public CLI flags"]),
         "SIGMA": _stage("SIGMA", constraints=["preserve CAPT authority boundaries"]),
     })
-    assert "not carried by SIGMA" in proposal.proposed_prompt
-    assert "Do not change the public CLI flags" in proposal.proposed_prompt
+    # Still a binding constraint, not merely a "for review" note (IC-06).
+    constraints = _engineering_section(proposal.proposed_prompt, "Constraints:\n")
+    assert "Do not change the public CLI flags" in constraints
+    assert "Carried forward from earlier stages" in proposal.proposed_prompt
     assert E_DROPPED in _codes(proposal)
+    assert proposal.status == "ready_for_approval"
 
 
 def test_operator_objective_appears_verbatim_once(tmp_path):

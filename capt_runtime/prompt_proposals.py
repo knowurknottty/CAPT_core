@@ -202,6 +202,8 @@ def authoritative_proposal_binding_for_execution(
     proposal = store.require_state(PromptProposalAggregate.stream_id(str(binding["proposalId"])))
     if proposal.get("state") != "active":
         raise AuthorityViolation("PROMPT_PROPOSAL_NOT_ACTIVE_AT_EXECUTION")
+    if binding["selectedPromptKind"] == "upgrade" and proposal.get("compilationStatus") == "blocked":
+        raise AuthorityViolation("PROMPT_PROPOSAL_UPGRADE_NOT_ELIGIBLE_AT_EXECUTION")
     if int(binding["proposalRevision"]) != int(proposal.get("revision", -1)):
         raise AuthorityViolation("PROMPT_PROPOSAL_REVISION_MISMATCH_AT_EXECUTION")
     if str(binding["originalHumanPromptDigest"]) != str(proposal.get("originalPromptDigest")):
@@ -222,6 +224,12 @@ def request_prompt_proposal_approval(service: Any, intent: Dict[str, Any],
     if offered_revision != int(proposal["revision"]):
         raise AuthorityViolation("PROMPT_PROPOSAL_REVISION_MISMATCH")
     selection = str(intent.get("selection", "")).lower()
+    if selection == "upgrade" and proposal.get("compilationStatus") == "blocked":
+        # A blocked compile (refused FORGE/SIGMA stage or open reserved
+        # decision) is never an approval candidate. The operator may still
+        # choose the original or an edited prompt, which are distinct,
+        # operator-authored selections under ordinary runtime policy.
+        raise AuthorityViolation("PROMPT_PROPOSAL_UPGRADE_NOT_ELIGIBLE")
     if selection == "upgrade":
         selected = str(proposal["proposedPrompt"])
     elif selection == "original":

@@ -18,13 +18,24 @@ Design rules (see SIGMA-SDR-003 r0.4.0, section 26):
   dropped silently.
 * Acceptance criteria defined in terms of a compiler emission ("SIGMA emits
   READY") are circular and removed (SIG-REQ-008).
-* Decisions in operator-reserved categories (license, monetization,
-  publication, data retention, network exposure, external spend, service
-  levels) that the operator did not raise are converted into decision requests
-  instead of constraints (SIG-REQ-007).
+* Reserved decisions (license, monetization, publication, data retention,
+  network exposure, external spend, service levels; SIG-REQ-007) are checked
+  per clause and per category.  An affirmative clause is admitted only when
+  the operator's own prompt affirms the same category with the same matched
+  terms.  An operator prohibition never counts as permission; a model clause
+  that contradicts one is a conflict.  Model prohibitions stay constraints.
+  This is a lexical diagnostic that fails toward review, not an authority:
+  CAPT's runtime effect gates still decide what may actually happen.
 * Ambiguities are never resolved by rendering.  They are carried into the
   execution prompt as open items, and a later engineering stage cannot drop
   what an earlier one flagged.
+* Conservation: constraints, criteria, and inputs from earlier stages
+  (including the OMNI/META acceptance criteria) stay in the contract unless a
+  human removes them.  An empty or shorter later list never erases them.
+* Exact identity: items are compared byte-for-byte after trimming.  No case
+  folding or Unicode normalization (``Config.yaml`` != ``config.yaml``).
+* A refused stage or an open reserved decision makes the compile ``blocked``:
+  the enhanced prompt is not eligible for approval.
 * FORGE and SIGMA observe one pinned repository snapshot; its digest is part of
   the rendered prompt, so a HumanApproval of that prompt binds to the evidence
   the stages actually saw.
@@ -47,7 +58,7 @@ from .repository_intelligence import (
 )
 from .stages import StructuredStageResult
 
-ADMISSION_VERSION = "forge-sigma-admission/1"
+ADMISSION_VERSION = "forge-sigma-admission/2"
 
 ENGINEERING_STAGES = frozenset({PromptStageName.FORGE, PromptStageName.SIGMA})
 
@@ -56,8 +67,11 @@ E_STATE_CLAIM = "E-SIGMA-STATE-CLAIM"
 E_COMPLETION_CLAIM = "E-SIGMA-COMPLETION-CLAIM"
 E_CIRCULAR = "E-REQ-CIRCULAR"
 E_RESERVED = "E-REQ-RESERVED"
+E_RESERVED_CONFLICT = "E-REQ-RESERVED-CONFLICT"
 E_STAGE_REFUSED = "E-SIGMA-STAGE-REFUSED"
-E_DROPPED = "W-SIGMA-RECONCILIATION-DROP"
+W_CARRIED = "W-SIGMA-CARRIED-FORWARD"
+# Back-compat alias: rev 1 called carried items "dropped" and excluded them.
+E_DROPPED = W_CARRIED
 
 # Lifecycle / qualification tokens from CAPT and from legacy SIGMA output.
 # A stage that emits one of these is asserting state it cannot know.
@@ -126,6 +140,15 @@ _RESERVED_CATEGORIES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+# Clause splitting for reserved-decision checks.  Compound statements are
+# split so that a prohibition in one clause cannot exempt an affirmative
+# decision in another ("Never expose port 22, and purchase a paid service").
+_CLAUSE_SPLIT = re.compile(
+    r"\s*(?:;|\.\s+|,\s*(?:and|but|then|plus|also)\s+|,\s+(?=[a-z])|\s+(?:and|but|then|plus|also)\s+(?=\w))\s*",
+    re.IGNORECASE,
+)
+
+
 @dataclass(frozen=True)
 class AdmissionFinding:
     code: str
@@ -154,21 +177,73 @@ class EngineeringStageAdmission:
     findings: Tuple[AdmissionFinding, ...]
 
 
-def _reserved_category(text: str) -> Optional[str]:
+@dataclass(frozen=True)
+class _OperatorStance:
+    affirmed_terms: frozenset[str]
+    prohibited: bool
+
+
+def _clauses(text: str) -> List[str]:
+    parts = [part.strip(" .") for part in _CLAUSE_SPLIT.split(text)]
+    return [part for part in parts if part]
+
+
+def _category_terms(text: str) -> Dict[str, frozenset[str]]:
+    """Every reserved category a clause touches, with the matched terms."""
+    hits: Dict[str, frozenset[str]] = {}
     for name, pattern in _RESERVED_CATEGORIES:
-        if pattern.search(text):
-            return name
-    return None
+        terms = frozenset(" ".join(m.group(0).split()).casefold() for m in pattern.finditer(text))
+        if terms:
+            hits[name] = terms
+    return hits
 
 
-def _operator_categories(original_prompt: str) -> frozenset[str]:
-    return frozenset(name for name, pattern in _RESERVED_CATEGORIES if pattern.search(original_prompt))
+def _operator_stances(original_prompt: str) -> Dict[str, _OperatorStance]:
+    affirmed: Dict[str, set[str]] = {}
+    prohibited: Dict[str, bool] = {}
+    for clause in _clauses(original_prompt):
+        negative = bool(_PROHIBITION.search(clause))
+        for name, terms in _category_terms(clause).items():
+            if negative:
+                prohibited[name] = True
+            else:
+                affirmed.setdefault(name, set()).update(terms)
+    names = set(affirmed) | set(prohibited)
+    return {
+        name: _OperatorStance(frozenset(affirmed.get(name, ())), prohibited.get(name, False))
+        for name in names
+    }
 
 
-def _claim(text: str, *, allow_passing_target: bool) -> Optional[Tuple[str, str]]:
-    """Return (code, detail) if ``text`` asserts state or completion."""
-    if _STATE_TOKENS.search(text):
-        return E_STATE_CLAIM, "asserts a lifecycle/qualification state the compiler cannot observe"
+def _reserved_violations(text: str, stances: Mapping[str, _OperatorStance]) -> List[Tuple[str, str, str, str]]:
+    """Return (code, category, clause, detail) for each unauthorised clause."""
+    out: List[Tuple[str, str, str, str]] = []
+    for clause in _clauses(text):
+        if _PROHIBITION.search(clause):
+            continue  # restricting preserves the status quo; never a decision
+        for category, terms in sorted(_category_terms(clause).items()):
+            stance = stances.get(category)
+            if stance is not None and terms <= stance.affirmed_terms:
+                continue
+            if stance is not None and stance.prohibited:
+                out.append((E_RESERVED_CONFLICT, category, clause,
+                            "contradicts the operator's prohibition in reserved category '%s'" % category))
+            else:
+                out.append((E_RESERVED, category, clause,
+                            "decides operator-reserved category '%s' beyond what the operator affirmed" % category))
+    return out
+
+
+def _claim(text: str, *, allow_passing_target: bool, operator_literals: str) -> Optional[Tuple[str, str]]:
+    """Return (code, detail) if ``text`` asserts state or completion.
+
+    A lifecycle token the operator wrote verbatim (for example "make the CLI
+    print BUILD_READY") is a quoted literal, not a claim.  Completion
+    assertions are still checked.
+    """
+    for match in _STATE_TOKENS.finditer(text):
+        if match.group(0) not in operator_literals:
+            return E_STATE_CLAIM, "asserts a lifecycle/qualification state the compiler cannot observe"
     if _COMPLETION_CLAIMS.search(text):
         return E_COMPLETION_CLAIM, "asserts completed or verified work; compilation is analysis-only"
     if not allow_passing_target and _PASSING_CLAIMS.search(text):
@@ -181,38 +256,33 @@ def admit_engineering_stage(original_prompt: str, result: StructuredStageResult)
     if result.stage not in ENGINEERING_STAGES:
         raise ValueError("engineering admission applies to FORGE/SIGMA only")
     stage = result.stage
-    operator_categories = _operator_categories(original_prompt)
+    stances = _operator_stances(original_prompt)
     findings: List[AdmissionFinding] = []
     decisions: List[str] = []
 
-    def reserved(text: str) -> Optional[str]:
-        category = _reserved_category(text)
-        if category is None or category in operator_categories:
-            return None
-        return category
+    def record_reserved(name: str, value: str) -> bool:
+        violations = _reserved_violations(value, stances)
+        for code, category, clause, detail in violations:
+            findings.append(AdmissionFinding(code, stage, name, clause, detail))
+            decisions.append("Operator decision required (%s): %s" % (category, clause))
+        return bool(violations)
 
     # Outcome and scope are single required strings.  A claim or an
-    # operator-reserved decision there taints the whole contract: refuse it.
+    # unauthorised reserved decision there taints the whole contract.
     refused = False
     for name, value in (("outcome", result.outcome), ("scope", result.scope)):
-        hit = _claim(value, allow_passing_target=True)
+        hit = _claim(value, allow_passing_target=True, operator_literals=original_prompt)
         if hit is not None:
             findings.append(AdmissionFinding(hit[0], stage, name, value, hit[1]))
             refused = True
             continue
-        category = reserved(value)
-        if category is not None and not _PROHIBITION.search(value):
-            findings.append(AdmissionFinding(
-                E_RESERVED, stage, name, value,
-                "decides operator-reserved category '%s' that the operator did not raise" % category,
-            ))
-            decisions.append("Operator decision required (%s): %s" % (category, value))
+        if record_reserved(name, value):
             refused = True
 
     def filter_items(name: str, items: Sequence[str], *, criteria: bool = False) -> Tuple[str, ...]:
         kept: List[str] = []
         for item in items:
-            hit = _claim(item, allow_passing_target=criteria)
+            hit = _claim(item, allow_passing_target=criteria, operator_literals=original_prompt)
             if hit is not None:
                 findings.append(AdmissionFinding(hit[0], stage, name, item, hit[1]))
                 continue
@@ -222,16 +292,13 @@ def admit_engineering_stage(original_prompt: str, result: StructuredStageResult)
                     "success is defined by a compiler emission, not by an observable property of the work",
                 ))
                 continue
-            category = reserved(item)
-            if category is not None and name != "inputs" and not _PROHIBITION.search(item):
-                findings.append(AdmissionFinding(
-                    E_RESERVED, stage, name, item,
-                    "decides operator-reserved category '%s' that the operator did not raise" % category,
-                ))
-                decisions.append("Operator decision required (%s): %s" % (category, item))
+            if name != "inputs" and record_reserved(name, item):
+                # Keep the item's own prohibition clauses: they restrict, and
+                # dropping them would weaken the contract.
+                kept.extend(clause for clause in _clauses(item) if _PROHIBITION.search(clause))
                 continue
             kept.append(item)
-        return tuple(kept)
+        return _dedupe(kept)
 
     inputs = filter_items("inputs", result.inputs)
     outputs = filter_items("outputs", result.outputs)
@@ -255,20 +322,17 @@ def admit_engineering_stage(original_prompt: str, result: StructuredStageResult)
         constraints=constraints,
         success_criteria=criteria,
         ambiguities=ambiguities,
-        decision_requests=tuple(decisions),
+        decision_requests=_dedupe(decisions),
         findings=tuple(findings),
     )
 
 
-def _norm(item: str) -> str:
-    return " ".join(item.lower().split())
-
-
 def _dedupe(items: Iterable[str]) -> Tuple[str, ...]:
+    """Order-preserving exact de-duplication (trim only; no case folding)."""
     seen = set()
     out: List[str] = []
     for item in items:
-        key = _norm(item)
+        key = item.strip()
         if key and key not in seen:
             seen.add(key)
             out.append(item)
@@ -284,16 +348,21 @@ def render_engineering_prompt(
     original_prompt: str,
     upstream_prompt: str,
     admission: EngineeringStageAdmission,
-    carried_ambiguities: Sequence[str],
-    carried_decisions: Sequence[str],
-    dropped: Sequence[str],
+    inputs: Sequence[str],
+    constraints: Sequence[str],
+    criteria: Sequence[str],
+    carried: Sequence[str],
+    ambiguities: Sequence[str],
+    decisions: Sequence[str],
     snapshot: Optional[RepositorySnapshot],
 ) -> str:
     """Render the execution prompt for an admitted FORGE/SIGMA contract.
 
-    Unlike the general renderer, labels say exactly what each section is and
-    who authored it.  The operator objective is reproduced verbatim once; the
-    upstream (pre-engineering) contract is kept verbatim and labelled advisory.
+    Labels say exactly what each section is and who authored it.  The
+    operator objective is reproduced verbatim once; the upstream
+    (pre-engineering) contract is kept verbatim and labelled advisory.
+    ``inputs``/``constraints``/``criteria`` are the conserved sets: this
+    stage's items followed by earlier items it did not restate.
     """
     stage = admission.stage.value
     sections = ["Operator objective (verbatim; the only authoritative statement of intent):\n" + original_prompt]
@@ -301,38 +370,44 @@ def render_engineering_prompt(
         sections.append("Upstream compiled contract (advisory, model-authored):\n" + upstream_prompt)
     sections.append("%s resolved outcome (advisory, model-authored):\n%s" % (stage, admission.outcome))
     sections.append("Scope:\n" + admission.scope)
-    if admission.constraints:
-        sections.append("Constraints:\n" + _bullets(admission.constraints))
+    if inputs:
+        sections.append(
+            "Inputs and dependencies (must be available; if one is missing, report it as blocked rather than "
+            "substituting):\n" + _bullets(inputs)
+        )
+    if constraints:
+        sections.append("Constraints:\n" + _bullets(constraints))
     if admission.outputs:
         sections.append("Expected outputs:\n" + _bullets(admission.outputs))
-    if admission.success_criteria:
+    if criteria:
         sections.append(
             "Acceptance criteria (model-proposed; binding only through operator approval of this exact prompt; "
-            "none is met until evidence from an actual run shows it):\n" + _bullets(admission.success_criteria)
+            "none is met until evidence from an actual run shows it):\n" + _bullets(criteria)
         )
-    ambiguities = _dedupe([*carried_ambiguities, *admission.ambiguities])
+    if carried:
+        sections.append(
+            "Carried forward from earlier stages (not restated by %s; still part of the contract above unless "
+            "the operator removes them):\n%s" % (stage, _bullets(carried))
+        )
     if ambiguities:
         sections.append(
             "Open ambiguities (NOT resolved by the compiler). Do not silently pick a reading: state the reading "
             "you take for each, and stop for operator input where a reading would change files outside the "
             "objective, external systems, or anything irreversible:\n" + _bullets(ambiguities)
         )
-    decisions = _dedupe([*carried_decisions, *admission.decision_requests])
     if decisions:
         sections.append(
             "Operator decisions required (reserved categories; do not decide or implement these):\n" + _bullets(decisions)
         )
-    if dropped:
-        sections.append(
-            "Items from earlier engineering stages not carried by %s (shown for operator review; not part of the contract):\n%s"
-            % (stage, _bullets(_dedupe(dropped)))
-        )
     if snapshot is not None:
+        reasons = ", ".join(snapshot.truncation_reasons) or "none"
         sections.append(
-            "Repository observation (bounded, read-only, lexical; advisory):\n"
-            "- snapshot %s\n- files admitted %d, bytes %d, truncated %s\n"
-            "- textual matches do not prove implementation, correctness, or verification"
-            % (snapshot.digest, snapshot.file_count, snapshot.bytes_read, "yes" if snapshot.truncated else "no")
+            "Repository observation (bounded, read-only, lexical; advisory; not a complete census):\n"
+            "- snapshot %s\n- files admitted %d, bytes %d, truncated %s (limits hit: %s)\n"
+            "- textual matches do not prove implementation, correctness, or verification\n"
+            "- the tree may change after this snapshot; re-check before relying on it"
+            % (snapshot.digest, snapshot.file_count, snapshot.bytes_read,
+               "yes" if snapshot.truncated else "no", reasons)
         )
     sections.append(
         "Completion rule:\nReport completion only with evidence produced during execution (commands run and their "
@@ -347,6 +422,14 @@ class EngineeringStep:
     acceptance_criteria: Tuple[str, ...]
     unresolved: Tuple[str, ...]
     evidence_digest: str
+    admitted: bool
+
+
+def _conserve(current: Sequence[str], prior: Sequence[str]) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """Return (conserved, carried): this stage's items, then prior items it omitted."""
+    present = {item.strip() for item in current}
+    carried = tuple(item for item in _dedupe(prior) if item.strip() not in present)
+    return _dedupe([*current, *carried]), carried
 
 
 @dataclass
@@ -361,8 +444,10 @@ class EngineeringCompilation:
     _upstream_prompt: Optional[str] = None
     _ambiguities: List[str] = field(default_factory=list)
     _decisions: List[str] = field(default_factory=list)
+    _inputs: List[str] = field(default_factory=list)
     _constraints: List[str] = field(default_factory=list)
     _criteria: List[str] = field(default_factory=list)
+    _blockers: List[str] = field(default_factory=list)
 
     @property
     def snapshot(self) -> Optional[RepositorySnapshot]:
@@ -376,6 +461,13 @@ class EngineeringCompilation:
     def evidence_digest(self) -> str:
         snapshot = self.snapshot
         return snapshot.digest if snapshot is not None else ""
+
+    @property
+    def blockers(self) -> Tuple[str, ...]:
+        """Deterministic reasons the enhanced prompt is not approval-eligible."""
+        reasons = list(self._blockers)
+        reasons.extend("open reserved decision: " + item for item in _dedupe(self._decisions))
+        return _dedupe(reasons)
 
     def stage_context(
         self,
@@ -402,48 +494,57 @@ class EngineeringCompilation:
         stage: PromptStageName,
         current_prompt: str,
         result: StructuredStageResult,
+        *,
+        upstream_criteria: Sequence[str] = (),
     ) -> EngineeringStep:
         if self._upstream_prompt is None:
+            # First engineering stage: the OMNI/META contract is upstream, and
+            # its acceptance criteria enter the conserved set (they must not
+            # be erased by an empty FORGE/SIGMA list).
             self._upstream_prompt = current_prompt
+            self._criteria = list(_dedupe(upstream_criteria))
         admission = admit_engineering_stage(self.original_prompt, result)
         notes = [finding.describe() for finding in admission.findings]
+        self._ambiguities = list(_dedupe([*self._ambiguities, *admission.ambiguities]))
+        self._decisions = list(_dedupe([*self._decisions, *admission.decision_requests]))
         if not admission.admitted:
-            # The stage's own questions are still surfaced; its contract is not.
-            self._ambiguities.extend(admission.ambiguities)
-            self._decisions.extend(admission.decision_requests)
+            self._blockers.append("%s stage contract refused by deterministic admission" % stage.value)
             return EngineeringStep(
                 prompt=current_prompt,
                 acceptance_criteria=tuple(self._criteria),
                 unresolved=tuple([*admission.ambiguities, *admission.decision_requests, *notes]),
                 evidence_digest=self.evidence_digest,
+                admitted=False,
             )
-        kept = {_norm(item) for item in (*admission.constraints, *admission.success_criteria)}
-        dropped = [
-            item for item in (*self._constraints, *self._criteria)
-            if _norm(item) not in kept
-        ]
+        inputs, carried_inputs = _conserve(admission.inputs, self._inputs)
+        constraints, carried_constraints = _conserve(admission.constraints, self._constraints)
+        criteria, carried_criteria = _conserve(admission.success_criteria, self._criteria)
+        carried = _dedupe([*carried_inputs, *carried_constraints, *carried_criteria])
         prompt = render_engineering_prompt(
             original_prompt=self.original_prompt,
             upstream_prompt=self._upstream_prompt,
             admission=admission,
-            carried_ambiguities=self._ambiguities,
-            carried_decisions=self._decisions,
-            dropped=dropped,
+            inputs=inputs,
+            constraints=constraints,
+            criteria=criteria,
+            carried=carried,
+            ambiguities=self._ambiguities,
+            decisions=self._decisions,
             snapshot=self.snapshot,
         )
-        drop_notes = [
-            "[%s] %s did not carry earlier engineering item: %r" % (E_DROPPED, stage.value, item)
-            for item in _dedupe(dropped)
+        carry_notes = [
+            "[%s] %s did not restate earlier item; kept in the contract: %r" % (W_CARRIED, stage.value, item)
+            for item in carried
         ]
-        self._ambiguities.extend(admission.ambiguities)
-        self._decisions.extend(admission.decision_requests)
-        self._constraints = list(admission.constraints)
-        self._criteria = list(admission.success_criteria)
+        self._inputs = list(inputs)
+        self._constraints = list(constraints)
+        self._criteria = list(criteria)
         return EngineeringStep(
             prompt=prompt,
-            acceptance_criteria=admission.success_criteria,
-            unresolved=tuple([*admission.ambiguities, *admission.decision_requests, *notes, *drop_notes]),
+            acceptance_criteria=criteria,
+            unresolved=tuple([*admission.ambiguities, *admission.decision_requests, *notes, *carry_notes]),
             evidence_digest=self.evidence_digest,
+            admitted=True,
         )
 
 
