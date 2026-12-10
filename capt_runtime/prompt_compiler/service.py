@@ -15,8 +15,18 @@ from .models import (
 )
 from .provider_runner import BoundedPromptCompilerRunner
 from .router import PromptRoute, route_stages
-from .stages import StructuredStageResult, render_execution_prompt
-from .repository_intelligence import stage_repository_context
+from .models import (
+    STATUS_BLOCKED,
+    STATUS_CLARIFICATION,
+    STATUS_DRAFT,
+    STATUS_READY,
+    STATUS_REFUSED,
+    STATUS_UNAVAILABLE,
+    _dedupe,
+)
+from .stages import STAGE_CONTRACT_VERSION, StructuredStageResult, append_review_additions, render_execution_prompt
+from .engineering import ENGINEERING_STAGES, EngineeringCompilation, admit_sdr_text
+from .sdr import build_artifact, normalize_sdr, sdr_strings
 
 
 class PromptCompiler:
@@ -48,7 +58,7 @@ class PromptCompiler:
             return self._proposal(
                 request,
                 route,
-                status="ready_for_approval",
+                status=STATUS_READY,
                 proposed_prompt=request.original_prompt,
                 stage_records=(),
                 requested_capabilities=request.requested_capabilities,
@@ -58,7 +68,7 @@ class PromptCompiler:
             return self._proposal(
                 request,
                 route,
-                status="clarification_required",
+                status=STATUS_CLARIFICATION,
                 proposed_prompt=request.original_prompt,
                 stage_records=self._disabled_records(request, route),
                 requested_capabilities=(),
@@ -68,7 +78,7 @@ class PromptCompiler:
             return self._proposal(
                 request,
                 route,
-                status="compiler_unavailable",
+                status=STATUS_UNAVAILABLE,
                 proposed_prompt=request.original_prompt,
                 stage_records=self._disabled_records(request, route),
                 requested_capabilities=request.requested_capabilities,
@@ -83,39 +93,111 @@ class PromptCompiler:
 
         current_prompt = request.original_prompt
         records = []
-        unresolved = []
-        acceptance_criteria = ()
+        unresolved: list[str] = []
+        blocking: list[str] = []
+        refusals: list[str] = []
+        acceptance_criteria: Tuple[str, ...] = ()
+        constraints: Tuple[str, ...] = ()
+        inputs: Tuple[str, ...] = ()
+        omni_result: Optional[StructuredStageResult] = None
+        sigma_result: Optional[StructuredStageResult] = None
+        sigma_admitted = False
+        previous_stage: Optional[PromptStageName] = None
+        # FORGE/SIGMA share one pinned repository snapshot and pass through
+        # deterministic admission (engineering.py) before they can shape the
+        # execution prompt.
+        engineering = EngineeringCompilation(request.original_prompt, request.target_root)
         for stage in route:
             stage_context = None
-            if stage in (PromptStageName.FORGE, PromptStageName.SIGMA):
-                expectations = list(acceptance_criteria)
-                if not expectations:
-                    expectations = [
-                        "Implement the operator objective and produce evidence satisfying its stated success criteria."
-                    ]
-                stage_context = stage_repository_context(
-                    request.target_root, request.original_prompt, expectations
-                )
+            if stage in ENGINEERING_STAGES:
+                engineering.seed(criteria=acceptance_criteria, constraints=constraints, inputs=inputs)
+                stage_context = engineering.stage_context(stage, acceptance_criteria, previous_stage)
+            elif stage is PromptStageName.META and omni_result is not None:
+                # META critiques OMNI's structure, not only its rendering.
+                stage_context = {"omniResult": omni_result.as_context()}
             result = self._runner.run(
                 stage, request, self._provider, current_prompt=current_prompt, stage_context=stage_context
             )
             self.admit_stage_result(request, result)
-            # META critiques and learns from OMNI; it does not rewrite the execution prompt.
-            next_prompt = (
-                current_prompt
-                if stage is PromptStageName.META
-                else render_execution_prompt(current_prompt, result)
+            blocking.extend(result.blocking_questions)
+            if stage in ENGINEERING_STAGES:
+                step = engineering.admit(stage, current_prompt, result)
+                added = tuple(item for item in step.acceptance_criteria if item not in acceptance_criteria)
+                records.append(self._record(
+                    stage, current_prompt, step.prompt, True, result=result,
+                    criteria_added=added if step.admitted else (),
+                    evidence_digest=step.evidence_digest,
+                    status="admitted" if step.admitted else "refused",
+                ))
+                unresolved.extend(step.unresolved)
+                blocking.extend(step.decision_requests)
+                if not step.admitted:
+                    refusals.append("%s output was not admitted" % stage.value)
+                acceptance_criteria = step.acceptance_criteria
+                constraints, inputs = step.constraints, step.inputs
+                current_prompt = step.prompt
+                if stage is PromptStageName.SIGMA:
+                    sigma_result, sigma_admitted = result, step.admitted
+                previous_stage = stage
+                continue
+            if stage is PromptStageName.META:
+                # META critiques and learns from OMNI; it never rewrites the
+                # execution prompt. What it adds is appended, so the executor
+                # sees it and not only the verification contract (IC-06).
+                next_prompt = append_review_additions(
+                    current_prompt, criteria=result.success_criteria,
+                    constraints=result.constraints, inputs=result.inputs,
+                )
+            else:
+                next_prompt = render_execution_prompt(
+                    current_prompt, result, original_prompt=request.original_prompt
+                )
+            # Conservation (IC-06): every stage only adds; an empty or shorter
+            # list never retires an earlier criterion, constraint or input.
+            added = tuple(
+                item for item in _dedupe(acceptance_criteria + result.success_criteria)
+                if item not in acceptance_criteria
             )
-            records.append(self._record(stage, current_prompt, next_prompt, True))
+            acceptance_criteria = acceptance_criteria + added
+            constraints = _dedupe(constraints + result.constraints)
+            inputs = _dedupe(inputs + result.inputs)
+            if stage is PromptStageName.OMNI:
+                omni_result = result
+            records.append(self._record(
+                stage, current_prompt, next_prompt, True, result=result, criteria_added=added,
+                status="admitted",
+            ))
             unresolved.extend(result.ambiguities)
-            acceptance_criteria = result.success_criteria
             current_prompt = next_prompt
+            previous_stage = stage
 
-        # Model-generated ambiguities are advisory review notes, not approval vetoes.
-        # True clarification blockers are handled before model execution by
-        # _requires_clarification(route), where CAPT can prove the operator
-        # objective/scope is too underspecified to bind safely.
-        status = "ready_for_approval"
+        artifact = None
+        if route.produces_sdr:
+            artifact, sdr_validation, sdr_decisions = self._sdr_artifact(
+                request, sigma_result if sigma_admitted else None,
+                engineering.conserved, refused=sigma_result is not None and not sigma_admitted,
+            )
+            # Every validator blocker (blocked section, blocking open question,
+            # open/proposed decision, irreversible assumption, reserved-decision
+            # request) gates readiness, not only the lexical decision requests.
+            blocking.extend(sdr_validation.blockers)
+            if not sdr_validation.admitted:
+                refusals.append("SDR not admitted")
+            unresolved.extend(sdr_validation.defects)
+
+        # Lifecycle is computed by code, never by a model (IC-03, IC-14):
+        # refused > blocked > preview > ready. Advisory ambiguities alone do
+        # not block; blocking questions, open reserved decisions, a refused
+        # stage, or an inadmissible SDR do.
+        blocking_t = _dedupe(blocking)
+        if refusals:
+            status = STATUS_REFUSED
+        elif blocking_t:
+            status = STATUS_BLOCKED
+        elif getattr(route, "preview", False):
+            status = STATUS_DRAFT
+        else:
+            status = STATUS_READY
         return self._proposal(
             request,
             route,
@@ -123,16 +205,42 @@ class PromptCompiler:
             proposed_prompt=current_prompt,
             stage_records=tuple(records),
             requested_capabilities=request.requested_capabilities,
-            unresolved_questions=tuple(unresolved),
+            unresolved_questions=_dedupe([*blocking_t, *unresolved]),
             verification_contract=PromptVerificationContract(acceptance_criteria),
+            blocking_questions=blocking_t,
+            artifact=artifact,
         )
 
     @staticmethod
-    def _requires_clarification(route: PromptRoute) -> bool:
-        return (
-            route.stage_chain == (PromptStageName.OMNI,)
-            and "clarification" in route.rationale.lower()
+    def _sdr_artifact(request, sigma_result, conserved, *, refused):
+        raw = sigma_result.sdr if sigma_result is not None else None
+        extra_defects: list[str] = []
+        if refused:
+            extra_defects.append("[E-SDR-STAGE-REFUSED] SIGMA output was refused by admission; "
+                                 "its SDR cannot be the deliverable")
+        decisions: Tuple[str, ...] = ()
+        if raw is not None:
+            doc, _ = normalize_sdr(raw)
+            lexical_defects, decisions = admit_sdr_text(request.original_prompt, sdr_strings(doc))
+            extra_defects.extend(lexical_defects)
+        artifact, validation = build_artifact(
+            None if refused else raw,
+            original_prompt=request.original_prompt,
+            conserved_criteria=conserved["criteria"],
+            conserved_constraints=conserved["constraints"],
+            conserved_inputs=conserved["inputs"],
+            extra_defects=extra_defects,
+            extra_blockers=decisions,
         )
+        if refused and extra_defects:
+            artifact["defects"] = [*extra_defects, *artifact["defects"]]
+            validation = type(validation)(defects=tuple(artifact["defects"]), blockers=validation.blockers)
+            artifact["status"] = validation.status
+        return artifact, validation, decisions
+
+    @staticmethod
+    def _requires_clarification(route: PromptRoute) -> bool:
+        return bool(getattr(route, "requires_clarification", False))
 
     def _record(
         self,
@@ -140,17 +248,31 @@ class PromptCompiler:
         input_prompt: str,
         output_prompt: str,
         execution_enabled: bool,
+        *,
+        result: Optional[StructuredStageResult] = None,
+        criteria_added: Tuple[str, ...] = (),
+        evidence_digest: str = "",
+        status: str = "not_run",
     ) -> PromptStageRecord:
         provider = self._provider or CompilerProvider("", "", "")
         return PromptStageRecord(
             stage=stage,
-            version="1",
+            version=STAGE_CONTRACT_VERSION,
             execution_enabled=execution_enabled,
             input_digest=digest(input_prompt),
             output_digest=digest(output_prompt),
             provider_id=provider.provider_id,
             model=provider.model,
             endpoint_class=provider.endpoint_class,
+            summary=result.outcome if result is not None else "",
+            assumptions=result.assumptions if result is not None else (),
+            ambiguities=result.ambiguities if result is not None else (),
+            constraints_added=result.constraints if result is not None else (),
+            acceptance_criteria_added=tuple(criteria_added),
+            evidence_digest=evidence_digest,
+            status=status if execution_enabled else "not_run",
+            result_digest=result.structured_digest() if result is not None else "",
+            blocking_questions=result.blocking_questions if result is not None else (),
         )
 
     def _disabled_records(
@@ -174,6 +296,8 @@ class PromptCompiler:
         requested_capabilities: Tuple[str, ...],
         unresolved_questions: Tuple[str, ...] = (),
         verification_contract: PromptVerificationContract = PromptVerificationContract(),
+        blocking_questions: Tuple[str, ...] = (),
+        artifact=None,
     ) -> PromptCompileProposal:
         return PromptCompileProposal(
             status=status,
@@ -185,4 +309,7 @@ class PromptCompiler:
             verification_contract=verification_contract,
             unresolved_questions=unresolved_questions,
             rationale=route.rationale,
+            blocking_questions=blocking_questions,
+            artifact=artifact,
+            deliverables=tuple(getattr(route, "deliverables", ()) or ()),
         )

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import http.client
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, replace
@@ -331,22 +332,113 @@ class OpenAICompatiblePromptCompilerTransport:
         if len(raw) > _MAX_RESPONSE_BYTES:
             raise ValueError("prompt compiler response exceeded byte limit")
         try:
-            envelope = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            if self.selection.endpoint_class == "remote":
+            envelope = strict_json_loads(raw.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise CompilerResponseError("STRUCTURED_RESPONSE_INVALID", "compiler response is not UTF-8") from exc
+        except CompilerResponseError as exc:
+            if self.selection.endpoint_class == "remote" and "malformed JSON" in str(exc):
+                # A cut-off remote envelope is a transport interruption.
                 raise OSError("prompt compiler response envelope interrupted") from exc
-            raise ValueError("prompt compiler returned malformed response envelope") from exc
-        choices = envelope.get("choices") if isinstance(envelope, dict) else None
-        first_choice = (choices or [{}])[0] if isinstance(choices, list) else {}
-        if isinstance(first_choice, dict) and first_choice.get("finish_reason") == "length":
-            raise ValueError("prompt compiler structured response truncated at output token limit")
-        content = first_choice.get("message", {}).get("content") if isinstance(first_choice, dict) else None
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("prompt compiler returned no structured content")
-        result = json.loads(content)
-        if not isinstance(result, dict):
-            raise ValueError("prompt compiler stage output must be an object")
-        return result
+            raise
+        return _structured_content(envelope)
+
+
+_FENCED_JSON = re.compile(r"\A```(?:json)?[ \t]*\n(?P<body>.*)\n```\Z", re.DOTALL | re.IGNORECASE)
+_MAX_JSON_DEPTH = 32
+
+
+class CompilerResponseError(ValueError):
+    """A classified, safe-to-persist provider response failure (IC-13).
+
+    ``code`` distinguishes refusal, filtering, truncation and malformed output
+    so diagnostics never conflate them. Messages never echo provider text.
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _reject_duplicates(pairs: list) -> dict:
+    out: dict = {}
+    for key, value in pairs:
+        if key in out:
+            raise CompilerResponseError("STRUCTURED_RESPONSE_INVALID", "duplicate JSON key in compiler response")
+        out[key] = value
+    return out
+
+
+def _reject_constant(_name: str) -> Any:
+    raise CompilerResponseError("STRUCTURED_RESPONSE_INVALID", "non-finite number in compiler response")
+
+
+def _check_depth(value: Any, depth: int = 0) -> None:
+    if depth > _MAX_JSON_DEPTH:
+        raise CompilerResponseError("STRUCTURED_RESPONSE_INVALID", "compiler response nesting exceeds bound")
+    if isinstance(value, dict):
+        for item in value.values():
+            _check_depth(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            _check_depth(item, depth + 1)
+
+
+def strict_json_loads(text: str) -> Any:
+    """json.loads that rejects duplicate keys at any depth, NaN/Infinity, and deep nesting."""
+    try:
+        value = json.loads(text, object_pairs_hook=_reject_duplicates, parse_constant=_reject_constant)
+    except CompilerResponseError:
+        raise
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise CompilerResponseError("STRUCTURED_RESPONSE_INVALID", "malformed JSON in compiler response") from exc
+    _check_depth(value)
+    return value
+
+
+_ACCEPTED_FINISH_REASONS = frozenset({"stop", None})
+
+
+def _structured_content(envelope: Any) -> Mapping[str, Any]:
+    """Extract exactly one JSON object from a chat-completions envelope.
+
+    Every malformed shape maps to a classified CompilerResponseError (a
+    ValueError), so FailoverPromptCompiler records a safe diagnostic and the
+    proposal degrades to compiler_unavailable. Unknown completion states fail
+    closed: a ``content_filter`` or ``length`` finish is never accepted even
+    when the partial content happens to parse (IC-13, B10).
+    """
+    choices = envelope.get("choices") if isinstance(envelope, dict) else None
+    first_choice = choices[0] if isinstance(choices, list) and choices else None
+    if not isinstance(first_choice, dict):
+        raise CompilerResponseError("STRUCTURED_RESPONSE_INVALID", "prompt compiler returned no completion choice")
+    finish = first_choice.get("finish_reason")
+    if finish == "length":
+        raise CompilerResponseError("STRUCTURED_RESPONSE_TRUNCATED",
+                                    "prompt compiler structured response truncated at output token limit")
+    if finish == "content_filter":
+        raise CompilerResponseError("STRUCTURED_RESPONSE_FILTERED", "prompt compiler response was content-filtered")
+    if finish not in _ACCEPTED_FINISH_REASONS:
+        raise CompilerResponseError("STRUCTURED_RESPONSE_INVALID", "prompt compiler finished in an unsupported state")
+    message = first_choice.get("message")
+    if not isinstance(message, dict):
+        raise CompilerResponseError("STRUCTURED_RESPONSE_INVALID", "prompt compiler returned no message")
+    if isinstance(message.get("refusal"), str) and message["refusal"].strip():
+        # Never copy refusal text: it can echo prompt fragments.
+        raise CompilerResponseError("STRUCTURED_RESPONSE_REFUSED", "prompt compiler refused the structured stage")
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise CompilerResponseError("STRUCTURED_RESPONSE_INVALID", "prompt compiler returned no structured content")
+    text = content.strip()
+    # Some local OpenAI-compatible servers ignore response_format and wrap the
+    # object in one Markdown fence. Unwrap only a fence spanning the whole
+    # reply; any prose before or after the object still fails closed.
+    fenced = _FENCED_JSON.match(text)
+    if fenced:
+        text = fenced.group("body").strip()
+    result = strict_json_loads(text)
+    if not isinstance(result, dict):
+        raise CompilerResponseError("STRUCTURED_RESPONSE_INVALID", "prompt compiler stage output must be an object")
+    return result
 
 
 def _compiler_from_selection(selection: PromptCompilerSelection):
@@ -391,6 +483,8 @@ def _failure_code(exc: BaseException) -> str:
         return "NETWORK_UNREACHABLE"
     if isinstance(exc, OSError):
         return "TRANSPORT_UNAVAILABLE"
+    if isinstance(exc, CompilerResponseError):
+        return exc.code
     if isinstance(exc, ValueError):
         return "STRUCTURED_RESPONSE_INVALID"
     return "UNKNOWN_FAILURE"
@@ -407,6 +501,23 @@ def _unavailable_result(request: Any, diagnostics: list[str]):
         + ". Original operator prompt preserved. An attempted remote call may have incurred usage; repair the compiler or select Use Original."
     )
     return replace(proposal, rationale=proposal.rationale + " " + note)
+
+
+def _outcome_uncertain(exc: BaseException, code: str) -> bool:
+    """True when a remote request may have been processed (and charged).
+
+    A refused connection (URLError before send) is certain: nothing was
+    processed. A timeout, an interrupted response, or a 5xx after send is not.
+    """
+    if code == "TIMEOUT":
+        return True
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code >= 500
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(getattr(exc, "reason", None), TimeoutError)
+    if isinstance(exc, OSError):
+        return "interrupted" in str(exc)
+    return False
 
 
 class UnavailablePromptCompiler:
@@ -435,9 +546,19 @@ class FailoverPromptCompiler:
             except (OSError, TimeoutError, ValueError) as exc:
                 provider = getattr(compiler, "_provider", None)
                 provider_id = getattr(provider, "provider_id", "unknown") or "unknown"
+                code = _failure_code(exc)
                 # Provider IDs are from the local registry; exception strings
                 # are never copied into the durable prompt/ledger.
-                diagnostics.append(provider_id + ": " + _failure_code(exc))
+                diagnostics.append(provider_id + ": " + code)
+                if getattr(provider, "endpoint_class", "") == "remote" and _outcome_uncertain(exc, code):
+                    # B19: the remote request may have been accepted and
+                    # billed. Never fail over to another provider on an
+                    # uncertain outcome; stop and report usage as unknown.
+                    diagnostics.append(
+                        "stopped: remote outcome uncertain (usage unknown, not zero); "
+                        "no fallback compiler was tried"
+                    )
+                    break
         return _unavailable_result(
             request, diagnostics or ["No usable configured Prompt Intelligence compiler"]
         )

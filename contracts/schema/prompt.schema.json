@@ -36,7 +36,10 @@
         "model": {"type": ["string", "null"], "maxLength": 256},
         "endpointClass": {"type": ["string", "null"], "enum": ["local", "remote", null]},
         "executionEnabled": {"type": "boolean"},
-        "inputDigest": {"$ref": "common.schema.json#/$defs/Digest"}
+        "inputDigest": {"$ref": "common.schema.json#/$defs/Digest"},
+        "stageStatus": {"type": "string", "enum": ["not_run", "admitted", "refused"]},
+        "stageResultDigest": {"$ref": "common.schema.json#/$defs/Digest"},
+        "blockingQuestions": {"type": "array", "maxItems": 128, "items": {"type": "string", "maxLength": 2048}}
       }
     },
     "PromptCapabilityRequest": {
@@ -66,7 +69,26 @@
     "PromptCompilationStatus": {
       "title": "PromptCompilationStatus",
       "type": "string",
-      "enum": ["ready_for_approval", "clarification_required", "compiler_unavailable"]
+      "description": "Lifecycle of a compilation, not epistemic confidence. Only ready_for_approval is eligible for enhanced (upgrade) approval.",
+      "enum": ["ready_for_approval", "clarification_required", "compiler_unavailable", "blocked", "refused", "draft_generated"]
+    },
+    "PromptArtifact": {
+      "title": "PromptArtifact",
+      "description": "Typed compiler deliverable, e.g. a populated Software Design Requirements document. Advisory: it confers no execution, tool or approval authority.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "schemaVersion", "status", "document", "markdown", "documentDigest", "markdownDigest", "defects", "blockers"],
+      "properties": {
+        "kind": {"type": "string", "enum": ["software_design_requirements"]},
+        "schemaVersion": {"type": "string", "maxLength": 64},
+        "status": {"type": "string", "enum": ["valid", "blocked", "invalid"]},
+        "document": {"type": ["object", "null"], "additionalProperties": true},
+        "markdown": {"type": "string", "maxLength": 262144},
+        "documentDigest": {"type": "string", "maxLength": 80},
+        "markdownDigest": {"type": "string", "maxLength": 80},
+        "defects": {"type": "array", "maxItems": 256, "items": {"type": "string", "maxLength": 4096}},
+        "blockers": {"type": "array", "maxItems": 256, "items": {"type": "string", "maxLength": 4096}}
+      }
     },
     "PromptProposalState": {
       "title": "PromptProposalState",
@@ -99,6 +121,9 @@
         "compilationStatus": {"$ref": "prompt.schema.json#/$defs/PromptCompilationStatus"},
         "rationale": {"type": "string", "maxLength": 8192},
         "unresolvedQuestions": {"type": "array", "maxItems": 128, "items": {"type": "string", "maxLength": 2048}},
+        "blockingQuestions": {"type": "array", "maxItems": 128, "items": {"type": "string", "maxLength": 2048}},
+        "deliverables": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 128}},
+        "artifact": {"oneOf": [{"type": "null"}, {"$ref": "prompt.schema.json#/$defs/PromptArtifact"}]},
         "state": {"$ref": "prompt.schema.json#/$defs/PromptProposalState"},
         "revision": {"type": "integer", "minimum": 0},
         "cancelReason": {"type": ["string", "null"], "maxLength": 2048}

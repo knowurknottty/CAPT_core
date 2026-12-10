@@ -1,12 +1,27 @@
 """Immutable models for governed prompt compilation."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Mapping, Optional, Tuple
 
 from ..contracts import digest
 from ..reasoning import normalize_reasoning_effort
+
+
+# Compilation statuses (lifecycle, not confidence). Only READY is eligible for
+# enhanced ("upgrade") approval; every other status is fail-closed.
+STATUS_READY = "ready_for_approval"
+STATUS_CLARIFICATION = "clarification_required"
+STATUS_UNAVAILABLE = "compiler_unavailable"
+STATUS_BLOCKED = "blocked"
+STATUS_REFUSED = "refused"
+STATUS_DRAFT = "draft_generated"
+COMPILATION_STATUSES = (
+    STATUS_READY, STATUS_CLARIFICATION, STATUS_UNAVAILABLE,
+    STATUS_BLOCKED, STATUS_REFUSED, STATUS_DRAFT,
+)
 
 
 class PromptStageName(str, Enum):
@@ -21,6 +36,70 @@ _VALID_MODES = frozenset({"normal", "software-development"})
 _MAX_PROMPT_CHARS = 65_536
 _MAX_LIST_ITEMS = 32
 _MAX_ITEM_CHARS = 2_048
+
+# Characters that must never reach a rendered execution prompt from model
+# output: C0/C1 controls (except TAB/LF), DEL, and the explicit bidi
+# embedding/override/isolate controls used in "Trojan Source" style attacks
+# (Unicode TR #9; CVE-2021-42574). Implicit RTL text and LRM/RLM marks are
+# deliberately allowed so right-to-left prompts still compile.
+_FORBIDDEN_MODEL_CHARS = re.compile(
+    "[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]"
+)
+_WHITESPACE_RUN = re.compile(r"\s+")
+
+
+_LINE_BREAKS = re.compile(r"[\n\t]+")
+
+
+def _model_text(value: Any, name: str, *, max_chars: int = _MAX_ITEM_CHARS) -> str:
+    """Validate one model-authored field for safe single-line rendering.
+
+    Model output is untrusted. A newline inside a list item can forge a
+    renderer section header (for example a second "Success criteria:" block),
+    so line breaks and tabs become single spaces. Nothing else is rewritten:
+    no case folding, no Unicode normalization and no collapsing of interior
+    spaces, because exact identifiers (``Config.yaml`` vs ``config.yaml``,
+    hashes, quoted values) must survive every stage byte-for-byte (IC-12).
+    Hidden control characters are rejected rather than stripped: silently
+    repairing them would hide a provider defect or an injection attempt.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    if _FORBIDDEN_MODEL_CHARS.search(value.replace("\r\n", "\n")):
+        raise ValueError(f"{name} contains forbidden control or bidi characters")
+    single_line = _LINE_BREAKS.sub(" ", value.replace("\r\n", "\n"))
+    return _bounded_text(single_line, name, max_chars=max_chars)
+
+
+def _model_strings(value: Any, name: str) -> Tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"{name} must be a list")
+    if len(value) > _MAX_LIST_ITEMS:
+        raise ValueError(f"{name} exceeds bound")
+    return _dedupe(_model_text(item, name) for item in value)
+
+
+def _identity_key(item: str) -> str:
+    """Identity for de-duplication: exact text modulo surrounding/repeated spaces.
+
+    Case-sensitive on purpose (IC-12): ``Config.yaml`` and ``config.yaml``
+    are different files on case-sensitive filesystems and different
+    requirements in a contract.
+    """
+    return " ".join(item.split())
+
+
+def _dedupe(items: Any) -> Tuple[str, ...]:
+    """Order-preserving, case-sensitive de-duplication."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        key = _identity_key(item)
+        if key and key not in seen:
+            seen.add(key)
+            out.append(item)
+    return tuple(out)
+
 
 def _bounded_text(value: Any, name: str, *, max_chars: int = _MAX_ITEM_CHARS) -> str:
     if not isinstance(value, str):
@@ -94,6 +173,26 @@ class PromptStageRecord:
     model: str = ""
     endpoint_class: str = ""
     resource_usage: Optional[Mapping[str, Any]] = None
+    # Per-stage structured output. Empty for stages that did not execute; a
+    # disabled stage must never be credited with proposal-level content.
+    summary: str = ""
+    assumptions: Tuple[str, ...] = ()
+    ambiguities: Tuple[str, ...] = ()
+    constraints_added: Tuple[str, ...] = ()
+    acceptance_criteria_added: Tuple[str, ...] = ()
+    # FORGE/SIGMA only: digest of the pinned repository snapshot the stage
+    # observed (repository_intelligence.RepositorySnapshot). Empty otherwise.
+    evidence_digest: str = ""
+    # Lifecycle of this stage, independent of epistemic confidence (IC-03):
+    # "not_run" (route planned it, nothing dispatched), "admitted" (output
+    # passed deterministic admission), "refused" (output returned but was not
+    # admitted; it cannot contribute to an enhanced artifact).
+    status: str = "not_run"
+    # Digest of the exact structured stage result (IC-10), independent of the
+    # rendered prompt: two results with the same rendering but different
+    # criteria or critique have different digests.
+    result_digest: str = ""
+    blocking_questions: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -112,6 +211,13 @@ class PromptCompileProposal:
     verification_contract: PromptVerificationContract
     unresolved_questions: Tuple[str, ...] = ()
     rationale: str = ""
+    # Questions that block enhanced approval (IC-14). A subset of what the
+    # operator must answer; advisory questions stay in unresolved_questions.
+    blocking_questions: Tuple[str, ...] = ()
+    # Typed deliverable for software design (IC-01): the populated SDR as a
+    # JSON-ready mapping, or None when the route does not produce one.
+    artifact: Optional[Mapping[str, Any]] = None
+    deliverables: Tuple[str, ...] = ()
 
     @property
     def original_prompt_digest(self) -> str:

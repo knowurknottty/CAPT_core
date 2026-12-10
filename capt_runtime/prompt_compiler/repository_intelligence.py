@@ -8,9 +8,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import os
+import time
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Mapping
+from typing import Any, Dict, List, Mapping, Optional
+
+from ..contracts import digest as _canonical_digest
 
 _IGNORED_DIRS = frozenset({
     ".git", ".hg", ".svn", "node_modules", "target", "build", "dist",
@@ -38,9 +41,18 @@ class ForgeLimits:
     max_total_bytes: int = 2 * 1024 * 1024
     max_depth: int = 8
     max_file_bytes: int = 64 * 1024
+    # IC-11: bound directory fan-out (every name the walk considers, files and
+    # directories) and wall time, not only admitted files and bytes. Hitting
+    # either marks the snapshot truncated; it is never a complete census.
+    max_entries: int = 20_000
+    max_seconds: float = 10.0
 
     def __post_init__(self) -> None:
+        if (isinstance(self.max_seconds, bool) or not isinstance(self.max_seconds, (int, float))
+                or not 0 < float(self.max_seconds) <= 120):
+            raise ValueError("max_seconds must be a number in (0, 120]")
         bounds = {
+            "max_entries": (self.max_entries, 1, 1_000_000),
             "max_files": (self.max_files, 1, 4096),
             "max_total_bytes": (self.max_total_bytes, 1, 16 * 1024 * 1024),
             "max_depth": (self.max_depth, 1, 32),
@@ -128,8 +140,17 @@ def _scan_repository(root: Path, limits: ForgeLimits) -> _Scan:
     excluded = set()
     bytes_read = 0
     truncated = False
+    entries = 0
+    deadline = time.monotonic() + float(limits.max_seconds)
 
     for current, dirs, names in os.walk(canonical, topdown=True, followlinks=False):
+        entries += len(dirs) + len(names)
+        if entries > limits.max_entries or time.monotonic() > deadline:
+            # Stop descending; what was admitted so far stays, flagged partial.
+            truncated = True
+            excluded.add("<scan stopped: %s>" % ("entry bound" if entries > limits.max_entries else "time bound"))
+            dirs[:] = []
+            break
         current_path = Path(current)
         rel_current = current_path.relative_to(canonical)
         depth = len(rel_current.parts)
@@ -412,3 +433,101 @@ def stage_repository_context(root: str, objective: str, expectations: List[str])
         }
     result = gap_analysis(Path(root), expectations or [objective])
     return result
+
+
+@dataclass(frozen=True)
+class RepositorySnapshot:
+    """One pinned, bounded, read-only observation shared by FORGE and SIGMA.
+
+    ``digest`` commits to the canonical root, the admission limits, every
+    admitted file's path/size/sha256, the excluded set, and truncation.  Two
+    stages that cite the same digest provably reasoned over the same bytes.
+    """
+
+    digest: str
+    root: str
+    file_count: int
+    bytes_read: int
+    truncated: bool
+    public: Mapping[str, Any]
+    scan: _Scan
+
+
+def take_repository_snapshot(root: str, limits: ForgeLimits = ForgeLimits()) -> RepositorySnapshot:
+    scan = _scan_repository(Path(root), limits)
+    commitment = {
+        "kind": "capt.prompt_compiler.repository_snapshot",
+        "version": 1,
+        "root": str(scan.root),
+        "limits": {
+            "maxFiles": limits.max_files,
+            "maxTotalBytes": limits.max_total_bytes,
+            "maxDepth": limits.max_depth,
+            "maxFileBytes": limits.max_file_bytes,
+            "maxEntries": limits.max_entries,
+        },
+        "files": [
+            {"path": item["path"], "bytes": item["bytes"], "sha256": item["sha256"]}
+            for item in scan.files
+        ],
+        "excluded": list(scan.excluded),
+        "truncated": scan.truncated,
+    }
+    return RepositorySnapshot(
+        digest=_canonical_digest(commitment),
+        root=str(scan.root),
+        file_count=len(scan.files),
+        bytes_read=scan.bytes_read,
+        truncated=scan.truncated,
+        public=_public_scan(scan),
+        scan=scan,
+    )
+
+
+_EMPTY_REPOSITORY = {
+    "fileCount": 0, "bytesRead": 0, "files": [], "languages": {}, "excluded": [], "truncated": False,
+}
+
+
+def pinned_stage_context(
+    snapshot: Optional[RepositorySnapshot],
+    expectations: List[str],
+    *,
+    expectation_source: str,
+) -> Dict[str, Any]:
+    """Stage context for FORGE/SIGMA computed from a pinned snapshot.
+
+    Per-file hashes are omitted from the model-visible payload (they are
+    committed to by ``snapshotDigest``); this keeps large repositories within
+    the per-request input bound without hiding which files were observed.
+    """
+    limitations = [
+        "not_observed means the bounded textual scan observed no expectation signal tokens; it does not prove absence.",
+        "Lexical evidence does not prove implementation, correctness, completeness, or verification.",
+    ]
+    if expectation_source != "operator_objective":
+        limitations.append(
+            "Expectations were authored by an upstream model stage (%s), not by the operator; "
+            "a text match against them is not evidence that the operator's objective is met." % expectation_source
+        )
+    if snapshot is None:
+        return {
+            "repository": dict(_EMPTY_REPOSITORY),
+            "snapshotDigest": None,
+            "expectationSource": expectation_source,
+            "gaps": [],
+            "notObservedCount": 0,
+            "epistemicClass": "advisory",
+            "limitations": ["No target root was approved, so repository observation was not performed.", *limitations],
+        }
+    gaps = _gap_entries(snapshot.scan, _expectations(expectations))
+    repository = {key: value for key, value in snapshot.public.items() if key != "fileMetadata"}
+    return {
+        "repository": repository,
+        "snapshotDigest": snapshot.digest,
+        "expectationSource": expectation_source,
+        "gaps": gaps,
+        "notObservedCount": sum(item["status"] == "not_observed" for item in gaps),
+        "epistemicClass": "advisory",
+        "limitations": limitations,
+    }
