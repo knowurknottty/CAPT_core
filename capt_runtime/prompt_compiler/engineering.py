@@ -60,6 +60,7 @@ E_STATE_CLAIM = "E-SIGMA-STATE-CLAIM"
 E_COMPLETION_CLAIM = "E-SIGMA-COMPLETION-CLAIM"
 E_CIRCULAR = "E-REQ-CIRCULAR"
 E_RESERVED = "E-REQ-RESERVED"
+E_RESERVED_CONFLICT = "E-REQ-RESERVED-CONFLICT"
 E_STAGE_REFUSED = "E-SIGMA-STAGE-REFUSED"
 E_DROPPED = "W-SIGMA-RECONCILIATION-DROP"
 
@@ -207,6 +208,10 @@ class OperatorDecisions:
                 affirmed.setdefault(name, set()).update(values)
         return cls({k: frozenset(v) for k, v in affirmed.items()}, frozenset(prohibited))
 
+    def conflicts(self, categories: Sequence[str]) -> List[str]:
+        """Categories among ``categories`` that the operator explicitly prohibited."""
+        return [name for name in categories if name in self.prohibited]
+
     def undecided(self, text: str) -> List[str]:
         """Reserved categories that ``text`` decides without operator affirmation."""
         out: List[str] = []
@@ -221,10 +226,17 @@ class OperatorDecisions:
         return out
 
 
-def _claim(text: str, *, allow_passing_target: bool) -> Optional[Tuple[str, str]]:
-    """Return (code, detail) if ``text`` asserts state or completion."""
-    if _STATE_TOKENS.search(text):
-        return E_STATE_CLAIM, "asserts a lifecycle/qualification state the compiler cannot observe"
+def _claim(text: str, *, allow_passing_target: bool, operator_literals: str = "") -> Optional[Tuple[str, str]]:
+    """Return (code, detail) if ``text`` asserts state or completion.
+
+    B17: a lifecycle token the operator wrote verbatim ("make the health
+    check print BUILD_READY") is a literal the work must produce, not a
+    model claim of state. Only tokens absent from the operator's own text
+    count. Completion assertions are checked regardless.
+    """
+    for match in _STATE_TOKENS.finditer(text):
+        if not operator_literals or match.group(0) not in operator_literals:
+            return E_STATE_CLAIM, "asserts a lifecycle/qualification state the compiler cannot observe"
     if _COMPLETION_CLAIMS.search(text):
         return E_COMPLETION_CLAIM, "asserts completed or verified work; compilation is analysis-only"
     if not allow_passing_target and _PASSING_CLAIMS.search(text):
@@ -244,28 +256,37 @@ def admit_engineering_stage(original_prompt: str, result: StructuredStageResult)
     def reserved(text: str) -> List[str]:
         return operator.undecided(text)
 
+    def reserved_finding(name: str, value: str, categories: List[str]) -> AdmissionFinding:
+        conflicting = operator.conflicts(categories)
+        if conflicting:
+            return AdmissionFinding(
+                E_RESERVED_CONFLICT, stage, name, value,
+                "contradicts the operator's prohibition in reserved categories %s" % conflicting,
+            )
+        return AdmissionFinding(
+            E_RESERVED, stage, name, value,
+            "decides operator-reserved categories %s that the operator did not affirm" % categories,
+        )
+
     # Outcome and scope are single required strings.  A claim or an
     # operator-reserved decision there taints the whole contract: refuse it.
     refused = False
     for name, value in (("outcome", result.outcome), ("scope", result.scope)):
-        hit = _claim(value, allow_passing_target=True)
+        hit = _claim(value, allow_passing_target=True, operator_literals=original_prompt)
         if hit is not None:
             findings.append(AdmissionFinding(hit[0], stage, name, value, hit[1]))
             refused = True
             continue
         categories = reserved(value)
         if categories:
-            findings.append(AdmissionFinding(
-                E_RESERVED, stage, name, value,
-                "decides operator-reserved categories %s that the operator did not affirm" % categories,
-            ))
+            findings.append(reserved_finding(name, value, categories))
             decisions.append("Operator decision required (%s): %s" % (", ".join(categories), value))
             refused = True
 
     def filter_items(name: str, items: Sequence[str], *, criteria: bool = False) -> Tuple[str, ...]:
         kept: List[str] = []
         for item in items:
-            hit = _claim(item, allow_passing_target=criteria)
+            hit = _claim(item, allow_passing_target=criteria, operator_literals=original_prompt)
             if hit is not None:
                 findings.append(AdmissionFinding(hit[0], stage, name, item, hit[1]))
                 continue
@@ -277,11 +298,15 @@ def admit_engineering_stage(original_prompt: str, result: StructuredStageResult)
                 continue
             categories = reserved(item) if name != "inputs" else []
             if categories:
-                findings.append(AdmissionFinding(
-                    E_RESERVED, stage, name, item,
-                    "decides operator-reserved categories %s that the operator did not affirm" % categories,
-                ))
+                findings.append(reserved_finding(name, item, categories))
                 decisions.append("Operator decision required (%s): %s" % (", ".join(categories), item))
+                # B3: the item's own prohibition clauses restrict rather than
+                # decide; keep them so routing the item to the operator does
+                # not weaken the contract ("Never expose port 22").
+                kept.extend(
+                    clause.strip() for clause in _decision_clauses(item)
+                    if _PROHIBITION.search(clause) and clause.strip() not in kept
+                )
                 continue
             kept.append(item)
         return tuple(kept)
@@ -556,7 +581,7 @@ def admit_sdr_text(
             # B17: an exact quote of the operator is the operator's words,
             # not a model assertion of state; it is preserved, not refused.
             continue
-        hit = _claim(text, allow_passing_target=True)
+        hit = _claim(text, allow_passing_target=True, operator_literals=original_prompt)
         if hit is not None:
             defects.append("[%s] %s: %s (%r)" % (hit[0], where, hit[1], text[:160]))
             continue
