@@ -10,7 +10,10 @@ import hashlib
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Mapping
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+
+from ..contracts import digest as _canonical_digest
 
 _IGNORED_DIRS = frozenset({
     ".git", ".hg", ".svn", "node_modules", "target", "build", "dist",
@@ -38,6 +41,11 @@ class ForgeLimits:
     max_total_bytes: int = 2 * 1024 * 1024
     max_depth: int = 8
     max_file_bytes: int = 64 * 1024
+    # Traversal bounds independent of admitted files: a tree with huge
+    # fan-out of ignored or excluded entries must not make the scan unbounded.
+    max_entries: int = 20_000
+    max_excluded_listed: int = 1_024
+    max_seconds: float = 10.0
 
     def __post_init__(self) -> None:
         bounds = {
@@ -45,10 +53,15 @@ class ForgeLimits:
             "max_total_bytes": (self.max_total_bytes, 1, 16 * 1024 * 1024),
             "max_depth": (self.max_depth, 1, 32),
             "max_file_bytes": (self.max_file_bytes, 1, 1024 * 1024),
+            "max_entries": (self.max_entries, 1, 1_000_000),
+            "max_excluded_listed": (self.max_excluded_listed, 1, 65_536),
         }
         for name, (value, low, high) in bounds.items():
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
                 raise ValueError("%s must be an integer in [%d, %d]" % (name, low, high))
+        seconds = self.max_seconds
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0.01 <= seconds <= 300:
+            raise ValueError("max_seconds must be a number in [0.01, 300]")
 
 
 @dataclass
@@ -59,6 +72,9 @@ class _Scan:
     excluded: List[str]
     bytes_read: int
     truncated: bool
+    truncation_reasons: List[str] = None  # type: ignore[assignment]
+    excluded_total: int = 0
+    entries_visited: int = 0
 
 
 def _validate_root(root: Path) -> Path:
@@ -121,20 +137,39 @@ def _language(path: Path) -> str:
     }.get(path.suffix.lower(), "other")
 
 
-def _scan_repository(root: Path, limits: ForgeLimits) -> _Scan:
+def _scan_repository(root: Path, limits: ForgeLimits, *, clock: Callable[[], float] = time.monotonic) -> _Scan:
     canonical = _validate_root(root)
     files: List[Dict[str, Any]] = []
     texts: Dict[str, str] = {}
     excluded = set()
     bytes_read = 0
     truncated = False
+    reasons: set[str] = set()
+    entries = 0
+    deadline = clock() + float(limits.max_seconds)
+    stopped = False
+
+    def over_budget() -> bool:
+        nonlocal stopped
+        if entries >= limits.max_entries:
+            reasons.add("max_entries")
+            stopped = True
+        elif clock() > deadline:
+            reasons.add("max_seconds")
+            stopped = True
+        return stopped
 
     for current, dirs, names in os.walk(canonical, topdown=True, followlinks=False):
+        if stopped or over_budget():
+            dirs[:] = []
+            truncated = True
+            break
         current_path = Path(current)
         rel_current = current_path.relative_to(canonical)
         depth = len(rel_current.parts)
         kept_dirs = []
         for dirname in sorted(dirs):
+            entries += 1
             child = current_path / dirname
             rel = _relative(child, canonical)
             if dirname in _IGNORED_DIRS:
@@ -154,20 +189,27 @@ def _scan_repository(root: Path, limits: ForgeLimits) -> _Scan:
             if depth + 1 > limits.max_depth:
                 excluded.add(rel)
                 truncated = True
+                reasons.add("max_depth")
                 continue
             kept_dirs.append(dirname)
         dirs[:] = kept_dirs
 
         for name in sorted(names):
+            if over_budget():
+                truncated = True
+                break
+            entries += 1
             path = current_path / name
             rel = _relative(path, canonical)
             if len(path.relative_to(canonical).parts) - 1 > limits.max_depth:
                 excluded.add(rel)
                 truncated = True
+                reasons.add("max_depth")
                 continue
             if len(files) >= limits.max_files:
                 excluded.add(rel)
                 truncated = True
+                reasons.add("max_files")
                 continue
             if path.is_symlink():
                 excluded.add(rel)
@@ -187,10 +229,12 @@ def _scan_repository(root: Path, limits: ForgeLimits) -> _Scan:
             if stat.st_size > limits.max_file_bytes:
                 excluded.add(rel)
                 truncated = True
+                reasons.add("max_file_bytes")
                 continue
             if bytes_read + stat.st_size > limits.max_total_bytes:
                 excluded.add(rel)
                 truncated = True
+                reasons.add("max_total_bytes")
                 continue
             try:
                 data = path.read_bytes()
@@ -219,13 +263,19 @@ def _scan_repository(root: Path, limits: ForgeLimits) -> _Scan:
             texts[rel] = text
 
     files.sort(key=lambda item: item["path"])
+    excluded_sorted = sorted(excluded)
+    if len(excluded_sorted) > limits.max_excluded_listed:
+        reasons.add("max_excluded_listed")
     return _Scan(
         root=canonical,
         files=files,
         texts=texts,
-        excluded=sorted(excluded),
+        excluded=excluded_sorted[: limits.max_excluded_listed],
         bytes_read=bytes_read,
         truncated=truncated,
+        truncation_reasons=sorted(reasons),
+        excluded_total=len(excluded_sorted),
+        entries_visited=entries,
     )
 
 
@@ -412,3 +462,117 @@ def stage_repository_context(root: str, objective: str, expectations: List[str])
         }
     result = gap_analysis(Path(root), expectations or [objective])
     return result
+
+
+@dataclass(frozen=True)
+class RepositorySnapshot:
+    """One pinned, bounded, read-only observation shared by FORGE and SIGMA.
+
+    ``digest`` commits to the canonical root, the admission limits, every
+    admitted file's path/size/sha256, the excluded set, and truncation.  Two
+    stages that cite the same digest provably reasoned over the same bytes.
+    """
+
+    digest: str
+    root: str
+    file_count: int
+    bytes_read: int
+    truncated: bool
+    public: Mapping[str, Any]
+    scan: _Scan
+    truncation_reasons: Tuple[str, ...] = ()
+
+
+def take_repository_snapshot(
+    root: str,
+    limits: ForgeLimits = ForgeLimits(),
+    *,
+    clock: Callable[[], float] = time.monotonic,
+) -> RepositorySnapshot:
+    scan = _scan_repository(Path(root), limits, clock=clock)
+    commitment = {
+        "kind": "capt.prompt_compiler.repository_snapshot",
+        "version": 1,
+        "root": str(scan.root),
+        "limits": {
+            "maxFiles": limits.max_files,
+            "maxTotalBytes": limits.max_total_bytes,
+            "maxDepth": limits.max_depth,
+            "maxFileBytes": limits.max_file_bytes,
+            "maxEntries": limits.max_entries,
+            "maxExcludedListed": limits.max_excluded_listed,
+            "maxSeconds": limits.max_seconds,
+        },
+        "files": [
+            {"path": item["path"], "bytes": item["bytes"], "sha256": item["sha256"]}
+            for item in scan.files
+        ],
+        "excluded": list(scan.excluded),
+        "excludedTotal": scan.excluded_total,
+        "truncated": scan.truncated,
+        "truncationReasons": list(scan.truncation_reasons),
+    }
+    public = dict(_public_scan(scan))
+    public["truncationReasons"] = list(scan.truncation_reasons)
+    public["excludedTotal"] = scan.excluded_total
+    public["entriesVisited"] = scan.entries_visited
+    return RepositorySnapshot(
+        digest=_canonical_digest(commitment),
+        root=str(scan.root),
+        file_count=len(scan.files),
+        bytes_read=scan.bytes_read,
+        truncated=scan.truncated,
+        public=public,
+        scan=scan,
+        truncation_reasons=tuple(scan.truncation_reasons),
+    )
+
+
+_EMPTY_REPOSITORY = {
+    "fileCount": 0, "bytesRead": 0, "files": [], "languages": {}, "excluded": [], "truncated": False,
+    "truncationReasons": [], "excludedTotal": 0, "entriesVisited": 0,
+}
+
+
+def pinned_stage_context(
+    snapshot: Optional[RepositorySnapshot],
+    expectations: List[str],
+    *,
+    expectation_source: str,
+) -> Dict[str, Any]:
+    """Stage context for FORGE/SIGMA computed from a pinned snapshot.
+
+    Per-file hashes are omitted from the model-visible payload (they are
+    committed to by ``snapshotDigest``); this keeps large repositories within
+    the per-request input bound without hiding which files were observed.
+    """
+    limitations = [
+        "not_observed means the bounded textual scan observed no expectation signal tokens; it does not prove absence.",
+        "Lexical evidence does not prove implementation, correctness, completeness, or verification.",
+    ]
+    if expectation_source != "operator_objective":
+        limitations.append(
+            "Expectations were authored by an upstream model stage (%s), not by the operator; "
+            "a text match against them is not evidence that the operator's objective is met." % expectation_source
+        )
+    if snapshot is None:
+        return {
+            "repository": dict(_EMPTY_REPOSITORY),
+            "snapshotDigest": None,
+            "expectationSource": expectation_source,
+            "gaps": [],
+            "notObservedCount": 0,
+            "epistemicClass": "advisory",
+            "limitations": ["No target root was approved, so repository observation was not performed.", *limitations],
+        }
+    gaps = _gap_entries(snapshot.scan, _expectations(expectations))
+    repository = {key: value for key, value in snapshot.public.items() if key != "fileMetadata"}
+    return {
+        "repository": repository,
+        "snapshotDigest": snapshot.digest,
+        "expectationSource": expectation_source,
+        "gaps": gaps,
+        "notObservedCount": sum(item["status"] == "not_observed" for item in gaps),
+        "epistemicClass": "advisory",
+        "limitations": limitations,
+    }

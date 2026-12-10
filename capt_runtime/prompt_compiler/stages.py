@@ -81,11 +81,18 @@ _STAGE_INSTRUCTIONS = {
     ),
     PromptStageName.FORGE: (
         "Use the bounded repository observation to compile implementation requirements, acceptance criteria, "
-        "mutation boundaries, and proof obligations. Treat lexical evidence as advisory and never claim execution or verification."
+        "mutation boundaries, and proof obligations. Treat lexical evidence as advisory and never claim execution or verification. "
+        "Acceptance criteria must name observable properties of the work (a test, a command result, a behaviour), never an "
+        "emission by this compiler. Put any license, pricing, publication, data-retention, network-exposure, spend, or "
+        "service-level choice the operator did not make into ambiguities, not constraints. Output is checked "
+        "deterministically; lifecycle tokens and completion claims are refused."
     ),
     PromptStageName.SIGMA: (
         "Reconcile the current execution contract with bounded repository evidence. Preserve contradictions, dissent, "
-        "unresolved tradeoffs, and verification debt; never claim authority, execution, or completion."
+        "unresolved tradeoffs, and verification debt; never claim authority, execution, or completion. "
+        "Restate every constraint and acceptance criterion from the current contract you keep; anything you omit is shown "
+        "to the operator as dropped. Keep every open ambiguity open: do not resolve one by choosing a reading. "
+        "stageContext.snapshotDigest identifies the repository snapshot both engineering stages observed."
     ),
 }
 
