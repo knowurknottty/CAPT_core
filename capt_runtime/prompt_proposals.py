@@ -24,6 +24,28 @@ def _require_human(metadata: Dict[str, Any]) -> None:
 
 
 _STAGE_RATIONALE_MAX = 8192
+_LIST_MAX_ITEMS = 128
+_ITEM_MAX_CHARS = 2048
+_TRUNCATION_MARK = " [truncated]"
+
+
+def _bounded_list(items: Any) -> list:
+    """Fit a list into the contract bounds without silently losing that it was cut.
+
+    Overlong items are shortened with an explicit marker; an overflowing list
+    keeps its first 127 items and states how many were omitted. Nothing is
+    dropped without a visible note.
+    """
+    out = []
+    for item in items:
+        text = str(item)
+        if len(text) > _ITEM_MAX_CHARS:
+            text = text[: _ITEM_MAX_CHARS - len(_TRUNCATION_MARK)] + _TRUNCATION_MARK
+        out.append(text)
+    if len(out) > _LIST_MAX_ITEMS:
+        omitted = len(out) - (_LIST_MAX_ITEMS - 1)
+        out = out[: _LIST_MAX_ITEMS - 1] + ["%d further items omitted to fit the proposal contract" % omitted]
+    return out
 
 
 def _stage_record(record: Any, proposal: Any) -> Dict[str, Any]:
@@ -52,6 +74,10 @@ def _stage_record(record: Any, proposal: Any) -> Dict[str, Any]:
                    "it is not a calibrated model confidence."]
     if not executed:
         limitations.append("Stage did not execute; it contributed no assumptions, questions, or criteria.")
+    if getattr(record, "result_digest", ""):
+        # IC-10: commit to the exact structured stage result, independent of
+        # the rendered prompt (same rendering, different critique => new digest).
+        provenance["stageResultDigest"] = record.result_digest
     if getattr(record, "evidence_digest", ""):
         # FORGE/SIGMA: commit the provenance digest to the pinned repository
         # snapshot. Added only when present so OMNI/META digests are unchanged.
@@ -60,10 +86,10 @@ def _stage_record(record: Any, proposal: Any) -> Dict[str, Any]:
         "stage": record.stage.value, "version": record.version,
         "proposedPromptDigest": record.output_digest,
         "rationale": rationale,
-        "assumptions": list(getattr(record, "assumptions", ()) or ()),
-        "unresolvedQuestions": list(getattr(record, "ambiguities", ()) or ()),
-        "constraintsAdded": list(getattr(record, "constraints_added", ()) or ()),
-        "acceptanceCriteriaAdded": list(getattr(record, "acceptance_criteria_added", ()) or ()),
+        "assumptions": _bounded_list(getattr(record, "assumptions", ()) or ()),
+        "unresolvedQuestions": _bounded_list(getattr(record, "ambiguities", ()) or ()),
+        "constraintsAdded": _bounded_list(getattr(record, "constraints_added", ()) or ()),
+        "acceptanceCriteriaAdded": _bounded_list(getattr(record, "acceptance_criteria_added", ()) or ()),
         "confidence": 1.0 if executed else 0.0,
         "limitations": limitations,
         "provenanceDigest": digest(provenance),
@@ -71,6 +97,9 @@ def _stage_record(record: Any, proposal: Any) -> Dict[str, Any]:
         "endpointClass": record.endpoint_class or None,
         "executionEnabled": executed,
         "inputDigest": record.input_digest,
+        "stageStatus": str(getattr(record, "status", "") or ("admitted" if executed else "not_run")),
+        "blockingQuestions": _bounded_list(getattr(record, "blocking_questions", ()) or ()),
+        **({"stageResultDigest": record.result_digest} if getattr(record, "result_digest", "") else {}),
     }
 
 
@@ -117,11 +146,14 @@ def compile_prompt_proposal(service: Any, compiler: PromptCompiler,
                                 "rationale": "Operator requested; stages cannot widen it."}
                                for cap in request.requested_capabilities],
         "verificationContract": {
-            "acceptanceCriteria": list(compiled.verification_contract.acceptance_criteria)
+            "acceptanceCriteria": _bounded_list(compiled.verification_contract.acceptance_criteria)
         },
         "compilationStatus": compiled.status,
         "rationale": compiled.rationale,
-        "unresolvedQuestions": list(compiled.unresolved_questions),
+        "unresolvedQuestions": _bounded_list(compiled.unresolved_questions),
+        "blockingQuestions": _bounded_list(getattr(compiled, "blocking_questions", ()) or ()),
+        "deliverables": list(getattr(compiled, "deliverables", ()) or ()),
+        "artifact": getattr(compiled, "artifact", None),
     })
     require("PromptProposalSnapshot", snapshot)
     event = commands.envelope(
@@ -138,8 +170,6 @@ def compile_prompt_proposal(service: Any, compiler: PromptCompiler,
     return {
         "status": compiled.status,
         **snapshot,
-        "rationale": compiled.rationale,
-        "unresolvedQuestions": list(compiled.unresolved_questions),
     }
 
 
@@ -247,6 +277,21 @@ def request_prompt_proposal_approval(service: Any, intent: Dict[str, Any],
         raise AuthorityViolation("PROMPT_PROPOSAL_REVISION_MISMATCH")
     selection = str(intent.get("selection", "")).lower()
     if selection == "upgrade":
+        # IC-04: server-side eligibility, before the approval builder runs.
+        # UI buttons are convenience; this is the authority. Only a
+        # ready_for_approval compilation can be approved as an enhancement.
+        # Original/edited selections remain explicit operator choices that
+        # are never "enhanced-ready" and still pass ordinary runtime policy.
+        status = proposal.get("compilationStatus")
+        if status != "ready_for_approval":
+            raise AuthorityViolation(
+                "PROMPT_PROPOSAL_NOT_ELIGIBLE_FOR_UPGRADE: compilation status %s" % (status or "unknown")
+            )
+        artifact = proposal.get("artifact")
+        if isinstance(artifact, dict) and artifact.get("status") != "valid":
+            raise AuthorityViolation("PROMPT_PROPOSAL_NOT_ELIGIBLE_FOR_UPGRADE: artifact %s" % artifact.get("status"))
+        if proposal.get("blockingQuestions"):
+            raise AuthorityViolation("PROMPT_PROPOSAL_NOT_ELIGIBLE_FOR_UPGRADE: open blocking questions")
         selected = str(proposal["proposedPrompt"])
     elif selection == "original":
         selected = str(proposal["originalPrompt"])

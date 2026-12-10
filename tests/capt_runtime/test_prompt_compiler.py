@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from capt_runtime.errors import AuthorityViolation
+from tests.capt_runtime.sdr_fixture import sdr_for_payload
 from capt_runtime.prompt_compiler import (
     BoundedPromptCompilerRunner,
     CompilerProvider,
@@ -305,7 +306,7 @@ def test_forge_sigma_execute_with_bounded_repository_context(tmp_path):
         if payload["stage"] in {"FORGE", "SIGMA"}:
             assert payload["stageContext"]["repository"]["fileCount"] == 1
             assert payload["stageContext"]["epistemicClass"] == "advisory"
-        return {
+        out = {
             "stage": payload["stage"],
             "outcome": "provider selection fix",
             "scope": "repository",
@@ -316,6 +317,10 @@ def test_forge_sigma_execute_with_bounded_repository_context(tmp_path):
             "ambiguities": [],
             "requestedCapabilities": [],
         }
+        if payload["stage"] == "SIGMA":
+            # Software-design routes must deliver a populated SDR (IC-01).
+            out["sdr"] = sdr_for_payload(payload)
+        return out
 
     proposal = PromptCompiler(
         runner=BoundedPromptCompilerRunner(transport),
@@ -329,6 +334,8 @@ def test_forge_sigma_execute_with_bounded_repository_context(tmp_path):
     assert [p["stage"] for p in seen] == ["OMNI", "META", "FORGE", "SIGMA"]
     assert all(record.execution_enabled for record in proposal.stage_records)
     assert proposal.status == "ready_for_approval"
+    assert proposal.artifact["kind"] == "software_design_requirements"
+    assert proposal.artifact["status"] == "valid"
 
 
 def test_model_ambiguities_are_advisory_and_do_not_block_approval():

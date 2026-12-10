@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import os
+import time
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Mapping, Optional
@@ -40,9 +41,18 @@ class ForgeLimits:
     max_total_bytes: int = 2 * 1024 * 1024
     max_depth: int = 8
     max_file_bytes: int = 64 * 1024
+    # IC-11: bound directory fan-out (every name the walk considers, files and
+    # directories) and wall time, not only admitted files and bytes. Hitting
+    # either marks the snapshot truncated; it is never a complete census.
+    max_entries: int = 20_000
+    max_seconds: float = 10.0
 
     def __post_init__(self) -> None:
+        if (isinstance(self.max_seconds, bool) or not isinstance(self.max_seconds, (int, float))
+                or not 0 < float(self.max_seconds) <= 120):
+            raise ValueError("max_seconds must be a number in (0, 120]")
         bounds = {
+            "max_entries": (self.max_entries, 1, 1_000_000),
             "max_files": (self.max_files, 1, 4096),
             "max_total_bytes": (self.max_total_bytes, 1, 16 * 1024 * 1024),
             "max_depth": (self.max_depth, 1, 32),
@@ -130,8 +140,17 @@ def _scan_repository(root: Path, limits: ForgeLimits) -> _Scan:
     excluded = set()
     bytes_read = 0
     truncated = False
+    entries = 0
+    deadline = time.monotonic() + float(limits.max_seconds)
 
     for current, dirs, names in os.walk(canonical, topdown=True, followlinks=False):
+        entries += len(dirs) + len(names)
+        if entries > limits.max_entries or time.monotonic() > deadline:
+            # Stop descending; what was admitted so far stays, flagged partial.
+            truncated = True
+            excluded.add("<scan stopped: %s>" % ("entry bound" if entries > limits.max_entries else "time bound"))
+            dirs[:] = []
+            break
         current_path = Path(current)
         rel_current = current_path.relative_to(canonical)
         depth = len(rel_current.parts)
@@ -445,6 +464,7 @@ def take_repository_snapshot(root: str, limits: ForgeLimits = ForgeLimits()) -> 
             "maxTotalBytes": limits.max_total_bytes,
             "maxDepth": limits.max_depth,
             "maxFileBytes": limits.max_file_bytes,
+            "maxEntries": limits.max_entries,
         },
         "files": [
             {"path": item["path"], "bytes": item["bytes"], "sha256": item["sha256"]}

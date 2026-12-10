@@ -35,6 +35,8 @@ from capt_runtime.prompt_compiler.repository_intelligence import (
     take_repository_snapshot,
 )
 
+from tests.capt_runtime.sdr_fixture import sdr_for_payload
+
 DEV_PROMPT = "Implement and test a provider selection fix in the runtime module."
 
 
@@ -76,7 +78,19 @@ def _compile(
             seen.append(payload)
         if on_payload is not None:
             on_payload(payload)
-        return scripted.get(payload["stage"], _stage(payload["stage"]))
+        out = dict(scripted.get(payload["stage"], _stage(payload["stage"])))
+        if payload["stage"] == "SIGMA" and "sdr" not in out:
+            # Scripted SIGMA writes an SDR that carries the conserved contract
+            # CAPT hands it; tests that need a missing/broken SDR say so.
+            # Only items admission keeps are carried, as a faithful SIGMA would.
+            admitted = admit_engineering_stage(
+                payload["originalPrompt"], StructuredStageResult.from_model_output(out))
+            out["sdr"] = sdr_for_payload(payload, {
+                "successCriteria": admitted.success_criteria,
+                "constraints": admitted.constraints,
+                "inputs": admitted.inputs,
+            })
+        return out
 
     compiler = PromptCompiler(
         runner=BoundedPromptCompilerRunner(transport),
@@ -217,15 +231,18 @@ def test_forge_ambiguities_survive_sigma_reconciliation(tmp_path):
     assert "Timeout: 30 min or 30000 ms?" in proposal.unresolved_questions
 
 
-def test_items_sigma_drops_from_forge_are_visible(tmp_path):
+def test_items_sigma_omits_from_forge_are_conserved_not_dropped(tmp_path):
+    """IC-06: a later stage's shorter list never retires an earlier item."""
     root = _repo(tmp_path)
     proposal = _compile(root, {
         "FORGE": _stage("FORGE", constraints=["Do not change the public CLI flags"]),
         "SIGMA": _stage("SIGMA", constraints=["preserve CAPT authority boundaries"]),
     })
-    assert "not carried by SIGMA" in proposal.proposed_prompt
-    assert "Do not change the public CLI flags" in proposal.proposed_prompt
-    assert E_DROPPED in _codes(proposal)
+    constraints_block = _engineering_section(proposal.proposed_prompt, "Constraints:\n")
+    assert "Do not change the public CLI flags" in constraints_block
+    assert "preserve CAPT authority boundaries" in constraints_block
+    assert E_DROPPED not in _codes(proposal)
+    assert proposal.status == "ready_for_approval"
 
 
 def test_operator_objective_appears_verbatim_once(tmp_path):
@@ -326,12 +343,15 @@ def test_proposal_provenance_digest_commits_to_snapshot_only_for_engineering(tmp
     r = by_stage[PromptStageName.OMNI]
     legacy_omni = {"stage": r.stage.value, "version": r.version, "inputDigest": r.input_digest,
                    "outputDigest": r.output_digest, "provider": r.provider_id, "model": r.model,
-                   "endpointClass": r.endpoint_class, "executionEnabled": r.execution_enabled}
+                   "endpointClass": r.endpoint_class, "executionEnabled": r.execution_enabled,
+                   # IC-10: provenance also binds the exact structured result.
+                   "stageResultDigest": r.result_digest}
     assert omni["provenanceDigest"] == digest(legacy_omni)
     s = by_stage[PromptStageName.SIGMA]
     expected = {"stage": s.stage.value, "version": s.version, "inputDigest": s.input_digest,
                 "outputDigest": s.output_digest, "provider": s.provider_id, "model": s.model,
                 "endpointClass": s.endpoint_class, "executionEnabled": s.execution_enabled,
+                "stageResultDigest": s.result_digest,
                 "repositorySnapshotDigest": s.evidence_digest}
     assert sigma["provenanceDigest"] == digest(expected)
 

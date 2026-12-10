@@ -1,5 +1,8 @@
 # Prompt enhancer: OMNI/META stage contract v2
 
+> Superseded in part by `CAPT_INTENT_COMPILER_INTEGRATION_R1.md` (stage contract v3, FORGE/SIGMA
+> integration, SDR artifact, blocking tier). This file is kept as the v2 record.
+
 Status: source present and unit-tested. This change did not run a live model
 stage. Model behavior under the revised OMNI/META instructions has not been
 observed against any provider.

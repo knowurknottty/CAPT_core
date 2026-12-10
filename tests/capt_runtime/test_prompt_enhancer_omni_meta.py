@@ -118,7 +118,7 @@ def test_meta_never_erases_omni_acceptance_criteria():
 
 
 def test_meta_criteria_are_additive_and_deduplicated():
-    meta = _stage("META", successCriteria=["Root cause NAMED", "each claim cites a log line"])
+    meta = _stage("META", successCriteria=["root cause  named", "each claim cites a log line"])
     proposal = _compiler(OMNI, meta).compile(_request())
     assert proposal.verification_contract.acceptance_criteria == (
         "root cause named", "timeline included", "each claim cites a log line",
@@ -128,11 +128,20 @@ def test_meta_criteria_are_additive_and_deduplicated():
 
 
 def test_meta_does_not_rewrite_execution_prompt():
+    """META never rewrites OMNI's prompt; it only appends what it adds (IC-06).
+
+    Before the integration, META additions were silently invisible to the
+    executor; now OMNI's text is an exact prefix and the addition follows it.
+    """
     meta = _stage("META", outcome="OMNI added no scope", constraints=["prefer numbered timelines"])
     proposal = _compiler(OMNI, meta).compile(_request())
     omni_only = _compiler(OMNI, meta).compile(_request(requested_engine="OMNI"))
-    assert proposal.proposed_prompt == omni_only.proposed_prompt
-    assert proposal.stage_records[1].input_digest == proposal.stage_records[1].output_digest
+    assert proposal.proposed_prompt.startswith(omni_only.proposed_prompt + "\n\n")
+    tail = proposal.proposed_prompt[len(omni_only.proposed_prompt):]
+    assert tail == "\n\nReview additions: constraints:\n- prefer numbered timelines"
+    silent = _compiler(OMNI, _stage("META", outcome="nothing to add")).compile(_request())
+    assert silent.proposed_prompt == omni_only.proposed_prompt
+    assert silent.stage_records[1].input_digest == silent.stage_records[1].output_digest
 
 
 def test_meta_receives_omni_structured_result():
@@ -147,8 +156,11 @@ def test_meta_receives_omni_structured_result():
 
 
 def test_unresolved_questions_are_deduplicated_across_stages():
-    """Defect: the same question from OMNI and META was listed twice."""
-    meta = _stage("META", ambiguities=["which region is in scope?", "Is a customer-facing summary needed?"])
+    """Defect: the same question from OMNI and META was listed twice.
+
+    Identity is exact text modulo whitespace; case is significant (IC-12).
+    """
+    meta = _stage("META", ambiguities=["Which region is in  scope?", "Is a customer-facing summary needed?"])
     proposal = _compiler(OMNI, meta).compile(_request())
     assert proposal.unresolved_questions == (
         "Which region is in scope?", "Is a customer-facing summary needed?",

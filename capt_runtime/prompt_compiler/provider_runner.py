@@ -71,7 +71,7 @@ class BoundedPromptCompilerRunner:
             "stage": stage.value,
             "analysisOnly": True,
             "instructions": stage_instructions(stage),
-            "responseSchema": stage_response_schema(),
+            "responseSchema": stage_response_schema(stage),
             "originalPrompt": request.original_prompt,
             "currentPrompt": prompt,
             "targetRoot": request.target_root,
