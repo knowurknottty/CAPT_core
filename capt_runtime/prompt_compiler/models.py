@@ -151,6 +151,9 @@ class PromptStageRecord:
     ambiguities: Tuple[str, ...] = ()
     constraints_added: Tuple[str, ...] = ()
     acceptance_criteria_added: Tuple[str, ...] = ()
+    # FORGE/SIGMA only: digest of the pinned repository snapshot the stage
+    # observed (repository_intelligence.RepositorySnapshot). Empty otherwise.
+    evidence_digest: str = ""
 
 
 @dataclass(frozen=True)

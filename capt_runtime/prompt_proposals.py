@@ -52,6 +52,10 @@ def _stage_record(record: Any, proposal: Any) -> Dict[str, Any]:
                    "it is not a calibrated model confidence."]
     if not executed:
         limitations.append("Stage did not execute; it contributed no assumptions, questions, or criteria.")
+    if getattr(record, "evidence_digest", ""):
+        # FORGE/SIGMA: commit the provenance digest to the pinned repository
+        # snapshot. Added only when present so OMNI/META digests are unchanged.
+        provenance["repositorySnapshotDigest"] = record.evidence_digest
     return {
         "stage": record.stage.value, "version": record.version,
         "proposedPromptDigest": record.output_digest,

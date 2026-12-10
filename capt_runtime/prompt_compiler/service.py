@@ -17,7 +17,7 @@ from .provider_runner import BoundedPromptCompilerRunner
 from .router import PromptRoute, route_stages
 from .models import _dedupe
 from .stages import STAGE_CONTRACT_VERSION, StructuredStageResult, render_execution_prompt
-from .repository_intelligence import stage_repository_context
+from .engineering import ENGINEERING_STAGES, EngineeringCompilation
 
 
 class PromptCompiler:
@@ -87,17 +87,15 @@ class PromptCompiler:
         unresolved: list[str] = []
         acceptance_criteria: Tuple[str, ...] = ()
         omni_result: Optional[StructuredStageResult] = None
+        previous_stage: Optional[PromptStageName] = None
+        # FORGE/SIGMA share one pinned repository snapshot and pass through
+        # deterministic admission (engineering.py) before they can shape the
+        # execution prompt.
+        engineering = EngineeringCompilation(request.original_prompt, request.target_root)
         for stage in route:
             stage_context = None
-            if stage in (PromptStageName.FORGE, PromptStageName.SIGMA):
-                expectations = list(acceptance_criteria)
-                if not expectations:
-                    expectations = [
-                        "Implement the operator objective and produce evidence satisfying its stated success criteria."
-                    ]
-                stage_context = stage_repository_context(
-                    request.target_root, request.original_prompt, expectations
-                )
+            if stage in ENGINEERING_STAGES:
+                stage_context = engineering.stage_context(stage, acceptance_criteria, previous_stage)
             elif stage is PromptStageName.META and omni_result is not None:
                 # META critiques OMNI's structure, not only its rendering.
                 stage_context = {"omniResult": omni_result.as_context()}
@@ -105,12 +103,21 @@ class PromptCompiler:
                 stage, request, self._provider, current_prompt=current_prompt, stage_context=stage_context
             )
             self.admit_stage_result(request, result)
+            if stage in ENGINEERING_STAGES:
+                step = engineering.admit(stage, current_prompt, result)
+                records.append(self._record(
+                    stage, current_prompt, step.prompt, True, result=result,
+                    criteria_added=step.acceptance_criteria, evidence_digest=step.evidence_digest,
+                ))
+                unresolved.extend(step.unresolved)
+                acceptance_criteria = step.acceptance_criteria
+                current_prompt = step.prompt
+                previous_stage = stage
+                continue
             if stage is PromptStageName.META:
                 # META critiques and learns from OMNI; it never rewrites the
                 # execution prompt. Its criteria are additive verification
-                # checks, so they extend (never replace) the contract: an
-                # empty or partial META list must not erase OMNI's criteria
-                # that the execution prompt still states.
+                # checks, so they extend (never replace) the contract.
                 next_prompt = current_prompt
                 added = tuple(
                     item for item in _dedupe(acceptance_criteria + result.success_criteria)
@@ -130,6 +137,7 @@ class PromptCompiler:
             ))
             unresolved.extend(result.ambiguities)
             current_prompt = next_prompt
+            previous_stage = stage
 
         # Model-generated ambiguities are advisory review notes, not approval vetoes.
         # True clarification blockers are handled before model execution by
@@ -162,6 +170,7 @@ class PromptCompiler:
         *,
         result: Optional[StructuredStageResult] = None,
         criteria_added: Tuple[str, ...] = (),
+        evidence_digest: str = "",
     ) -> PromptStageRecord:
         provider = self._provider or CompilerProvider("", "", "")
         return PromptStageRecord(
@@ -178,6 +187,7 @@ class PromptCompiler:
             ambiguities=result.ambiguities if result is not None else (),
             constraints_added=result.constraints if result is not None else (),
             acceptance_criteria_added=tuple(criteria_added),
+            evidence_digest=evidence_digest,
         )
 
     def _disabled_records(
