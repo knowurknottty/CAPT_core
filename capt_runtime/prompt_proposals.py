@@ -256,6 +256,11 @@ def authoritative_proposal_binding_for_execution(
     proposal = store.require_state(PromptProposalAggregate.stream_id(str(binding["proposalId"])))
     if proposal.get("state") != "active":
         raise AuthorityViolation("PROMPT_PROPOSAL_NOT_ACTIVE_AT_EXECUTION")
+    if binding["selectedPromptKind"] == "upgrade" and proposal.get("compilationStatus") != "ready_for_approval":
+        # Defence in depth for IC-04: the approval-time gate is authoritative,
+        # but an approval recorded before that gate existed, or by another
+        # path, must not dispatch an ineligible enhancement.
+        raise AuthorityViolation("PROMPT_PROPOSAL_NOT_ELIGIBLE_FOR_UPGRADE_AT_EXECUTION")
     if int(binding["proposalRevision"]) != int(proposal.get("revision", -1)):
         raise AuthorityViolation("PROMPT_PROPOSAL_REVISION_MISMATCH_AT_EXECUTION")
     if str(binding["originalHumanPromptDigest"]) != str(proposal.get("originalPromptDigest")):
