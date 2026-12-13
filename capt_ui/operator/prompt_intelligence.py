@@ -10,7 +10,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 ENGINES = ("OFF", "AUTO", "OMNI", "META", "FORGE", "SIGMA")
 RESPONSE_MODES = ("MAX", "SPOCK", "CAVE CAPT", "MIN")
@@ -23,43 +23,50 @@ class PromptProposal:
     optimized_prompt: str
     rationale: str
     questions: List[str]
+    stage_chain: Tuple[str, ...] = ()
 
 
-def inspect_prompt(raw: str, requested_engine: str = "AUTO") -> PromptProposal:
-    """Return a bounded, explainable proposal without inventing user intent."""
+_PREVIEW_SUFFIX = {
+    "OMNI": "\n\nState the target, constraints, and a verifiable success criterion before acting.",
+    "META": "\n\nPreserve the stated intent. Return the requested artifact in an inspectable format and label uncertainty.",
+    "FORGE": "\n\nDefine scope, acceptance tests, authority boundaries, and evidence before claiming completion.",
+    "SIGMA": "\n\nReconcile constraints explicitly; choose the smallest solution that satisfies them and identify unresolved tradeoffs.",
+}
+
+
+def inspect_prompt(raw: str, requested_engine: str = "AUTO", mode: str = "normal") -> PromptProposal:
+    """Return a bounded, explainable local preview without inventing user intent.
+
+    Routing is delegated to the runtime router (``route_stages``) so the
+    preview can never name a different stage chain than RuntimeService will
+    run. An earlier, independent keyword table here sent "fix"/"test"
+    prompts to FORGE even outside Development Mode, where the runtime routes
+    them to OMNI/META.
+    """
+    from capt_runtime.prompt_compiler.models import PromptCompileRequest
+    from capt_runtime.prompt_compiler.router import route_stages
+
     text = raw.strip()
-    issues: List[str] = []
-    lower = text.lower()
-    if len(text.split()) < 4:
-        issues.append("What outcome should the work produce?")
-    if not any(token in lower for token in ("test", "report", "file", "code", "plan", "answer", "research", "fix", "build")):
-        issues.append("What artifact or success criterion should CAPT use?")
-    requested = requested_engine.upper()
+    requested = str(requested_engine).upper()
     if requested not in ENGINES:
         raise ValueError("unknown prompt enhancement engine")
-    if requested == "OFF":
-        return PromptProposal("OFF", text, "Enhancement disabled by operator.", issues)
-    if requested == "AUTO":
-        if issues:
-            engine, rationale = "OMNI", "Input is underspecified; OMNI makes missing execution constraints visible."
-        elif any(word in lower for word in ("fix", "implement", "debug", "test", "security", "repo", "code")):
-            engine, rationale = "FORGE", "Implementation/research signals require acceptance and evidence constraints."
-        elif any(word in lower for word in ("compare", "reconcile", "merge", "alternatives", "synthesize")):
-            engine, rationale = "SIGMA", "Multiple alternatives or constraints benefit from explicit reconciliation."
-        else:
-            engine, rationale = "META", "The prompt is substantive; META preserves intent while clarifying output contract."
-    else:
-        engine = requested
-        rationale = "Engine selected explicitly by operator."
-    if issues:
-        return PromptProposal(engine, text, rationale, issues)
-    suffix = {
-        "OMNI": "\n\nState the target, constraints, and a verifiable success criterion before acting.",
-        "META": "\n\nPreserve the stated intent. Return the requested artifact in an inspectable format and label uncertainty.",
-        "FORGE": "\n\nDefine scope, acceptance tests, authority boundaries, and evidence before claiming completion.",
-        "SIGMA": "\n\nReconcile constraints explicitly; choose the smallest solution that satisfies them and identify unresolved tradeoffs.",
-    }[engine]
-    return PromptProposal(engine, text + suffix, rationale, [])
+    if not text:
+        return PromptProposal(requested, text, "Empty prompt.", ["What outcome should the work produce?"])
+    route = route_stages(PromptCompileRequest(
+        original_prompt=text, target_root="", requested_engine=requested, mode=mode,
+    ))
+    chain = tuple(stage.value for stage in route)
+    if not chain:
+        return PromptProposal("OFF", text, "Enhancement disabled by operator.", [], ())
+    engine = chain[-1]
+    if getattr(route, "requires_clarification", False):
+        return PromptProposal(
+            engine, text, route.rationale,
+            ["What outcome should the work produce?",
+             "What artifact or success criterion should CAPT use?"],
+            chain,
+        )
+    return PromptProposal(engine, text + _PREVIEW_SUFFIX[engine], route.rationale, [], chain)
 
 
 class PromptPreferences:
@@ -73,7 +80,11 @@ class PromptPreferences:
             loaded = json.loads(self._file.read_text())
             if isinstance(loaded, dict):
                 self._data.update(loaded)
-        except Exception:
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            # Corrupt or unreadable preferences fall back to defaults; _validate
+            # below re-establishes every invariant. No prompt data lives here.
             pass
         self._validate()
 
@@ -99,4 +110,7 @@ class PromptPreferences:
     def set(self, *, response_mode: str, context_budget: int, human_verification_required: bool) -> None:
         self._data = {"responseMode": response_mode, "contextBudget": context_budget, "humanVerificationRequired": human_verification_required}
         self._validate()
-        self._file.write_text(json.dumps(self._data, indent=2, sort_keys=True))
+        # Atomic replace: a crash mid-write must not leave truncated JSON.
+        tmp = self._file.with_name(self._file.name + ".tmp")
+        tmp.write_text(json.dumps(self._data, indent=2, sort_keys=True))
+        os.replace(tmp, self._file)

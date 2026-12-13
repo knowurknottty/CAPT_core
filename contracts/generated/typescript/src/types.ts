@@ -4,7 +4,7 @@
 // regenerate:     python3 contracts/tools/generate.py
 // drift check:    python3 contracts/tools/check_drift.py
 // schema version: 1.0.0
-// source digest:  sha256:dfdbacd16120e6283ca9354d6240bcf4c9fc334713f09355f5b847dc1531f21b
+// source digest:  sha256:04431d3154ae84c6e3e781b3570105517d21f658c893a0e6d372640c2b2deaf0
 //
 // The JSON Schema source is normative (ADR-0101). Edits made here are
 // erased on the next generation and will fail the CI drift check.
@@ -2350,6 +2350,19 @@ export const PolicyEffectValues = [
   "escalate",
 ] as const;
 
+/** Typed compiler deliverable, e.g. a populated Software Design Requirements document. Advisory: it confers no execution, tool or approval authority. */
+export interface PromptArtifact {
+  readonly blockers: readonly string[];
+  readonly defects: readonly string[];
+  readonly document: unknown | null;
+  readonly documentDigest: string;
+  readonly kind: string;
+  readonly markdown: string;
+  readonly markdownDigest: string;
+  readonly schemaVersion: string;
+  readonly status: string;
+}
+
 /** A proposed capability envelope. RuntimeService and human approval remain the sole admission authorities. */
 export interface PromptCapabilityRequest {
   readonly capability: string;
@@ -2357,12 +2370,15 @@ export interface PromptCapabilityRequest {
   readonly resource: string;
 }
 
-/** PromptCompilationStatus */
-export type PromptCompilationStatus = "ready_for_approval" | "clarification_required" | "compiler_unavailable";
+/** Lifecycle of a compilation, not epistemic confidence. Only ready_for_approval is eligible for enhanced (upgrade) approval. */
+export type PromptCompilationStatus = "ready_for_approval" | "clarification_required" | "compiler_unavailable" | "blocked" | "refused" | "draft_generated";
 export const PromptCompilationStatusValues = [
   "ready_for_approval",
   "clarification_required",
   "compiler_unavailable",
+  "blocked",
+  "refused",
+  "draft_generated",
 ] as const;
 
 /** PromptMode */
@@ -2411,8 +2427,11 @@ export interface PromptProposalSnapshot {
   readonly state: PromptProposalState;
   readonly targetRoot: string;
   readonly verificationContract: PromptVerificationContract;
+  readonly artifact?: PromptArtifact | null;
+  readonly blockingQuestions?: readonly string[];
   readonly cancelReason?: string | null;
   readonly compilationStatus?: PromptCompilationStatus;
+  readonly deliverables?: readonly string[];
   readonly rationale?: string;
   readonly reasoningEffort?: string;
   readonly unresolvedQuestions?: readonly string[];
@@ -2447,11 +2466,14 @@ export interface PromptStageRecord {
   readonly stage: PromptStageName;
   readonly unresolvedQuestions: readonly string[];
   readonly version: string;
+  readonly blockingQuestions?: readonly string[];
   readonly endpointClass?: string | null;
   readonly executionEnabled?: boolean;
   readonly inputDigest?: Digest;
   readonly model?: string | null;
   readonly provider?: string | null;
+  readonly stageResultDigest?: Digest;
+  readonly stageStatus?: string;
 }
 
 /** PromptVerificationContract */

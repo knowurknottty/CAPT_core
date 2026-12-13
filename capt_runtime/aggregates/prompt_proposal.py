@@ -32,6 +32,9 @@ class PromptProposalAggregate(object):
             "prompt_proposal.compilationStatus",
             "prompt_proposal.rationale",
             "prompt_proposal.unresolvedQuestions",
+            "prompt_proposal.blockingQuestions",
+            "prompt_proposal.deliverables",
+            "prompt_proposal.artifact",
             "prompt_proposal.state",
             "prompt_proposal.revision",
             "prompt_proposal.cancelReason",
@@ -78,6 +81,12 @@ class PromptProposalAggregate(object):
             state["rationale"] = str(proposal["rationale"])
         if "unresolvedQuestions" in proposal:
             state["unresolvedQuestions"] = list(proposal["unresolvedQuestions"])
+        if "blockingQuestions" in proposal:
+            state["blockingQuestions"] = list(proposal["blockingQuestions"])
+        if "deliverables" in proposal:
+            state["deliverables"] = list(proposal["deliverables"])
+        if "artifact" in proposal:
+            state["artifact"] = proposal["artifact"]
         return state
 
     @staticmethod

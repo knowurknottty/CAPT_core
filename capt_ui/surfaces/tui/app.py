@@ -582,16 +582,29 @@ class CaptTUI(App):
                 for record in (proposal.get("stageRecords") or [])
                 if isinstance(record, dict)
             )
+            # Only ready_for_approval can be approved as an upgrade (the
+            # runtime enforces this; the TUI mirrors it). For blocked, refused
+            # or preview compilations the operator may still approve their
+            # own original prompt explicitly; the upgrade is never preselected.
+            fallback_statuses = {"compiler_unavailable", "blocked", "refused", "draft_generated"}
             self._enhancement_ready = (
-                proposal_status in {"ready_for_approval", "compiler_unavailable"}
+                proposal_status in {"ready_for_approval"} | fallback_statuses
                 or (proposal_status == "clarification_required" and executed_stage)
             )
-            selection = "original" if proposal_status == "compiler_unavailable" else "upgrade"
+            selection = "original" if proposal_status in fallback_statuses else "upgrade"
             self.query_one("#proposal-selection", Select).value = selection
             stages = " -> ".join(proposal.get("stageChain") or []) or "deterministic"
+            blockers = [str(item) for item in (proposal.get("blockingQuestions") or [])]
+            artifact = proposal.get("artifact") if isinstance(proposal.get("artifact"), dict) else None
+            notes = ""
+            if blockers:
+                notes += "\nBlocking (upgrade not approvable):\n- " + "\n- ".join(blockers[:8])
+            if artifact is not None:
+                notes += "\nSDR artifact: %s (%s)" % (artifact.get("status"), artifact.get("documentDigest") or "no document")
             self._show_output(
-                "PromptProposal %s r%s [%s]\nStages: %s\n\n%s"
-                % (proposal["proposalId"], proposal["revision"], proposal.get("status", "unknown"), stages, proposal["proposedPrompt"])
+                "PromptProposal %s r%s [%s]\nStages: %s%s\n\n%s"
+                % (proposal["proposalId"], proposal["revision"], proposal.get("status", "unknown"), stages,
+                   notes, (artifact or {}).get("markdown") or proposal["proposedPrompt"])
             )
         except Exception as exc:  # noqa: BLE001
             self._invalidate_prompt_proposal()
