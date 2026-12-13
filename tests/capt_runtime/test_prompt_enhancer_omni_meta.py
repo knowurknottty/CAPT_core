@@ -295,9 +295,15 @@ def test_single_whole_reply_json_fence_is_unwrapped(monkeypatch):
     assert result["stage"] == "OMNI"
 
 
-def test_failover_degrades_null_message_to_compiler_unavailable(monkeypatch):
+def test_failover_degrades_null_message_to_compiler_unavailable(monkeypatch, tmp_path):
     from desktop.prompt_compiler_provider import FailoverPromptCompiler, _compiler_from_selection
     from desktop.prompt_compiler_provider import PromptCompilerSelection
+
+    # G03: a hosted route runs only under an explicit operator spend policy.
+    (tmp_path / "prompt-compiler-policy.json").write_text(json.dumps({
+        "schema": "capt.prompt-compiler-policy/1",
+        "hosted": [{"provider": "p", "model": "m", "maxCostUsdPerSession": 0.05,
+                    "inputUsdPerMillionTokens": 0.5, "outputUsdPerMillionTokens": 1.5}]}))
 
     class Response:
         def __enter__(self):
@@ -312,7 +318,7 @@ def test_failover_degrades_null_message_to_compiler_unavailable(monkeypatch):
     monkeypatch.setattr("capt_runtime.http_client.open_url", lambda *_a, **_k: Response())
     monkeypatch.setattr("desktop.prompt_compiler_provider.resolve_secret", lambda *_a, **_k: "k")
     compiler = _compiler_from_selection(
-        PromptCompilerSelection("p", "m", "https://example.invalid/v1", "remote", "ref", True)
+        PromptCompilerSelection("p", "m", "https://example.invalid/v1", "remote", "ref", True), tmp_path
     )
     proposal = FailoverPromptCompiler([compiler]).compile(_request(remote_compilation_authorized=True))
     assert proposal.status == "compiler_unavailable"

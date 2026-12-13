@@ -107,14 +107,14 @@ Evidence: inferred 33, observed 66
 | SRC-CAPTAIN-NO-PIVOT | document | observed | Operator message 2026-12-11T17:43Z in the SIGMA 3.0 project thread |
 | SRC-ASSIGN-FMAP | document | observed | Operator messages 2026-12-11T09:15Z and 20:37Z in the SIGMA 3.0 project thread |
 | SRC-WALKTHROUGH-MAC | document | observed | quad-final-20261211/release-validation README, native walkthrough section |
-| SRC-NATIVE-NEWCHAT | repository_file | observed | capt_ui/surfaces/desktop_swift/Sources/CAPTNativeMac/Stores/CAPTOperatorStore.swift `defaultNewChatTargetRoot` sha256 a374cbb82b50 |
+| SRC-NATIVE-NEWCHAT | repository_file | observed | capt_ui/surfaces/desktop_swift/Sources/CAPTNativeMac/Stores/CAPTOperatorStore.swift `defaultNewChatTargetRoot` sha256 e3c3b0c130a7 |
 | SRC-PROBE-SERVE | repository_file | observed | tests/capt_runtime/swift_pass_probe.py `write_operator_shims` sha256 43c4ebcbb142 |
-| SRC-PASSES | repository_file | observed | capt_runtime/prompt_compiler/passes.py `PASSES_PER_PHASE` sha256 fa8573b28a72 |
-| SRC-PASSES-TOGGLE | repository_file | observed | capt_runtime/prompt_compiler/passes.py `enable_software` sha256 fa8573b28a72 |
-| SRC-PROPOSALS | repository_file | observed | capt_runtime/prompt_proposals.py `enable_prompt_proposal_software_development` sha256 97feece06783 |
-| SRC-PROPOSALS-ROOT | repository_file | observed | capt_runtime/prompt_proposals.py `require_canonical_target_root` sha256 97feece06783 |
-| SRC-PROPOSALS-BIND | repository_file | observed | capt_runtime/prompt_proposals.py `authoritative_proposal_binding_for_execution` sha256 97feece06783 |
-| SRC-PROPOSALS-HUMAN | repository_file | observed | capt_runtime/prompt_proposals.py `_require_human` sha256 97feece06783 |
+| SRC-PASSES | repository_file | observed | capt_runtime/prompt_compiler/passes.py `PASSES_PER_PHASE` sha256 23eedaf11900 |
+| SRC-PASSES-TOGGLE | repository_file | observed | capt_runtime/prompt_compiler/passes.py `enable_software` sha256 23eedaf11900 |
+| SRC-PROPOSALS | repository_file | observed | capt_runtime/prompt_proposals.py `enable_prompt_proposal_software_development` sha256 61c8311445ad |
+| SRC-PROPOSALS-ROOT | repository_file | observed | capt_runtime/prompt_proposals.py `require_canonical_target_root` sha256 61c8311445ad |
+| SRC-PROPOSALS-BIND | repository_file | observed | capt_runtime/prompt_proposals.py `authoritative_proposal_binding_for_execution` sha256 61c8311445ad |
+| SRC-PROPOSALS-HUMAN | repository_file | observed | capt_runtime/prompt_proposals.py `_require_human` sha256 61c8311445ad |
 | SRC-REPO-ROOT | repository_file | observed | capt_runtime/prompt_compiler/repository_intelligence.py `_validate_root` sha256 e4906840d607 |
 | SRC-SERVICE | repository_file | observed | desktop/capt_runtime_service.py `prompt_proposal_feature_map` sha256 3bb354d9209e |
 | SRC-TUI-CONTROLS | repository_file | observed | capt_ui/operator/pass_controls.py `toggle_availability` sha256 c4a6426b3541 |
@@ -123,14 +123,14 @@ Evidence: inferred 33, observed 66
 | SRC-SWIFT-CLIENT | repository_file | observed | capt_ui/surfaces/desktop_swift/Sources/CAPTCoreDesktop/CAPTRuntimeClient.swift `runtimeRejected` sha256 11f5968c1d4b |
 | SRC-ONTOLOGY | repository_file | observed | capt_runtime/prompt_compiler/evidence_ontology.py `validate_feature_map` sha256 0b6eb3638794 |
 | SRC-PROJECTION | repository_file | observed | capt_runtime/prompt_compiler/feature_map.py `build_proposal_feature_map` sha256 8c3c4d4c6be3 |
-| SRC-TARGET-BIND | repository_file | observed | capt_runtime/prompt_proposals.py `bind_target_identity` sha256 97feece06783 |
+| SRC-TARGET-BIND | repository_file | observed | capt_runtime/prompt_proposals.py `bind_target_identity` sha256 61c8311445ad |
 | SRC-NATIVE-FIRST-SEND | repository_file | observed | capt_ui/surfaces/desktop_swift/Sources/CAPTCoreDesktop/CAPTOperatorCLI.swift `CAPTFirstSendSelectionResolver` sha256 fb359d498f95 |
 | SRC-NATIVE-READINESS | repository_file | observed | capt_ui/surfaces/desktop_swift/Sources/CAPTCoreDesktop/CAPTProposalReadiness.swift `CAPTProposalReadinessResolver` sha256 a45345744330 |
 | SRC-EXEC-RECORDER | repository_file | observed | tests/capt_runtime/exec_recorder.py `main` sha256 fcebddd2593a |
 | SRC-WITNESS-VERIFY | repository_file | observed | tests/capt_runtime/exec_witness_verify.py `verify` sha256 46be62843150 |
 | SRC-LEDGER-READERS | repository_file | observed | capt_runtime/ledger_readers.py `enforce_and_record` sha256 3c3fb279c1c8 |
-| SRC-REPAIR-TARGET | repository_file | observed | capt_runtime/prompt_compiler/passes.py `_target_changed` sha256 fa8573b28a72 |
+| SRC-REPAIR-TARGET | repository_file | observed | capt_runtime/prompt_compiler/passes.py `_target_changed` sha256 23eedaf11900 |
 | SRC-SDR-MANDATORY | repository_file | observed | capt_runtime/prompt_compiler/sdr.py `validate_sdr` sha256 ccb41b18fde2 |
-| SRC-OPERATOR-SCOPE | repository_file | observed | capt_runtime/prompt_compiler/operator_scope.py `OperatorScope` sha256 5fdc4e80d723 |
+| SRC-OPERATOR-SCOPE | repository_file | observed | capt_runtime/prompt_compiler/operator_scope.py `OperatorScope` sha256 34d1439abb4b |
 
 Nothing here is verified: an obligation becomes met only from a passing execution receipt.

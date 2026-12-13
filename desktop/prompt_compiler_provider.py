@@ -460,32 +460,68 @@ def _structured_content(envelope: Any) -> Mapping[str, Any]:
     return result
 
 
-def _compiler_from_selection(selection: PromptCompilerSelection):
-    from capt_runtime.prompt_compiler import BoundedPromptCompilerRunner, CompilerProvider, PromptCompiler
+class PolicyBoundPromptCompiler:
+    """One compiler route whose limits come from operator policy, per session (G03).
 
+    The governor is rebuilt for every compile step and seeded from the
+    session's durable accounting (committed calls plus failed attempts), so a
+    daemon restart neither resets nor double-counts the session's usage.
+    """
+
+    def __init__(self, selection: PromptCompilerSelection, api_key: str, ui_config_dir: Optional[Path]) -> None:
+        from capt_runtime.prompt_compiler import CompilerProvider
+        self.selection = selection
+        self._api_key = api_key
+        self._ui = Path(ui_config_dir) if ui_config_dir is not None else None
+        self._provider = CompilerProvider(selection.provider_id, selection.model, selection.endpoint_class)
+
+    def limits(self):
+        from desktop.prompt_compiler_policy import limits_for
+        return limits_for(self.selection.endpoint_class, self.selection.provider_id, self.selection.model, self._ui)
+
+    def governor_for(self, session: Any) -> TokenCostGovernor:
+        from capt_runtime.prompt_compiler.attempts import session_spend
+        limits = self.limits()
+        governor = TokenCostGovernor(
+            max_tokens_per_session=limits.max_tokens,
+            max_cost_usd_per_session=limits.max_cost_usd if limits.max_cost_usd is not None else float("inf"),
+            max_requests_per_session=limits.max_requests,
+            max_output_tokens_per_request=_DEFAULT_COMPILER_MAX_OUTPUT_TOKENS,
+        )
+        spent = session_spend(session)
+        governor.consumed_requests = spent["requests"]
+        governor.consumed_tokens = spent["tokens"]
+        governor.consumed_cost_usd = spent["costUsd"]
+        return governor
+
+    def build(self, request: Any):
+        from capt_runtime.prompt_compiler import BoundedPromptCompilerRunner, PromptCompiler
+        limits = self.limits()
+        return PromptCompiler(
+            runner=BoundedPromptCompilerRunner(
+                OpenAICompatiblePromptCompilerTransport(
+                    self.selection, api_key=self._api_key,
+                    max_output_tokens=_DEFAULT_COMPILER_MAX_OUTPUT_TOKENS,
+                ),
+                governor=self.governor_for(getattr(request, "session", None)),
+                max_estimated_prompt_tokens_per_request=_COMPILER_MAX_ESTIMATED_INPUT_TOKENS,
+                pricing=limits.pricing,
+            ),
+            provider=self._provider,
+            remote_compilation_authorized=self.selection.remote_authorized,
+        )
+
+    def compile(self, request):
+        return self.build(request).compile(request)
+
+
+def _compiler_from_selection(selection: PromptCompilerSelection, ui_config_dir: Optional[Path] = None):
     api_key = ""
     if selection.endpoint_class == "remote":
         api_key = resolve_secret(selection.provider_id, selection.key_ref)
         if not api_key:
             return None
-    governor = TokenCostGovernor(
-        max_tokens_per_session=_COMPILER_SESSION_TOKEN_CAP,
-        max_cost_usd_per_session=0.01,
-        max_requests_per_session=32,
-        max_output_tokens_per_request=_DEFAULT_COMPILER_MAX_OUTPUT_TOKENS,
-    )
-    return PromptCompiler(
-        runner=BoundedPromptCompilerRunner(
-            OpenAICompatiblePromptCompilerTransport(
-                selection, api_key=api_key,
-                max_output_tokens=_DEFAULT_COMPILER_MAX_OUTPUT_TOKENS,
-            ),
-            governor=governor,
-            max_estimated_prompt_tokens_per_request=_COMPILER_MAX_ESTIMATED_INPUT_TOKENS,
-        ),
-        provider=CompilerProvider(selection.provider_id, selection.model, selection.endpoint_class),
-        remote_compilation_authorized=selection.remote_authorized,
-    )
+    return PolicyBoundPromptCompiler(selection, api_key, ui_config_dir)
 
 
 def _failure_code(exc: BaseException) -> str:
@@ -504,16 +540,28 @@ def _failure_code(exc: BaseException) -> str:
         return "TRANSPORT_UNAVAILABLE"
     if isinstance(exc, CompilerResponseError):
         return exc.code
-    if isinstance(exc, ValueError):
-        return "STRUCTURED_RESPONSE_INVALID"
-    return "UNKNOWN_FAILURE"
+    from capt_runtime.prompt_compiler.attempts import failure_code
+    # Allowlisted CAPT codes (policy refusal, ceilings, context limit).
+    return failure_code(exc)
 
 
-def _unavailable_result(request: Any, diagnostics: list[str]):
+def _failure_of(exc: BaseException, provider_id: str) -> dict:
+    """Sanitized failure evidence for the runtime; never exception text."""
+    failure = dict(getattr(exc, "capt_failure", None) or {
+        "code": _failure_code(exc), "transport": getattr(exc, "capt_transport", "sent")})
+    if failure.get("code") in (None, "STRUCTURED_RESPONSE_INVALID", "TRANSPORT_UNAVAILABLE", "UNKNOWN_FAILURE"):
+        failure["code"] = _failure_code(exc)
+    failure["providerCodes"] = [provider_id + ": " + _failure_code(exc)]
+    return failure
+
+
+def _unavailable_result(request: Any, diagnostics: list[str], failure: Optional[dict] = None):
     from capt_runtime.prompt_compiler import PromptCompiler
     proposal = PromptCompiler().compile(request)
     if proposal.status != "compiler_unavailable":
         return proposal
+    if failure is not None:
+        proposal = replace(proposal, failure=failure)
     note = (
         "No complete model-backed Prompt Intelligence upgrade was recorded. "
         + "; ".join(diagnostics[:8])
@@ -557,6 +605,7 @@ class FailoverPromptCompiler:
 
     def compile(self, request):
         diagnostics: list[str] = []
+        failure: Optional[dict] = None
         for compiler in self._compilers:
             try:
                 return compiler.compile(request)
@@ -569,6 +618,9 @@ class FailoverPromptCompiler:
                 # Provider IDs are from the local registry; exception strings
                 # are never copied into the durable prompt/ledger.
                 diagnostics.append(provider_id + ": " + code)
+                prior_codes = (failure or {}).get("providerCodes", [])
+                failure = _failure_of(exc, provider_id)
+                failure["providerCodes"] = prior_codes + failure["providerCodes"]
                 if getattr(provider, "endpoint_class", "") == "remote" and _outcome_uncertain(exc, code):
                     # B19: the remote request may have been accepted and
                     # billed. Never fail over to another provider on an
@@ -578,8 +630,14 @@ class FailoverPromptCompiler:
                         "no fallback compiler was tried"
                     )
                     break
+                spent = (failure.get("attemptMetering") or {}).get("providerCalls", 0)
+                if spent:
+                    # G03: this attempt already used this provider; switching
+                    # mid-session would split one session across providers.
+                    diagnostics.append("stopped: attempt already dispatched; no fallback compiler was tried")
+                    break
         return _unavailable_result(
-            request, diagnostics or ["No usable configured Prompt Intelligence compiler"]
+            request, diagnostics or ["No usable configured Prompt Intelligence compiler"], failure
         )
 
 
@@ -605,9 +663,10 @@ class RequestBoundPromptCompiler:
             getattr(request, "remote_compilation_authorized", False)
         ):
             raise AuthorityViolation("REMOTE_COMPILATION_NOT_AUTHORIZED")
-        compiler = _compiler_from_selection(selection)
+        compiler = _compiler_from_selection(selection, self._ui)
         if compiler is None:
-            return _unavailable_result(request, ["Compiler credential unavailable"])
+            return _unavailable_result(request, ["Compiler credential unavailable"],
+                                       {"code": "COMPILER_CREDENTIAL_UNAVAILABLE", "transport": "not_dispatched"})
         try:
             return compiler.compile(request)
         except AuthorityViolation:
@@ -616,7 +675,8 @@ class RequestBoundPromptCompiler:
             # Enhancement is advisory; expose a safe, actionable reason.
             # Never silently switch execution providers or copy error bodies.
             return _unavailable_result(
-                request, [selection.provider_id + ": " + _failure_code(exc)]
+                request, [selection.provider_id + ": " + _failure_code(exc)],
+                _failure_of(exc, selection.provider_id),
             )
 
 
@@ -626,7 +686,7 @@ def build_prompt_compiler(ui_config_dir: Path):
     explicit = ui / "prompt-compiler.json"
     compilers = []
     for selection in select_prompt_compiler_preferences(ui):
-        compiler = _compiler_from_selection(selection)
+        compiler = _compiler_from_selection(selection, ui)
         if compiler is not None:
             compilers.append(compiler)
     if explicit.exists():
@@ -642,4 +702,4 @@ def build_prompt_compiler(ui_config_dir: Path):
 def build_local_prompt_compiler(ui_config_dir: Path):
     """Backward-compatible local-only factory used by tests and safe fallback callers."""
     selection = select_local_prompt_compiler(Path(ui_config_dir))
-    return _compiler_from_selection(selection) if selection is not None else None
+    return _compiler_from_selection(selection, Path(ui_config_dir)) if selection is not None else None

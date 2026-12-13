@@ -1,12 +1,14 @@
 """Durable PromptProposal planning and exact HumanApproval selection."""
 from __future__ import annotations
 
-from typing import Any, Dict
+import json
+from typing import Any, Dict, Optional
 
 from . import commands
 from .aggregates.prompt_proposal import PromptProposalAggregate
 from .contracts import digest, require
 from .errors import AuthorityViolation
+from .resource_governor import BudgetCeilingExceeded
 from .prompt_approval import request_model_prompt_approval
 from .prompt_compiler import PromptCompileRequest, PromptCompiler
 from .store import AppendRequest
@@ -376,7 +378,11 @@ def _advance(service: Any, stream: str, current: Dict[str, Any], changes: Dict[s
     return state
 
 
-def _compiled_changes(compiled: Any) -> Dict[str, Any]:
+def _compiled_changes(compiled: Any, prior_session: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    session = compiled.session
+    if session is not None and prior_session and prior_session.get("failedAttempts"):
+        # Failed-attempt evidence is runtime-owned; the compiler never drops it.
+        session = {**session, "failedAttempts": list(prior_session["failedAttempts"])}
     return {
         "proposedPrompt": compiled.proposed_prompt,
         "stageChain": [stage.value for stage in compiled.stage_chain],
@@ -387,16 +393,87 @@ def _compiled_changes(compiled: Any) -> Dict[str, Any]:
         "blockingQuestions": _bounded_list(compiled.blocking_questions),
         "deliverables": list(compiled.deliverables),
         "artifact": compiled.artifact,
-        "compilerSession": compiled.session,
+        "compilerSession": session,
     }
+
+
+def _checkpoint(proposal: Dict[str, Any], session: Dict[str, Any]) -> Dict[str, Any]:
+    """The last durably committed state a failed or interrupted step leaves in place."""
+    from .prompt_compiler.passes import session_digest
+    lineage = session.get("lineage") or []
+    last = lineage[-1] if lineage else {}
+    return {
+        "proposalRevision": int(proposal["revision"]),
+        "phase": session.get("phase"),
+        "answers": len(session.get("answers") or []),
+        "lineageEntries": len(lineage),
+        "lastLineage": ({"stage": last.get("stage"), "passNo": last.get("passNo"), "step": last.get("step")}
+                        if last else None),
+        "sessionDigest": session_digest(session),
+    }
+
+
+def _failure_error(record: Dict[str, Any]) -> AuthorityViolation:
+    return AuthorityViolation("PROMPT_COMPILER_UNAVAILABLE_FOR_STEP: %s; accounting=%s; attempt=%s"
+                              % (record["code"], record["accounting"], record["attemptId"]))
+
+
+def _record_step_failure(service: Any, stream: str, proposal: Dict[str, Any], session: Dict[str, Any],
+                         key: str, fingerprint: str, proposal_id: str, action: str, metadata: Dict[str, Any],
+                         raw: Optional[Dict[str, Any]], acknowledged: bool) -> Dict[str, Any]:
+    """G03: persist sanitized evidence of a failed step, keeping prior answers and stage records."""
+    from .prompt_compiler.attempts import MAX_FAILED_ATTEMPTS, sanitize_failure
+    record = sanitize_failure(raw)
+    record.update({
+        "attemptId": key, "commandId": str(metadata["commandId"]), "action": action,
+        "proposalRevision": int(proposal["revision"]), "recordedAt": metadata["issuedAt"],
+        "acknowledgedIndeterminateRetry": bool(acknowledged),
+        "checkpoint": _checkpoint(proposal, session),
+    })
+    updated = json.loads(json.dumps(session))
+    attempts = updated.setdefault("failedAttempts", [])
+    if len(attempts) < MAX_FAILED_ATTEMPTS:
+        attempts.append(record)
+    else:
+        record["code"], record["accounting"] = "FAILED_ATTEMPT_LOG_FULL", "unknown"
+    _advance(service, stream, proposal, {"compilerSession": updated},
+             {"kind": "compiler_step_failed", "attemptId": key, "action": action, "code": record["code"],
+              "accounting": record["accounting"]}, metadata, "failure")
+    service.store.complete_claimed_command(key, fingerprint, {"status": "failed", "proposalId": proposal_id,
+                                                              "failure": record})
+    return record
+
+
+def _raise_recorded_failure(service: Any, stream: str, metadata: Dict[str, Any]) -> None:
+    """Replay of a command whose step already failed: report the recorded
+    evidence by its original identity; never dispatch again."""
+    if service.store.find_idempotent(metadata["idempotencyKey"] + ":failure") is None:
+        return
+    latest = service.store.require_state(stream)
+    recorded = [f for f in (latest.get("compilerSession") or {}).get("failedAttempts") or []
+                if f.get("commandId") == str(metadata["commandId"])]
+    if recorded:
+        raise _failure_error(recorded[-1])
+    raise AuthorityViolation("PROMPT_COMPILER_UNAVAILABLE_FOR_STEP: replayed failed command")
 
 
 def _dispatch_step(service: Any, compiler: Any, proposal_id: str, stream: str, proposal: Dict[str, Any],
                    session: Dict[str, Any], action: str, intent: Dict[str, Any], metadata: Dict[str, Any],
                    transition: Dict[str, Any]) -> Dict[str, Any]:
     """At most one compiler dispatch per proposal revision, across restarts."""
+    _raise_recorded_failure(service, stream, metadata)
+    if service.store.find_idempotent(metadata["idempotencyKey"]) is not None:
+        # Replay of a command whose step already committed.
+        return {**service.store.require_state(stream), "status": "idempotent"}
+    acknowledged = bool(intent.get("acknowledgeIndeterminate"))
+    failures = session.get("failedAttempts") or []
+    if failures and failures[-1].get("accounting") == "unknown" and not acknowledged:
+        last = failures[-1]
+        raise AuthorityViolation(
+            "PROMPT_COMPILER_PRIOR_OUTCOME_UNKNOWN: attempt %s may have incurred usage; resume only with "
+            "acknowledgeIndeterminate=true" % last.get("attemptId"))
     key = "pi-advance:%s:%d" % (proposal_id, int(proposal["revision"]))
-    if intent.get("acknowledgeIndeterminate"):
+    if acknowledged:
         # Operator-acknowledged retry after an interrupted dispatch: a new
         # attempt identity, recorded in the transition (usage may double).
         key += ":retry:" + str(metadata["commandId"])
@@ -409,17 +486,36 @@ def _dispatch_step(service: Any, compiler: Any, proposal_id: str, stream: str, p
         if int(latest["revision"]) > int(proposal["revision"]):
             return {**latest, "status": "idempotent"}
         return {"status": "in_progress", "proposalId": proposal_id, "reconciliationStatus": "indeterminate",
-                "safeToAutoRetry": False,
+                "safeToAutoRetry": False, "attemptId": key, "checkpoint": _checkpoint(proposal, session),
                 "detail": "A compiler step for this revision was admitted and has no result. Retry only with "
                           "acknowledgeIndeterminate=true; usage may already have occurred."}
     request = _request_from_proposal(proposal, action=action, session=session,
                                      remote_authorized=bool(intent.get("remoteCompilationAuthorized", False)))
-    compiled = compiler.compile(request)
+    try:
+        compiled = compiler.compile(request)
+    except (AuthorityViolation, BudgetCeilingExceeded, OSError, TimeoutError, ValueError) as exc:
+        # Classified failures only. Anything else is treated like a process
+        # death: the claim stays admitted and replay reports it indeterminate.
+        raw = getattr(exc, "capt_failure", None)
+        if raw is None:
+            from .prompt_compiler.attempts import failure_code
+            # Raised before the engine dispatched (authority, policy, ceiling).
+            transport = getattr(exc, "capt_transport", "not_dispatched")
+            raw = {"code": failure_code(exc), "transport": transport}
+        record = _record_step_failure(service, stream, proposal, session, key, fingerprint, proposal_id, action,
+                                      metadata, raw, acknowledged)
+        if isinstance(exc, AuthorityViolation):
+            raise
+        raise _failure_error(record) from None
     if getattr(compiled, "session", None) is None:
-        service.store.complete_claimed_command(key, fingerprint, {"status": "failed", "proposalId": proposal_id})
-        raise AuthorityViolation("PROMPT_COMPILER_UNAVAILABLE_FOR_STEP: %s" % compiled.status)
-    state = _advance(service, stream, proposal, _compiled_changes(compiled),
-                     {**transition, "action": action, "callsBefore": session["metering"]["providerCalls"],
+        raw = dict(getattr(compiled, "failure", None) or {"code": "COMPILER_UNAVAILABLE",
+                                                           "transport": "not_dispatched"})
+        record = _record_step_failure(service, stream, proposal, session, key, fingerprint, proposal_id, action,
+                                      metadata, raw, acknowledged)
+        raise _failure_error(record)
+    state = _advance(service, stream, proposal, _compiled_changes(compiled, session),
+                     {**transition, "action": action, "attemptId": key,
+                      "callsBefore": session["metering"]["providerCalls"],
                       "callsAfter": compiled.session["metering"]["providerCalls"]}, metadata, "advance")
     service.store.complete_claimed_command(key, fingerprint, {"status": "completed", "proposalId": proposal_id})
     return {**state, "status": state["compilationStatus"]}
@@ -432,6 +528,7 @@ def answer_prompt_proposal_questions(service: Any, compiler: Any, intent: Dict[s
     _require_human(metadata)
     if service.store.find_idempotent(metadata["idempotencyKey"] + ":answers") is not None:
         stream = PromptProposalAggregate.stream_id(str(intent.get("proposalId", "")))
+        _raise_recorded_failure(service, stream, metadata)
         return {"status": "idempotent", **service.store.require_state(stream)}
     proposal_id, stream, proposal, session = _load_session_proposal(service, intent)
     updated = record_answers(session, intent.get("answers") or [],

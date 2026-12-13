@@ -28,6 +28,15 @@ def _providers():
     }
 
 
+def _hosted_policy(ui, routes):
+    # G03: hosted compiler routes need an explicit operator spend policy.
+    (ui / "prompt-compiler-policy.json").write_text(json.dumps({
+        "schema": "capt.prompt-compiler-policy/1",
+        "hosted": [{"provider": p, "model": m, "maxCostUsdPerSession": 0.05,
+                    "inputUsdPerMillionTokens": 0.5, "outputUsdPerMillionTokens": 1.5} for p, m in routes],
+    }))
+
+
 def _write_ui(tmp_path):
     ui = tmp_path / "ui"
     ui.mkdir()
@@ -42,6 +51,7 @@ def _write_ui(tmp_path):
         ],
         "remoteCompilationAuthorized": True,
     }))
+    _hosted_policy(ui, [("openrouter", "z-ai/glm-5.3-flash"), ("openrouter", "tencent/hy3")])
     return ui
 
 
@@ -186,6 +196,7 @@ def test_without_compiler_override_pi_uses_selected_execution_provider_model(mon
     providers = _providers()
     providers["providers"] = [providers["providers"][0]]
     (ui / "providers.json").write_text(json.dumps(providers))
+    _hosted_policy(ui, [("openrouter", "z-ai/glm-5.3-flash"), ("openrouter", "tencent/hy3")])
     seen = {}
 
     class Response:

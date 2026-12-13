@@ -85,10 +85,13 @@ def test_core_transport_builder_uses_separate_limits(monkeypatch):
     sel = PromptCompilerSelection(
         "mtplx", "fixture", "http://127.0.0.1:19000/v1", "local"
     )
-    compiler = _compiler_from_selection(sel)
+    from capt_runtime.prompt_compiler import PromptCompileRequest
+    compiler = _compiler_from_selection(sel).build(PromptCompileRequest(original_prompt="x"))
     governor = compiler._runner._governor
     assert governor.max_tokens_per_session == 1_000_000
-    assert governor.max_cost_usd_per_session == 0.01
+    # G03: no hard-coded spend line. A local (loopback, unbilled) route has
+    # request/token limits only; hosted spend comes from operator policy.
+    assert governor.max_cost_usd_per_session == float("inf")
     assert governor.max_requests_per_session == 32
     assert compiler._runner._max_prompt_tokens == _COMPILER_MAX_ESTIMATED_INPUT_TOKENS
     assert _COMPILER_MAX_ESTIMATED_INPUT_TOKENS + 32_768 == 131_072

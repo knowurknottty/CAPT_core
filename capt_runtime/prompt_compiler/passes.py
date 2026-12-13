@@ -469,6 +469,8 @@ class PassEngine:
     def __init__(self, runner: Any, provider: CompilerProvider) -> None:
         self._runner = runner
         self._provider = provider
+        # The step being dispatched, for sanitized failure evidence (G03).
+        self.current_step: Optional[Dict[str, Any]] = None
 
     # -- dispatch ------------------------------------------------------------
 
@@ -476,6 +478,7 @@ class PassEngine:
               step: str, pass_no: int, instructions: str, schema: Mapping[str, Any],
               current_prompt: str, context: Mapping[str, Any]) -> Tuple[Mapping[str, Any], Dict[str, Any]]:
         started = time.monotonic()
+        self.current_step = {"stage": stage.value, "step": step, "passNo": pass_no}
         output, meter = self._runner.dispatch(
             stage, request, self._provider, step=step, pass_no=pass_no, instructions=instructions,
             schema=schema, current_prompt=current_prompt, stage_context=context,

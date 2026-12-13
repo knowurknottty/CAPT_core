@@ -232,6 +232,9 @@ class PromptCompileProposal:
     # capt.passes/1 session after this compile step (None for legacy compiles
     # and for compilers that could not run).
     session: Optional[Mapping[str, Any]] = None
+    # Sanitized evidence when a governed step could not complete (G03):
+    # allowlisted codes, stage/pass, transport and accounting only.
+    failure: Optional[Mapping[str, Any]] = None
 
     @property
     def original_prompt_digest(self) -> str:

@@ -60,7 +60,7 @@
       "origin": "repository_file",
       "path": "capt_ui/surfaces/desktop_swift/Sources/CAPTNativeMac/Stores/CAPTOperatorStore.swift",
       "symbol": "defaultNewChatTargetRoot",
-      "sha256": "a374cbb82b5079a5090e6942f60a027c662af83d88e8c7a05f5b86df5d9e7b70"
+      "sha256": "e3c3b0c130a7a503e5008908169d3010276c0e73d972b3b23744615f5273ad7a"
     },
     {
       "id": "SRC-PROBE-SERVE",
@@ -84,7 +84,7 @@
       "origin": "repository_file",
       "path": "capt_runtime/prompt_compiler/passes.py",
       "symbol": "PASSES_PER_PHASE",
-      "sha256": "fa8573b28a721f1ff43cb8cab93eff0e25f55d863fb739744b9dd7c9b5add2b8"
+      "sha256": "23eedaf11900a051e377232d7f2adef5a1faa26bc305900313d99cea168fe8a3"
     },
     {
       "id": "SRC-PASSES-TOGGLE",
@@ -96,19 +96,19 @@
       "origin": "repository_file",
       "path": "capt_runtime/prompt_compiler/passes.py",
       "symbol": "enable_software",
-      "sha256": "fa8573b28a721f1ff43cb8cab93eff0e25f55d863fb739744b9dd7c9b5add2b8"
+      "sha256": "23eedaf11900a051e377232d7f2adef5a1faa26bc305900313d99cea168fe8a3"
     },
     {
       "id": "SRC-PROPOSALS",
       "kind": "source",
       "stage": "OMNI",
-      "statement": "RuntimeService command handlers for governed proposals (compile, answer, resume, enable, approve).",
+      "statement": "RuntimeService command handlers for governed proposals (compile, answer, resume, enable, approve). A failed compiler step records sanitized attempt evidence (code, stage/pass, attempt, checkpoint, accounting) without dropping answers or stage records.",
       "epistemic": "observed",
       "sources": [],
       "origin": "repository_file",
       "path": "capt_runtime/prompt_proposals.py",
       "symbol": "enable_prompt_proposal_software_development",
-      "sha256": "97feece06783930c9c4ab51f5949a8f12818b58630cc3c447a3a3cb0a0737c8d"
+      "sha256": "61c8311445ad7bb945ca6f59430ddb4ca913e2590b2bdb19a12ad565b583fcca"
     },
     {
       "id": "SRC-PROPOSALS-ROOT",
@@ -120,7 +120,7 @@
       "origin": "repository_file",
       "path": "capt_runtime/prompt_proposals.py",
       "symbol": "require_canonical_target_root",
-      "sha256": "97feece06783930c9c4ab51f5949a8f12818b58630cc3c447a3a3cb0a0737c8d"
+      "sha256": "61c8311445ad7bb945ca6f59430ddb4ca913e2590b2bdb19a12ad565b583fcca"
     },
     {
       "id": "SRC-PROPOSALS-BIND",
@@ -132,7 +132,7 @@
       "origin": "repository_file",
       "path": "capt_runtime/prompt_proposals.py",
       "symbol": "authoritative_proposal_binding_for_execution",
-      "sha256": "97feece06783930c9c4ab51f5949a8f12818b58630cc3c447a3a3cb0a0737c8d"
+      "sha256": "61c8311445ad7bb945ca6f59430ddb4ca913e2590b2bdb19a12ad565b583fcca"
     },
     {
       "id": "SRC-PROPOSALS-HUMAN",
@@ -144,7 +144,7 @@
       "origin": "repository_file",
       "path": "capt_runtime/prompt_proposals.py",
       "symbol": "_require_human",
-      "sha256": "97feece06783930c9c4ab51f5949a8f12818b58630cc3c447a3a3cb0a0737c8d"
+      "sha256": "61c8311445ad7bb945ca6f59430ddb4ca913e2590b2bdb19a12ad565b583fcca"
     },
     {
       "id": "SRC-REPO-ROOT",
@@ -1015,7 +1015,7 @@
       "origin": "repository_file",
       "path": "capt_runtime/prompt_proposals.py",
       "symbol": "bind_target_identity",
-      "sha256": "97feece06783930c9c4ab51f5949a8f12818b58630cc3c447a3a3cb0a0737c8d"
+      "sha256": "61c8311445ad7bb945ca6f59430ddb4ca913e2590b2bdb19a12ad565b583fcca"
     },
     {
       "id": "SRC-NATIVE-FIRST-SEND",
@@ -1087,7 +1087,7 @@
       "origin": "repository_file",
       "path": "capt_runtime/prompt_compiler/passes.py",
       "symbol": "_target_changed",
-      "sha256": "fa8573b28a721f1ff43cb8cab93eff0e25f55d863fb739744b9dd7c9b5add2b8"
+      "sha256": "23eedaf11900a051e377232d7f2adef5a1faa26bc305900313d99cea168fe8a3"
     },
     {
       "id": "SRC-SDR-MANDATORY",
@@ -1111,7 +1111,7 @@
       "origin": "repository_file",
       "path": "capt_runtime/prompt_compiler/operator_scope.py",
       "symbol": "OperatorScope",
-      "sha256": "5fdc4e80d723b2ad9ece4735fc46dbff4f867f2a01ad65437d890b03dbd7e838"
+      "sha256": "34d1439abb4b470b7aafa3f12b699effa6fa708b68f538acfbac15fab7361b7d"
     },
     {
       "id": "VER-TARGET-BINDING",

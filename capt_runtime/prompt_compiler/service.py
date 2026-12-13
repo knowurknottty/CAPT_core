@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import Iterable, Optional, Tuple
+from typing import Any, Iterable, Mapping, Optional, Tuple
 
 from ..contracts import digest
 from ..errors import AuthorityViolation
@@ -266,13 +266,23 @@ class PromptCompiler:
             raise AuthorityViolation("REMOTE_COMPILATION_NOT_AUTHORIZED")
         engine = PassEngine(self._runner, self._provider)
         corpus = operator_corpus(request.original_prompt, session)
-        if request.pass_action in ("start", "resume"):
-            if session["phase"] not in ("intent",):
-                raise AuthorityViolation("PROMPT_PROPOSAL_INTENT_PHASE_CLOSED: %s" % session["phase"])
-            engine.run_intent(session, request)
-            return self._governed_proposal(request, route, session, None, render_intent_prompt(
-                request.original_prompt, session))
-        artifact, _engineering, prompt = engine.run_engineering(session, request, corpus)
+        metering_before = dict(session["metering"])
+        try:
+            if request.pass_action in ("start", "resume"):
+                if session["phase"] not in ("intent",):
+                    raise AuthorityViolation("PROMPT_PROPOSAL_INTENT_PHASE_CLOSED: %s" % session["phase"])
+                engine.run_intent(session, request)
+                return self._governed_proposal(request, route, session, None, render_intent_prompt(
+                    request.original_prompt, session))
+            artifact, _engineering, prompt = engine.run_engineering(session, request, corpus)
+        except AuthorityViolation:
+            raise
+        except Exception as exc:
+            # G03: the working session is discarded (prior records stay as
+            # persisted), but the failure keeps sanitized evidence of where it
+            # stopped and what this attempt already spent.
+            _annotate_failure(exc, engine, metering_before, session["metering"])
+            raise
         if session.get("operatorEdits"):
             # QUAD Dogfood R2: the operator's edited wording stays the prompt; the
             # engineering content reaches the executor through the SDR handoff.
@@ -450,3 +460,30 @@ class PromptCompiler:
             artifact=artifact,
             deliverables=tuple(getattr(route, "deliverables", ()) or ()),
         )
+
+
+def _annotate_failure(exc: BaseException, engine: Any, before: Mapping[str, Any], after: Mapping[str, Any]) -> None:
+    from .attempts import failure_code, metering_delta
+    delta = metering_delta(before, after)
+    failed_usage = getattr(exc, "capt_failed_call_usage", None)
+    if failed_usage is not None:
+        rin, rout, _src, cost = failed_usage
+        delta["reportedCalls"] += 1
+        delta["reportedInputTokens"] += int(rin or 0)
+        delta["reportedOutputTokens"] += int(rout or 0)
+        if cost is not None:
+            delta["costUsd"] = round((delta["costUsd"] or 0.0) + float(cost), 8)
+    step = engine.current_step or {}
+    transport = getattr(exc, "capt_transport", None)
+    if transport is None:
+        # Raised after the last dispatch returned (parse/validate), or before any.
+        transport = "completed" if delta["providerCalls"] else "not_dispatched"
+    try:
+        exc.capt_failure = {  # type: ignore[attr-defined]
+            "code": failure_code(exc), "stage": step.get("stage"), "step": step.get("step"),
+            "passNo": step.get("passNo"), "transport": transport,
+            "failedCallUsageKnown": failed_usage is not None, "attemptMetering": delta,
+        }
+    except AttributeError:
+        pass
+
