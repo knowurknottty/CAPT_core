@@ -11,7 +11,7 @@ from .sdr import sdr_wire_schema
 
 # Bump when the stage wire contract or rendering changes, so persisted stage
 # records identify which contract produced them.
-STAGE_CONTRACT_VERSION = "3"
+STAGE_CONTRACT_VERSION = "4"
 
 _WIRE_KEYS = (
     "stage", "outcome", "scope", "inputs", "outputs", "constraints",
@@ -66,8 +66,11 @@ class StructuredStageResult:
             raise ValueError(f"unknown prompt stage: {raw_stage}") from exc
         return cls(
             stage=stage,
-            outcome=_model_text(output["outcome"], "outcome"),
-            scope=_model_text(output["scope"], "scope"),
+            # Narrative fields are bounded by the aggregate transport and
+            # persisted proposal, not the short list-item limit. Preserve
+            # content rather than rejecting or truncating a valid scope.
+            outcome=_model_text(output["outcome"], "outcome", max_chars=None),
+            scope=_model_text(output["scope"], "scope", max_chars=None),
             inputs=_model_strings(output["inputs"], "inputs"),
             outputs=_model_strings(output["outputs"], "outputs"),
             constraints=_model_strings(output["constraints"], "constraints"),

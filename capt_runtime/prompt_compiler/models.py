@@ -54,7 +54,7 @@ _WHITESPACE_RUN = re.compile(r"\s+")
 _LINE_BREAKS = re.compile(r"[\n\t]+")
 
 
-def _model_text(value: Any, name: str, *, max_chars: int = _MAX_ITEM_CHARS) -> str:
+def _model_text(value: Any, name: str, *, max_chars: Optional[int] = _MAX_ITEM_CHARS) -> str:
     """Validate one model-authored field for safe single-line rendering.
 
     Model output is untrusted. A newline inside a list item can forge a
@@ -104,13 +104,13 @@ def _dedupe(items: Any) -> Tuple[str, ...]:
     return tuple(out)
 
 
-def _bounded_text(value: Any, name: str, *, max_chars: int = _MAX_ITEM_CHARS) -> str:
+def _bounded_text(value: Any, name: str, *, max_chars: Optional[int] = _MAX_ITEM_CHARS) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{name} must be a string")
     text = value.strip()
     if not text:
         raise ValueError(f"{name} must not be empty")
-    if len(text) > max_chars:
+    if max_chars is not None and len(text) > max_chars:
         raise ValueError(f"{name} exceeds bound")
     return text
 

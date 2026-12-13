@@ -362,3 +362,26 @@ def test_model_ambiguities_are_advisory_and_do_not_block_approval():
     assert proposal.unresolved_questions == (
         "Optional preference: exact presentation format is unspecified",
     )
+
+
+@pytest.mark.parametrize("field", ["scope", "outcome"])
+def test_long_narrative_field_preserved_without_item_ceiling(field):
+    from capt_runtime.prompt_compiler.stages import render_execution_prompt
+    value = "Detailed engineering requirement. " * 300
+    wire = {"stage": "OMNI", "outcome": "Outcome", "scope": "Scope",
+            "inputs": [], "outputs": [], "constraints": [], "successCriteria": [],
+            "ambiguities": [], "requestedCapabilities": []}
+    wire[field] = value
+    result = StructuredStageResult.from_model_output(wire)
+    assert getattr(result, field) == value.strip()
+    assert value.strip() in render_execution_prompt("Original objective", result)
+
+
+@pytest.mark.parametrize("field", ["scope", "outcome"])
+def test_long_narrative_field_retains_control_character_guard(field):
+    wire = {"stage": "OMNI", "outcome": "Outcome", "scope": "Scope",
+            "inputs": [], "outputs": [], "constraints": [], "successCriteria": [],
+            "ambiguities": [], "requestedCapabilities": []}
+    wire[field] = "x" * 2127 + chr(0x202e)
+    with pytest.raises(ValueError, match="forbidden control or bidi"):
+        StructuredStageResult.from_model_output(wire)
