@@ -195,16 +195,29 @@ struct SettingsView: View {
         store.authoritySettings.effectiveProviderNetwork(for: store.provider)
     }
 
-    private var effectiveNetworkBinding: Binding<CAPTProviderNetworkPolicy> {
+    /// The picker shows and writes the operator's SAVED permission. The
+    /// OpenRouter execution-route override (effectiveProviderNetwork) is shown
+    /// separately and is not changed here.
+    private var savedNetworkBinding: Binding<CAPTProviderNetworkPolicy> {
         Binding(
-            get: { effectiveProviderNetwork },
+            get: { store.authoritySettings.providerNetwork },
             set: { next in
-                guard store.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "openrouter" else { return }
-                var settings = store.authoritySettings
-                settings.providerNetwork = next
-                store.setAuthoritySettings(settings)
+                store.setAuthoritySettings(store.authoritySettings.choosingProviderNetwork(next))
             }
         )
+    }
+
+    private var remoteCompilerBinding: Binding<Bool> {
+        Binding(
+            get: { store.authoritySettings.remotePromptCompilationAllowed },
+            set: { on in
+                store.setAuthoritySettings(store.authoritySettings.settingRemotePromptCompilation(on))
+            }
+        )
+    }
+
+    private var providerIsOpenRouter: Bool {
+        store.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "openrouter"
     }
 
     private var networkSection: some View {
@@ -217,12 +230,18 @@ struct SettingsView: View {
                     tone: effectiveProviderNetwork == .remoteAllowed ? .amber : .cyan
                 )
 
-                Picker("Model endpoints", selection: effectiveNetworkBinding) {
+                Picker("Model endpoints", selection: savedNetworkBinding) {
                     Text("Local providers only").tag(CAPTProviderNetworkPolicy.localOnly)
                     Text("Allow remote / cloud providers").tag(CAPTProviderNetworkPolicy.remoteAllowed)
                 }
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 560)
+
+                if providerIsOpenRouter && store.authoritySettings.providerNetwork == .localOnly {
+                    Text("Saved permission: Local only. OpenRouter execution still uses its remote route under the existing policy; remote Prompt Intelligence stays off until you allow remote providers here.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
                 InversionDivider()
 
@@ -230,8 +249,8 @@ struct SettingsView: View {
                     title: "Allow remote Prompt Intelligence compiler",
                     detail: "Permits Prompt Intelligence stages to use an approved remote compiler endpoint. Disabled automatically when provider network is local-only.",
                     symbol: "brain.head.profile",
-                    isOn: settingsBinding(\.remotePromptCompilationAllowed),
-                    disabled: effectiveProviderNetwork != .remoteAllowed
+                    isOn: remoteCompilerBinding,
+                    disabled: !store.authoritySettings.remotePromptCompilationControlEnabled
                 )
 
                 Label(
@@ -279,8 +298,8 @@ struct SettingsView: View {
                 )
                 InversionKeyValueRow(
                     "remote PI",
-                    value: store.authoritySettings.remotePromptCompilationAllowed ? "allowed" : "off",
-                    tone: store.authoritySettings.remotePromptCompilationAllowed ? .amber : .neutral
+                    value: store.authoritySettings.remoteCompilationAuthorized ? "allowed" : "off",
+                    tone: store.authoritySettings.remoteCompilationAuthorized ? .amber : .neutral
                 )
             }
         }
@@ -334,10 +353,7 @@ struct SettingsView: View {
             set: { value in
                 var updated = store.authoritySettings
                 updated[keyPath: keyPath] = value
-                if updated.providerNetwork == .localOnly {
-                    updated.remotePromptCompilationAllowed = false
-                }
-                store.setAuthoritySettings(updated)
+                store.setAuthoritySettings(updated.normalized)
             }
         )
     }

@@ -182,6 +182,24 @@ class Operator:
         """Ask RuntimeService to compile a durable PromptProposal."""
         return self._client.command("compile_prompt_proposal", payload, idempotency_key)
 
+    def answer_prompt_proposal_questions(
+        self, payload: Dict[str, Any], idempotency_key: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Record the operator's answers (exact UQ ids) and resume the halted pass."""
+        return self._client.command("answer_prompt_proposal_questions", payload, idempotency_key)
+
+    def resume_prompt_proposal_compilation(
+        self, payload: Dict[str, Any], idempotency_key: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Resume a halted capt.passes/1 session (e.g. after a restart)."""
+        return self._client.command("resume_prompt_proposal_compilation", payload, idempotency_key)
+
+    def enable_prompt_proposal_software_development(
+        self, payload: Dict[str, Any], idempotency_key: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Explicit software-development toggle; accepted only after intent pass 3."""
+        return self._client.command("enable_prompt_proposal_software_development", payload, idempotency_key)
+
     def request_prompt_proposal_approval(
         self, payload: Dict[str, Any], idempotency_key: Optional[str] = None
     ) -> Dict[str, Any]:

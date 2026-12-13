@@ -457,6 +457,22 @@ actor CAPTBackgroundRuntime {
         try coordinator.cancelProposal(proposal)
     }
 
+    func proposalState(_ proposalID: String) throws -> CAPTPromptProposal {
+        try coordinator.proposalState(proposalID)
+    }
+
+    func answerQuestions(_ proposal: CAPTPromptProposal, answers: [String: String]) throws -> CAPTPromptProposal {
+        try coordinator.answerQuestions(proposal, answers: answers, resume: false)
+    }
+
+    func resumeCompilation(_ proposal: CAPTPromptProposal, acknowledgeIndeterminate: Bool) throws -> CAPTPromptProposal {
+        try coordinator.resumeCompilation(proposal, acknowledgeIndeterminate: acknowledgeIndeterminate)
+    }
+
+    func enableSoftwareDevelopment(_ proposal: CAPTPromptProposal) throws -> CAPTPromptProposal {
+        try coordinator.enableSoftwareDevelopment(proposal)
+    }
+
     func requestApproval(
         objective: String,
         targetRoot: String,

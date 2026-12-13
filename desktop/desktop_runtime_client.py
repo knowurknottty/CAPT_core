@@ -96,6 +96,10 @@ class RuntimeClient:
     def get_state(self, stream_id: str) -> Dict[str, Any]:
         return self._query({"op": "get_state", "streamId": stream_id})["result"]
 
+    def prompt_proposal_feature_map(self, proposal_id: str) -> Dict[str, Any]:
+        """Advisory capt.featuremap/1 projection (read-only; no event, no model call)."""
+        return self._query({"op": "prompt_proposal_feature_map", "proposalId": proposal_id})["result"]
+
     def get_stream_events(self, stream_id: str) -> List[Dict[str, Any]]:
         return self._query({"op": "get_stream_events", "streamId": stream_id})["result"]
 

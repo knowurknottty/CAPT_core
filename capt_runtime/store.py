@@ -175,6 +175,14 @@ class EventStore(object):
         if path != ":memory:":
             self._migrate_plaintext_json()
             self._harden_permissions()
+        # Council P1-5: refuse a ledger whose durable state needs a newer reader,
+        # then record the features this reader writes (additive table only).
+        from .ledger_readers import enforce_and_record
+        try:
+            enforce_and_record(self._conn, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        except Exception:
+            self._conn.close()
+            raise
         self._subscribers: List[Callable[[Dict[str, Any]], None]] = []
 
     def _harden_permissions(self) -> None:

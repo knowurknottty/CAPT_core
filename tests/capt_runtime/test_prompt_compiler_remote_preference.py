@@ -121,7 +121,9 @@ def test_configured_remote_preference_is_persisted_compilation_authorization(mon
     monkeypatch.setattr("capt_runtime.http_client.open_url", lambda *_a, **_k: Response())
     compiler = build_prompt_compiler(ui)
     proposal = compiler.compile(PromptCompileRequest(
-        original_prompt="Enhance this.", requested_engine="OMNI",
+        # A pronoun-only object is underspecified (IC-09); explicit OMNI no
+        # longer bypasses clarification, so this transport test names its object.
+        original_prompt="Enhance this release-notes prompt.", requested_engine="OMNI",
         execution_provider="openrouter", execution_model="tencent/hy3",
         remote_compilation_authorized=False,
     ))
@@ -241,12 +243,12 @@ def test_unreachable_single_local_compiler_degrades_to_original_proposal(monkeyp
 
     compiler = build_prompt_compiler(ui)
     proposal = compiler.compile(PromptCompileRequest(
-        original_prompt="Preserve this literal prompt.", requested_engine="OMNI",
+        original_prompt="Rewrite this literal prompt for clarity.", requested_engine="OMNI",
         execution_provider="openrouter", execution_model="google/gemini-3.8-flash",
     ))
 
     assert proposal.status == "compiler_unavailable"
-    assert proposal.proposed_prompt == "Preserve this literal prompt."
+    assert proposal.proposed_prompt == "Rewrite this literal prompt for clarity."
     assert proposal.stage_records
     assert all(record.execution_enabled is False for record in proposal.stage_records)
 

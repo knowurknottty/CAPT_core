@@ -140,6 +140,7 @@ def request_model_prompt_approval(
             key: intent[key] for key in (
                 "proposalId", "proposalRevision", "proposalSnapshotDigest",
                 "originalHumanPromptDigest", "selectedPromptKind", "selectedPromptDigest",
+                "sdrDigest", "targetIdentityDigest",
             ) if key in intent
         } or None,
     )

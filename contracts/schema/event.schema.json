@@ -38,6 +38,7 @@
         "PromptProposalCreated",
         "PromptProposalRevised",
         "PromptProposalCancelled",
+        "PromptProposalCompilationAdvanced",
         "ArtifactPromotionPrepared",
         "ArtifactPromotionAuthorized",
         "ArtifactPromotionAdopted",
@@ -952,6 +953,29 @@
             "eventType": {
               "type": "string",
               "const": "PromptProposalCreated"
+            },
+            "proposal": {
+              "$ref": "prompt.schema.json#/$defs/PromptProposalSnapshot"
+            }
+          }
+        },
+        {
+          "title": "PromptProposalCompilationAdvancedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "transition",
+            "proposal"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "PromptProposalCompilationAdvanced"
+            },
+            "transition": {
+              "type": "object",
+              "additionalProperties": true
             },
             "proposal": {
               "$ref": "prompt.schema.json#/$defs/PromptProposalSnapshot"

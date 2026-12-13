@@ -8,6 +8,10 @@ public enum CAPTRuntimeClientError: Error, LocalizedError {
     case socketFailure(String)
     case authenticationFailed(String)
     case malformedResponse(String)
+    /// The runtime answered well-formed and refused the command (ok:false or
+    /// status rejected/denied/failed). Not a protocol fault: the message is the
+    /// runtime's own code and reason, shown to the operator as such.
+    case runtimeRejected(String)
     case frameTooLarge(Int)
     case notAuthenticated
 
@@ -18,6 +22,7 @@ public enum CAPTRuntimeClientError: Error, LocalizedError {
         case .socketFailure(let message): return message
         case .authenticationFailed(let message): return "CAPT authentication failed: \(message)"
         case .malformedResponse(let message): return "Malformed CAPT response: \(message)"
+        case .runtimeRejected(let message): return "CAPT runtime refused: \(message)"
         case .frameTooLarge(let length): return "CAPT frame exceeds limit: \(length) bytes"
         case .notAuthenticated: return "CAPT runtime client is not authenticated"
         }

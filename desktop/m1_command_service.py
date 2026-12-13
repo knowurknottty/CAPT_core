@@ -32,8 +32,11 @@ from capt_runtime.cohort_contract import MAX_COHORTS, normalize_cohort_spec
 from capt_runtime.prompt_compiler import PromptCompiler
 from capt_runtime.prompt_proposals import (
     cancel_prompt_proposal,
+    answer_prompt_proposal_questions,
     compile_prompt_proposal,
+    enable_prompt_proposal_software_development,
     request_prompt_proposal_approval,
+    resume_prompt_proposal_compilation,
     revise_prompt_proposal,
 )
 from capt_runtime.services import RuntimeService
@@ -70,6 +73,9 @@ _VALID_OPS = (
     "compile_prompt_proposal",
     "revise_prompt_proposal",
     "cancel_prompt_proposal",
+    "answer_prompt_proposal_questions",
+    "resume_prompt_proposal_compilation",
+    "enable_prompt_proposal_software_development",
     "request_prompt_proposal_approval",
     "request_model_prompt_approval",
     "submit_approval_decision",
@@ -572,6 +578,26 @@ class RuntimeCommandService:
 
             elif op == "revise_prompt_proposal":
                 result = revise_prompt_proposal(self.svc, cmd["payload"], meta)
+                status = "idempotent" if result.get("status") == "idempotent" else "accepted"
+                return self._receipt(
+                    cmd, status=status,
+                    classification="duplicate" if status == "idempotent" else "accepted",
+                    result=result,
+                    stream_id="prompt_proposal-" + str(result.get("proposalId", "")),
+                )
+
+            elif op in ("answer_prompt_proposal_questions", "resume_prompt_proposal_compilation",
+                        "enable_prompt_proposal_software_development"):
+                # capt.passes/1 steps. Each admits at most one compiler dispatch
+                # per proposal revision (durable claim before any network I/O).
+                handler = {
+                    "answer_prompt_proposal_questions": answer_prompt_proposal_questions,
+                    "resume_prompt_proposal_compilation": resume_prompt_proposal_compilation,
+                    "enable_prompt_proposal_software_development": enable_prompt_proposal_software_development,
+                }[op]
+                result = handler(self.svc, self.prompt_compiler, cmd["payload"], meta)
+                if result.get("status") == "in_progress":
+                    return self._receipt(cmd, status="in_progress", classification="in_progress", result=result)
                 status = "idempotent" if result.get("status") == "idempotent" else "accepted"
                 return self._receipt(
                     cmd, status=status,

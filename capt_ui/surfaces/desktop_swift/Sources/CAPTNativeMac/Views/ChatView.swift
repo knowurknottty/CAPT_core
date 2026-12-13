@@ -102,7 +102,13 @@ struct ChatView: View {
                                 select: { selection, edited in
                                     store.selectPromptProposal(selection, editedPrompt: edited)
                                 },
-                                cancel: store.cancelPromptProposal
+                                cancel: store.cancelPromptProposal,
+                                passBusy: store.passCommandBusy,
+                                passMessage: store.passCommandMessage,
+                                answer: { store.answerPassQuestions($0) },
+                                resume: { store.resumePassCompilation() },
+                                enableSoftware: store.enablePassSoftwareDevelopment,
+                                readiness: store.activeProposalReadiness
                             )
                             .id("prompt-proposal-" + proposal.proposalID)
                         }
@@ -215,13 +221,11 @@ struct ChatView: View {
                 remotePromptCompilationAllowed: Binding(
                     get: { store.authoritySettings.remotePromptCompilationAllowed },
                     set: { value in
-                        var settings = store.authoritySettings
-                        settings.remotePromptCompilationAllowed = value
-                        store.setAuthoritySettings(settings)
+                        store.setAuthoritySettings(store.authoritySettings.settingRemotePromptCompilation(value))
                     }
                 ),
                 remotePromptCompilationAvailable:
-                    store.authoritySettings.providerNetwork == .remoteAllowed,
+                    store.authoritySettings.remotePromptCompilationControlEnabled,
                 showRemotePromptCompilationControl: store.selectedProviderRequiresRemoteNetwork,
                 enabled: store.canComposeInActiveChat,
                 skillMode: store.skillSelectionMode,

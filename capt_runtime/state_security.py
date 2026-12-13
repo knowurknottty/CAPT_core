@@ -78,11 +78,16 @@ def _keychain_key() -> Optional[bytes]:
         return None
 
     def find_key() -> Optional[bytes]:
-        found = subprocess.run(
-            ["security", "find-generic-password", "-s", _KEYCHAIN_SERVICE,
-             "-a", _KEYCHAIN_ACCOUNT, "-w"],
-            capture_output=True, text=True, timeout=5, check=False,
-        )
+        try:
+            found = subprocess.run(
+                ["security", "find-generic-password", "-s", _KEYCHAIN_SERVICE,
+                 "-a", _KEYCHAIN_ACCOUNT, "-w"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            # A locked or prompting Keychain: fail closed with a typed error,
+            # never fall back to another key.
+            raise AtRestProtectionError("STATE_KEYCHAIN_TIMEOUT") from None
         if found.returncode == 0:
             # A successful lookup with empty/invalid bytes is corruption,
             # not authorization to create a different encryption key.
@@ -95,12 +100,15 @@ def _keychain_key() -> Optional[bytes]:
     if existing is not None:
         return existing
     candidate = os.urandom(32)
-    add = subprocess.run(
-        ["security", "add-generic-password", "-s", _KEYCHAIN_SERVICE,
-         "-a", _KEYCHAIN_ACCOUNT,
-         "-w", base64.b64encode(candidate).decode("ascii")],
-        capture_output=True, text=True, timeout=5, check=False,
-    )
+    try:
+        add = subprocess.run(
+            ["security", "add-generic-password", "-s", _KEYCHAIN_SERVICE,
+             "-a", _KEYCHAIN_ACCOUNT,
+             "-w", base64.b64encode(candidate).decode("ascii")],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise AtRestProtectionError("STATE_KEYCHAIN_TIMEOUT") from None
     # Another process may have won the create race. Reread the winning
     # persistent key in both cases, rather than keeping a local candidate.
     winner = find_key()
