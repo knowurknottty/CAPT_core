@@ -52,3 +52,22 @@ def lifecycle_manager(isolated_home):
     mgr = LifecycleManager(eng, bus=KHSB(), ctp=CTPRuntime())
     yield mgr
     eng.close()
+
+
+@pytest.fixture
+def ephemeral_state_key(monkeypatch):
+    """At-rest key for tests that open an EventStore in-process.
+
+    Without CAPT_STATE_KEY_B64, capt_runtime.state_security reads (or creates)
+    the key in the operator's macOS login Keychain. Tests must never touch it:
+    use a fresh random key and fail loudly if the Keychain path is reached.
+    """
+    import base64
+    from capt_runtime import state_security
+
+    def _no_keychain():
+        raise AssertionError("test reached the macOS Keychain; use CAPT_STATE_KEY_B64")
+
+    monkeypatch.setenv("CAPT_STATE_KEY_B64", base64.b64encode(os.urandom(32)).decode("ascii"))
+    monkeypatch.setattr(state_security, "_keychain_key", _no_keychain)
+    yield

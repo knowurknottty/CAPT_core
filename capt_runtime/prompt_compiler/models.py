@@ -18,9 +18,12 @@ STATUS_UNAVAILABLE = "compiler_unavailable"
 STATUS_BLOCKED = "blocked"
 STATUS_REFUSED = "refused"
 STATUS_DRAFT = "draft_generated"
+# capt.passes/1: intent passes are complete and software design was
+# requested, but the operator has not yet explicitly enabled FORGE/SIGMA.
+STATUS_AWAITING_TOGGLE = "awaiting_software_toggle"
 COMPILATION_STATUSES = (
     STATUS_READY, STATUS_CLARIFICATION, STATUS_UNAVAILABLE,
-    STATUS_BLOCKED, STATUS_REFUSED, STATUS_DRAFT,
+    STATUS_BLOCKED, STATUS_REFUSED, STATUS_DRAFT, STATUS_AWAITING_TOGGLE,
 )
 
 
@@ -132,6 +135,12 @@ class PromptCompileRequest:
     requested_context_budget: int = 0
     reasoning_effort: str = ""
     remote_compilation_authorized: bool = False
+    # Governed pass protocol (capt.passes/1). Empty pass_action keeps the
+    # legacy single-pass compile used by stage-level callers; the runtime's
+    # PromptProposal commands always set it. ``session`` is the persisted
+    # session state to resume from (never mutated by the compiler).
+    pass_action: str = ""
+    session: Optional[Mapping[str, Any]] = None
 
     def __post_init__(self) -> None:
         prompt = _bounded_text(
@@ -154,6 +163,8 @@ class PromptCompileRequest:
         object.__setattr__(self, "mode", mode)
         object.__setattr__(self, "requested_capabilities", capabilities)
         object.__setattr__(self, "reasoning_effort", normalize_reasoning_effort(self.reasoning_effort))
+        if self.pass_action not in ("", "start", "resume", "engineer"):
+            raise ValueError("unknown pass action")
 
 
 @dataclass(frozen=True)
@@ -218,6 +229,9 @@ class PromptCompileProposal:
     # JSON-ready mapping, or None when the route does not produce one.
     artifact: Optional[Mapping[str, Any]] = None
     deliverables: Tuple[str, ...] = ()
+    # capt.passes/1 session after this compile step (None for legacy compiles
+    # and for compilers that could not run).
+    session: Optional[Mapping[str, Any]] = None
 
     @property
     def original_prompt_digest(self) -> str:

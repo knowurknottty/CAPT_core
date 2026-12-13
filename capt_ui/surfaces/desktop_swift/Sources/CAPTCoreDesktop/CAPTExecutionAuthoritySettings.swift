@@ -52,6 +52,45 @@ public struct CAPTExecutionAuthoritySettings: Codable, Equatable, Sendable {
             ? .remoteAllowed : providerNetwork
     }
 
+    /// Saved network permission and compiler opt-in, kept consistent: a saved
+    /// Local-only permission always clears the remote compiler opt-in, so the
+    /// opt-in can never come back silently when the network is widened later.
+    public var normalized: CAPTExecutionAuthoritySettings {
+        var copy = self
+        if copy.providerNetwork == .localOnly {
+            copy.remotePromptCompilationAllowed = false
+        }
+        return copy
+    }
+
+    /// Remote Prompt Intelligence compilation needs BOTH the operator's saved
+    /// network permission and the explicit compiler opt-in. This reads the saved
+    /// permission, never the OpenRouter execution-route override.
+    public var remoteCompilationAuthorized: Bool {
+        providerNetwork == .remoteAllowed && remotePromptCompilationAllowed
+    }
+
+    /// The compiler opt-in control is usable only under a saved remote permission.
+    public var remotePromptCompilationControlEnabled: Bool {
+        providerNetwork == .remoteAllowed
+    }
+
+    /// The picker writes the saved permission for every provider (OpenRouter
+    /// included). Choosing Local-only clears the compiler opt-in.
+    public func choosingProviderNetwork(_ next: CAPTProviderNetworkPolicy) -> CAPTExecutionAuthoritySettings {
+        var copy = self
+        copy.providerNetwork = next
+        return copy.normalized
+    }
+
+    /// Turning the compiler opt-in on is refused while the saved permission is
+    /// Local-only; turning it off is always allowed.
+    public func settingRemotePromptCompilation(_ on: Bool) -> CAPTExecutionAuthoritySettings {
+        var copy = self
+        copy.remotePromptCompilationAllowed = on && providerNetwork == .remoteAllowed
+        return copy
+    }
+
     public func effectiveFilesystemRoot(projectRoot: String) -> String? {
         switch filesystemScope {
         case .project:

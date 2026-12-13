@@ -4,7 +4,7 @@
 # regenerate:     python3 contracts/tools/generate.py
 # drift check:    python3 contracts/tools/check_drift.py
 # schema version: 1.0.0
-# source digest:  sha256:04431d3154ae84c6e3e781b3570105517d21f658c893a0e6d372640c2b2deaf0
+# source digest:  sha256:df920c843d8ba306dd1bcb072b1dbb0cdb4bf909b37ea63b84111a0650728c4d
 #
 # The JSON Schema source is normative (ADR-0101). Edits made here are
 # erased on the next generation and will fail the CI drift check.
@@ -2193,6 +2193,15 @@ class PromptProposalCancelledPayload(object):
 
 
 @dataclass(frozen=True)
+class PromptProposalCompilationAdvancedPayload(object):
+    """PromptProposalCompilationAdvancedPayload"""
+
+    eventType: Literal["PromptProposalCompilationAdvanced"]
+    proposal: PromptProposalSnapshot
+    transition: Dict[str, Any]
+
+
+@dataclass(frozen=True)
 class PromptProposalCreatedPayload(object):
     """PromptProposalCreatedPayload"""
 
@@ -2333,7 +2342,7 @@ class ToolExecutionTerminatedPayload(object):
 
 
 # discriminated on 'eventType'
-EventPayload = Union[MissionCreatedPayload, PolicyEvaluatedPayload, MissionStateChangedPayload, CheckpointCreatedPayload, MissionResumedPayload, TaskCreatedPayload, TaskTransitionedPayload, TaskResultSubmittedPayload, CapabilityGrantedPayload, CapabilityLeaseActivatedPayload, CapabilityUseReservedPayload, CapabilityUseFinalizedPayload, CapabilityGrantRevokedPayload, CapabilityLeaseRevokedPayload, DriverRunCreatedPayload, DriverRunStateChangedPayload, DriverRunDispatchBoundaryRecordedPayload, ClaimCreatedPayload, EvidenceRecordedPayload, ClaimVerifiedPayload, ClaimGuardDecidedPayload, HumanApprovalRequestedPayload, HumanApprovalDecidedPayload, HumanApprovalRevokedPayload, HumanApprovalConsumedPayload, HumanApprovalConsumedForCapabilityPayload, ArtifactPromotionPreparedPayload, ArtifactPromotionAuthorizedPayload, ArtifactPromotionAdoptedPayload, ArtifactPromotionDiscardedPayload, CohortCreatedPayload, CohortSnapshotPersistedPayload, CohortSteeredPayload, CouncilAdmittedPayload, CouncilAnalysisRecordedPayload, ReplayForkCreatedPayload, ToolExecutionPreparedPayload, ToolExecutionAdmittedPayload, ToolExecutionDispatchingPayload, ToolExecutionEffectObservedPayload, ToolExecutionSettlingPayload, ToolExecutionTerminatedPayload, PromptProposalCreatedPayload, PromptProposalRevisedPayload, PromptProposalCancelledPayload, BotRegisteredPayload, CognitiveCandidateProposedPayload, CognitiveCandidateDecidedPayload, SkillCandidateCreatedPayload, SkillCandidateTransitionedPayload, LabBoardItemCreatedPayload, LabBoardItemTransitionedPayload, DelegateAssignedPayload, DelegateAssignmentTransitionedPayload, CloudflareResourceAdoptionApprovalConsumedPayload, CloudflareResourceBindingCreatedPayload, SandboxLeaseReservedPayload, SandboxLeaseTransitionedPayload, MeetingLedgerBoundPayload, MeetingConvenedPayload, MeetingJoinedPayload, MeetingContributionRecordedPayload, MeetingEndedPayload]
+EventPayload = Union[MissionCreatedPayload, PolicyEvaluatedPayload, MissionStateChangedPayload, CheckpointCreatedPayload, MissionResumedPayload, TaskCreatedPayload, TaskTransitionedPayload, TaskResultSubmittedPayload, CapabilityGrantedPayload, CapabilityLeaseActivatedPayload, CapabilityUseReservedPayload, CapabilityUseFinalizedPayload, CapabilityGrantRevokedPayload, CapabilityLeaseRevokedPayload, DriverRunCreatedPayload, DriverRunStateChangedPayload, DriverRunDispatchBoundaryRecordedPayload, ClaimCreatedPayload, EvidenceRecordedPayload, ClaimVerifiedPayload, ClaimGuardDecidedPayload, HumanApprovalRequestedPayload, HumanApprovalDecidedPayload, HumanApprovalRevokedPayload, HumanApprovalConsumedPayload, HumanApprovalConsumedForCapabilityPayload, ArtifactPromotionPreparedPayload, ArtifactPromotionAuthorizedPayload, ArtifactPromotionAdoptedPayload, ArtifactPromotionDiscardedPayload, CohortCreatedPayload, CohortSnapshotPersistedPayload, CohortSteeredPayload, CouncilAdmittedPayload, CouncilAnalysisRecordedPayload, ReplayForkCreatedPayload, ToolExecutionPreparedPayload, ToolExecutionAdmittedPayload, ToolExecutionDispatchingPayload, ToolExecutionEffectObservedPayload, ToolExecutionSettlingPayload, ToolExecutionTerminatedPayload, PromptProposalCreatedPayload, PromptProposalCompilationAdvancedPayload, PromptProposalRevisedPayload, PromptProposalCancelledPayload, BotRegisteredPayload, CognitiveCandidateProposedPayload, CognitiveCandidateDecidedPayload, SkillCandidateCreatedPayload, SkillCandidateTransitionedPayload, LabBoardItemCreatedPayload, LabBoardItemTransitionedPayload, DelegateAssignedPayload, DelegateAssignmentTransitionedPayload, CloudflareResourceAdoptionApprovalConsumedPayload, CloudflareResourceBindingCreatedPayload, SandboxLeaseReservedPayload, SandboxLeaseTransitionedPayload, MeetingLedgerBoundPayload, MeetingConvenedPayload, MeetingJoinedPayload, MeetingContributionRecordedPayload, MeetingEndedPayload]
 
 
 class EventType(str, Enum):
@@ -2368,6 +2377,7 @@ class EventType(str, Enum):
     PROMPTPROPOSALCREATED = "PromptProposalCreated"
     PROMPTPROPOSALREVISED = "PromptProposalRevised"
     PROMPTPROPOSALCANCELLED = "PromptProposalCancelled"
+    PROMPTPROPOSALCOMPILATIONADVANCED = "PromptProposalCompilationAdvanced"
     ARTIFACTPROMOTIONPREPARED = "ArtifactPromotionPrepared"
     ARTIFACTPROMOTIONAUTHORIZED = "ArtifactPromotionAuthorized"
     ARTIFACTPROMOTIONADOPTED = "ArtifactPromotionAdopted"
@@ -2675,6 +2685,7 @@ class PromptArtifact(object):
     markdownDigest: str
     schemaVersion: str
     status: str
+    dissent: List[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -2695,6 +2706,7 @@ class PromptCompilationStatus(str, Enum):
     BLOCKED = "blocked"
     REFUSED = "refused"
     DRAFT_GENERATED = "draft_generated"
+    AWAITING_SOFTWARE_TOGGLE = "awaiting_software_toggle"
 
 
 class PromptMode(str, Enum):
@@ -2753,9 +2765,11 @@ class PromptProposalSnapshot(object):
     blockingQuestions: List[str] = field(default_factory=list)
     cancelReason: Optional[str] = None
     compilationStatus: Optional[PromptCompilationStatus] = None
+    compilerSession: Optional[Any] = None
     deliverables: List[str] = field(default_factory=list)
     rationale: Optional[str] = None
     reasoningEffort: Optional[str] = None
+    targetIdentity: Optional[Dict[str, Any]] = None
     unresolvedQuestions: List[str] = field(default_factory=list)
 
 

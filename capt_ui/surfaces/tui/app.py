@@ -27,6 +27,16 @@ sys.path.insert(0, str(REPO))
 from capt_ui.operator.bootstrap import resolve_runtime  # noqa: E402
 from capt_ui.operator.providers import ProviderManager  # noqa: E402
 from capt_ui.operator.runtime import Operator  # noqa: E402
+from capt_ui.operator.pass_controls import (  # noqa: E402
+    NORMAL_MODE_REASON,
+    answer_payload,
+    find_resumable_proposal,
+    idempotency_key,
+    parse_answers,
+    pass_view,
+    proposal_status,
+    render_pass_view,
+)
 from capt_ui.operator.verbosity import CaveCAPT  # noqa: E402
 from capt_ui.operator.prompt_intelligence import (  # noqa: E402
     CONTEXT_BUDGETS,
@@ -127,6 +137,8 @@ class CaptTUI(App):
     #model-filter, #prompt, #provider-select, #model-select { margin: 1 0; }
     #current-run { height: auto; min-height: 5; }
     #output { height: 1fr; min-height: 8; overflow-y: auto; }
+    #pass-status { height: auto; }
+    #answers { height: 4; }
     #logs { overflow-y: auto; }
     Button { margin-right: 1; }
     """
@@ -161,6 +173,9 @@ class CaptTUI(App):
         self._prompt_proposal: dict[str, Any] = {}
         self._approval_receipt: dict[str, Any] = {}
         self._approval_basis: tuple[Any, ...] | None = None
+        # Restoring a pending proposal is armed per connection and disarmed
+        # once the startup model inventory settled or the operator compiles.
+        self._restore_armed = True
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -207,6 +222,7 @@ class CaptTUI(App):
                             value="upgrade",
                             id="proposal-selection",
                         )
+                        yield Checkbox("Software development", value=False, id="software-mode")
                         yield Checkbox(
                             "Human result verification",
                             value=True,
@@ -238,6 +254,15 @@ class CaptTUI(App):
                     with Horizontal():
                         yield Button("VERIFY & ACCEPT", id="verify-accept", disabled=True)
                         yield Button("REJECT RESULT", id="verify-reject", variant="error", disabled=True)
+                    yield Static(
+                        "Compiler passes\n---------------\nNo governed proposal.",
+                        id="pass-status",
+                    )
+                    yield TextArea("", id="answers")
+                    with Horizontal():
+                        yield Button("ANSWER", id="answer", disabled=True)
+                        yield Button("RESUME", id="resume", disabled=True)
+                        yield Button("SOFTWARE DEV", id="software-toggle", disabled=True)
                     yield OutputPanel("Output\n------\n<none>", id="output")
                 with Vertical(id="right"):
                     yield ProviderPanel(id="provider")
@@ -257,6 +282,7 @@ class CaptTUI(App):
             try:
                 self._op = Operator(sock, token)
                 self._op.connect()
+                self._restore_armed = True
             except Exception as exc:  # noqa: BLE001
                 self._set_status("connect failed: %s" % str(exc)[:80])
                 return
@@ -283,6 +309,9 @@ class CaptTUI(App):
         self._refresh_provider_health()
         self._refresh_models(self._selected_provider, preserve_model=True)
         self._render_evidence(dashboard.verification)
+        # Queued behind the Changed events this refresh just posted (they
+        # invalidate any shown proposal), so the restored proposal survives.
+        self.call_later(self._restore_pending_proposal)
         self._set_status(dashboard.status.health.value)
 
     def _set_status(self, health: str) -> None:
@@ -366,6 +395,9 @@ class CaptTUI(App):
             self._show_output(error)
         self._refresh_provider_health()
         self._set_status("connected" if self._op and self._op.connected else "unknown")
+        # Re-populating the model list posts Changed events that clear a shown
+        # proposal; a proposal still waiting on the operator is restored after.
+        self.call_later(self._restore_pending_proposal, True)
 
     def _apply_model_filter(self) -> None:
         raw = self.query_one("#model-filter", Input).value.strip().lower()
@@ -427,6 +459,7 @@ class CaptTUI(App):
     def _invalidate_prompt_proposal(self) -> None:
         self._prompt_proposal = {}
         self._enhancement_ready = False
+        self._render_pass_controls(None)
 
     def _invalidate_prompt_approval(self, *, force: bool = False) -> None:
         if (
@@ -514,6 +547,12 @@ class CaptTUI(App):
             self.action_enhance()
         elif event.button.id == "approve":
             self.action_approve_prompt()
+        elif event.button.id == "answer":
+            self.action_answer_questions()
+        elif event.button.id == "resume":
+            self.action_resume_compilation()
+        elif event.button.id == "software-toggle":
+            self.action_enable_software()
         elif event.button.id == "verify-accept":
             self.action_review_result("accept")
         elif event.button.id == "verify-reject":
@@ -554,13 +593,15 @@ class CaptTUI(App):
             self._show_output("Prompt Intelligence is OFF; the literal operator prompt remains the approval basis.")
             return
         self._invalidate_prompt_approval(force=True)
+        self._restore_armed = False
         try:
             receipt = self._op.compile_prompt_proposal(
                 {
                     "originalPrompt": prompt,
                     "targetRoot": target_root,
                     "promptIntelligence": engine,
-                    "mode": "normal",
+                    "mode": "software-development"
+                    if self.query_one("#software-mode", Checkbox).value else "normal",
                     "provider": self._selected_provider,
                     "model": self._selected_model,
                     "requestedContextBudget": int(str(self.query_one("#context-budget", Select).value)),
@@ -572,44 +613,167 @@ class CaptTUI(App):
             if receipt.get("status") == "rejected":
                 raise RuntimeError(str(receipt.get("detail") or receipt.get("error") or "proposal rejected"))
             proposal = receipt.get("result", receipt)
-            required = ("proposalId", "revision", "originalPrompt", "proposedPrompt")
-            if any(proposal.get(key) is None for key in required):
-                raise RuntimeError("runtime returned incomplete PromptProposal")
-            self._prompt_proposal = dict(proposal)
-            proposal_status = str(proposal.get("status") or "")
-            executed_stage = any(
-                bool(record.get("executionEnabled"))
-                for record in (proposal.get("stageRecords") or [])
-                if isinstance(record, dict)
-            )
-            # Only ready_for_approval can be approved as an upgrade (the
-            # runtime enforces this; the TUI mirrors it). For blocked, refused
-            # or preview compilations the operator may still approve their
-            # own original prompt explicitly; the upgrade is never preselected.
-            fallback_statuses = {"compiler_unavailable", "blocked", "refused", "draft_generated"}
-            self._enhancement_ready = (
-                proposal_status in {"ready_for_approval"} | fallback_statuses
-                or (proposal_status == "clarification_required" and executed_stage)
-            )
-            selection = "original" if proposal_status in fallback_statuses else "upgrade"
-            self.query_one("#proposal-selection", Select).value = selection
-            stages = " -> ".join(proposal.get("stageChain") or []) or "deterministic"
-            blockers = [str(item) for item in (proposal.get("blockingQuestions") or [])]
-            artifact = proposal.get("artifact") if isinstance(proposal.get("artifact"), dict) else None
-            notes = ""
-            if blockers:
-                notes += "\nBlocking (upgrade not approvable):\n- " + "\n- ".join(blockers[:8])
-            if artifact is not None:
-                notes += "\nSDR artifact: %s (%s)" % (artifact.get("status"), artifact.get("documentDigest") or "no document")
-            self._show_output(
-                "PromptProposal %s r%s [%s]\nStages: %s%s\n\n%s"
-                % (proposal["proposalId"], proposal["revision"], proposal.get("status", "unknown"), stages,
-                   notes, (artifact or {}).get("markdown") or proposal["proposedPrompt"])
-            )
+            if proposal.get("proposalId") and hasattr(self._op, "client") and hasattr(self._op.client, "list_aggregates"):
+                # Adopt the authoritative stored snapshot (compilationStatus,
+                # compilerSession), not only the command receipt.
+                try:
+                    proposal = self._reload_proposal(str(proposal["proposalId"]))
+                except Exception:  # noqa: BLE001
+                    pass  # keep the receipt; status derivation never defaults to ready
+            self._adopt_proposal(proposal)
         except Exception as exc:  # noqa: BLE001
             self._invalidate_prompt_proposal()
             self._show_output("Enhancement failed: %s" % str(exc))
             self.notify("Prompt Intelligence failed", severity="error")
+
+    def _adopt_proposal(self, proposal: dict[str, Any], *, note: str = "") -> None:
+        """Show a runtime PromptProposal and derive local control state from it.
+
+        Status comes from the runtime (compilationStatus on stored state); it is
+        never defaulted to ready. The runtime re-checks every selection.
+        """
+        required = ("proposalId", "revision", "originalPrompt", "proposedPrompt")
+        if any(proposal.get(key) is None for key in required):
+            raise RuntimeError("runtime returned incomplete PromptProposal")
+        self._prompt_proposal = dict(proposal)
+        proposal_status_value = proposal_status(proposal)
+        view = pass_view(proposal)
+        executed_stage = any(
+            bool(record.get("executionEnabled"))
+            for record in (proposal.get("stageRecords") or [])
+            if isinstance(record, dict)
+        )
+        # Only ready_for_approval can be approved as an upgrade (the runtime
+        # enforces this; the TUI mirrors it). For blocked, refused, preview or
+        # in-progress governed compilations the operator may still approve
+        # their own original prompt explicitly; the upgrade is never preselected.
+        fallback_statuses = {"compiler_unavailable", "blocked", "refused", "draft_generated"}
+        if view.governed:
+            fallback_statuses |= {"clarification_required", "awaiting_software_toggle"}
+        self._enhancement_ready = (
+            proposal_status_value in {"ready_for_approval"} | fallback_statuses
+            or (proposal_status_value == "clarification_required" and executed_stage)
+        )
+        selection = "original" if proposal_status_value in fallback_statuses else "upgrade"
+        self.query_one("#proposal-selection", Select).value = selection
+        stages = " -> ".join(proposal.get("stageChain") or []) or "deterministic"
+        blockers = [str(item) for item in (proposal.get("blockingQuestions") or [])]
+        artifact = proposal.get("artifact") if isinstance(proposal.get("artifact"), dict) else None
+        notes = ""
+        if blockers:
+            notes += "\nBlocking (upgrade not approvable):\n- " + "\n- ".join(blockers[:8])
+        if artifact is not None:
+            notes += "\nSDR artifact: %s (%s)" % (artifact.get("status"), artifact.get("documentDigest") or "no document")
+        self._render_pass_controls(view)
+        self._show_output(
+            "%sPromptProposal %s r%s [%s]\nStages: %s%s\n\n%s"
+            % (note, proposal["proposalId"], proposal["revision"], proposal_status_value, stages,
+               notes, (artifact or {}).get("markdown") or proposal["proposedPrompt"])
+        )
+
+    def _render_pass_controls(self, view: Any = None) -> None:
+        try:
+            panel = self.query_one("#pass-status", Static)
+            answer = self.query_one("#answer", Button)
+            resume = self.query_one("#resume", Button)
+            toggle = self.query_one("#software-toggle", Button)
+        except NoMatches:
+            return
+        if view is None:
+            panel.update("Compiler passes\n---------------\nNo governed proposal.")
+            answer.disabled = resume.disabled = toggle.disabled = True
+            toggle.display = True
+            return
+        panel.update("Compiler passes\n---------------\n" + render_pass_view(view))
+        answer.disabled = not view.open_questions
+        resume.disabled = not (view.governed and not view.open_questions
+                               and view.phase in ("intent", "engineering"))
+        # Visibly disabled before intent pass 3 (and with open questions); the
+        # runtime enforces the same gate and is authoritative.
+        toggle.disabled = not view.toggle_enabled
+        # Normal proposals never pivot to engineering: no toggle is offered.
+        toggle.display = bool(view.software_requested)
+
+    def _reload_proposal(self, proposal_id: str) -> dict[str, Any]:
+        state = self._op.client.get_state("prompt_proposal-" + proposal_id)
+        if not isinstance(state, dict) or not state.get("proposalId"):
+            raise RuntimeError("runtime has no PromptProposal %s" % proposal_id)
+        return state
+
+    def _pass_command(self, action: str, send: Any) -> None:
+        if not self._op or not self._prompt_proposal:
+            self._show_output("No PromptProposal to %s." % action)
+            return
+        view = pass_view(self._prompt_proposal)
+        try:
+            receipt = send(view)
+        except Exception as exc:  # noqa: BLE001
+            # Transport failure: the outcome is unknown. Re-read authoritative
+            # state; a resend reuses the same per-revision idempotency key.
+            self._show_output("%s: runtime connection failed (%s). Reconnect and refresh; "
+                              "a resend is idempotent for this revision." % (action, str(exc)[:120]))
+            return
+        status = receipt.get("status")
+        detail = str(receipt.get("detail") or (receipt.get("error") or {}).get("code") or "")
+        try:
+            fresh = self._reload_proposal(view.proposal_id)
+        except Exception as exc:  # noqa: BLE001
+            self._show_output("%s: %s; state reload failed: %s" % (action, status, str(exc)[:120]))
+            return
+        self._invalidate_prompt_approval(force=True)
+        if status == "rejected":
+            self._adopt_proposal(fresh, note="%s REJECTED by runtime: %s\n\n" % (action, detail))
+            self.notify("%s rejected: %s" % (action, detail[:80]), severity="error")
+        elif status == "in_progress":
+            self._adopt_proposal(fresh, note="%s: a compiler step for this revision is in progress or was "
+                                             "interrupted. Retry only with acknowledgement.\n\n" % action)
+        else:
+            if action == "answer":
+                self.query_one("#answers", TextArea).text = ""
+            self._adopt_proposal(fresh, note="%s: %s\n\n" % (action, status))
+
+    def action_answer_questions(self) -> None:
+        text = self.query_one("#answers", TextArea).text
+        answers, unparsed = parse_answers(text)
+        if unparsed or not answers:
+            self._show_output("Answer rejected locally: write one line per question as "
+                              "'UQ-<pass>-<n>: your answer'. Unreadable: %s" % (unparsed or ["<empty>"]))
+            return
+        self._pass_command("answer", lambda view: self._op.answer_prompt_proposal_questions(
+            answer_payload(view, answers), idempotency_key("tui", "answers", view)))
+
+    def action_resume_compilation(self, acknowledge: bool = False) -> None:
+        def send(view):
+            payload = {"proposalId": view.proposal_id, "proposalRevision": view.revision}
+            key = idempotency_key("tui", "resume", view)
+            if acknowledge:
+                payload["acknowledgeIndeterminate"] = True
+                key += "-ack-" + uuid.uuid4().hex[:8]
+            return self._op.resume_prompt_proposal_compilation(payload, key)
+        self._pass_command("resume", send)
+
+    def action_enable_software(self) -> None:
+        if self._prompt_proposal and not pass_view(self._prompt_proposal).software_requested:
+            # Suppressed locally; RuntimeService would refuse it as NOT_SOFTWARE_MODE.
+            self._show_output("Software development: " + NORMAL_MODE_REASON)
+            return
+        self._pass_command("software toggle", lambda view: self._op.enable_prompt_proposal_software_development(
+            {"proposalId": view.proposal_id, "proposalRevision": view.revision},
+            idempotency_key("tui", "software", view)))
+
+    def _restore_pending_proposal(self, final: bool = False) -> None:
+        """After a (re)connect, show a proposal that still needs the operator."""
+        armed = self._restore_armed
+        if final:
+            self._restore_armed = False
+        if not armed or self._prompt_proposal or not self._op:
+            return
+        try:
+            restored = find_resumable_proposal(self._op.client)
+        except Exception:  # noqa: BLE001
+            return
+        if restored:
+            self._adopt_proposal(restored, note="Restored pending PromptProposal from the runtime.\n\n")
 
     def _authority_profile(self) -> dict[str, Any]:
         target_root = self.query_one("#target-root", Input).value.strip()

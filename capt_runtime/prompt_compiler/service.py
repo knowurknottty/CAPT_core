@@ -1,6 +1,8 @@
 """Runtime-owned orchestration for prompt compilation."""
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from typing import Iterable, Optional, Tuple
 
 from ..contracts import digest
@@ -27,6 +29,18 @@ from .models import (
 from .stages import STAGE_CONTRACT_VERSION, StructuredStageResult, append_review_additions, render_execution_prompt
 from .engineering import ENGINEERING_STAGES, EngineeringCompilation, admit_sdr_text
 from .sdr import build_artifact, normalize_sdr, sdr_strings
+from .passes import (
+    PROTOCOL,
+    STATUS_AWAITING_TOGGLE,
+    PassEngine,
+    dissent_lines,
+    new_session,
+    open_questions,
+    operator_corpus,
+    render_intent_prompt,
+    sdr_handoff_block,
+    verification_criteria_from_sdr,
+)
 
 
 class PromptCompiler:
@@ -53,6 +67,8 @@ class PromptCompiler:
         return result
 
     def compile(self, request: PromptCompileRequest) -> PromptCompileProposal:
+        if request.pass_action:
+            return self._compile_governed(request)
         route = route_stages(request)
         if not route:
             return self._proposal(
@@ -183,6 +199,15 @@ class PromptCompiler:
             blocking.extend(sdr_validation.blockers)
             if not sdr_validation.admitted:
                 refusals.append("SDR not admitted")
+                # SIGMA's deliverable is the SDR. Lexical admission of its
+                # text alone must not leave the trace saying "admitted" when
+                # the SDR it returned was refused (stage contract: "refused"
+                # = output returned but not admitted, IC-03).
+                records = [
+                    replace(r, status="refused")
+                    if r.stage is PromptStageName.SIGMA and r.status == "admitted" else r
+                    for r in records
+                ]
             unresolved.extend(sdr_validation.defects)
 
         # Lifecycle is computed by code, never by a model (IC-03, IC-14):
@@ -210,6 +235,118 @@ class PromptCompiler:
             blocking_questions=blocking_t,
             artifact=artifact,
         )
+
+    # -- governed three-pass protocol (capt.passes/1) ---------------------
+
+    def _compile_governed(self, request: PromptCompileRequest) -> PromptCompileProposal:
+        route = route_stages(request)
+        if not route:
+            # Enhancement OFF: the operator's own prompt, no compiler session.
+            return self._proposal(request, route, status=STATUS_READY, proposed_prompt=request.original_prompt,
+                                  stage_records=(), requested_capabilities=request.requested_capabilities)
+        session = (json.loads(json.dumps(request.session)) if request.session is not None
+                   else new_session(software_requested=request.mode == "software-development"))
+        if request.session is None and request.pass_action != "start":
+            raise AuthorityViolation("PROMPT_PROPOSAL_SESSION_REQUIRED")
+        if (request.pass_action == "start" and getattr(route, "requires_clarification", False)
+                and not session["answers"] and not session["questions"]):
+            # IC-09: nothing to compile yet. Ask the operator; no provider call.
+            question = ("What result do you want, and what should it apply to? "
+                        "Describe it in your own words.")
+            session["questions"].append({
+                "id": "UQ-0-1", "pass": 0, "findingId": "router", "kind": "unknown", "question": question,
+                "questionDigest": digest(question), "status": "open"})
+            return self._governed_proposal(request, route, session, None, request.original_prompt)
+        if self._runner is None or self._provider is None:
+            return self._proposal(request, route, status=STATUS_UNAVAILABLE, proposed_prompt=request.original_prompt,
+                                  stage_records=self._disabled_records(request, route),
+                                  requested_capabilities=request.requested_capabilities)
+        if (self._provider.endpoint_class == "remote" and not request.remote_compilation_authorized
+                and not self._remote_compilation_authorized):
+            raise AuthorityViolation("REMOTE_COMPILATION_NOT_AUTHORIZED")
+        engine = PassEngine(self._runner, self._provider)
+        corpus = operator_corpus(request.original_prompt, session)
+        if request.pass_action in ("start", "resume"):
+            if session["phase"] not in ("intent",):
+                raise AuthorityViolation("PROMPT_PROPOSAL_INTENT_PHASE_CLOSED: %s" % session["phase"])
+            engine.run_intent(session, request)
+            return self._governed_proposal(request, route, session, None, render_intent_prompt(
+                request.original_prompt, session))
+        artifact, _engineering, prompt = engine.run_engineering(session, request, corpus)
+        if session.get("operatorEdits"):
+            # QUAD Dogfood R2: the operator's edited wording stays the prompt; the
+            # engineering content reaches the executor through the SDR handoff.
+            prompt = render_intent_prompt(request.original_prompt, session)
+        if artifact is not None and artifact.get("document") is not None:
+            artifact = dict(artifact)
+            artifact["dissent"] = dissent_lines(session)
+            prompt = prompt + "\n\n" + sdr_handoff_block(artifact)
+        return self._governed_proposal(request, route, session, artifact, prompt)
+
+    def _governed_proposal(self, request, route, session, artifact, prompt) -> PromptCompileProposal:
+        questions = open_questions(session)
+        blockers = list(session["blockers"])
+        if artifact is not None:
+            blockers.extend(artifact.get("blockers") or [])
+        if session["phase"] == "refused" or session["defects"]:
+            status = STATUS_REFUSED
+        elif questions:
+            status = STATUS_CLARIFICATION
+        elif session["phase"] == "intent_complete" and session["software"]["requested"] \
+                and not session["software"]["enabled"]:
+            status = STATUS_AWAITING_TOGGLE
+        elif session["phase"] == "complete" and (artifact is None or artifact.get("status") != "valid"):
+            status = STATUS_REFUSED if (artifact is None or artifact.get("status") == "invalid") else STATUS_BLOCKED
+        elif blockers:
+            status = STATUS_BLOCKED
+        elif session["phase"] in ("intent_complete", "complete"):
+            status = STATUS_READY
+        else:
+            status = STATUS_CLARIFICATION
+        criteria = tuple(session["conservation"]["criteria"])
+        if artifact is not None and artifact.get("document") is not None:
+            criteria = _dedupe(criteria + verification_criteria_from_sdr(artifact))
+        blocking = tuple(["%s: %s" % (q["id"], q["question"]) for q in questions] + blockers)
+        unresolved = tuple(blocking) + tuple(session["defects"]) + tuple(
+            "%s pass %d %s: %s" % (d["stage"], d["pass"], d["findingId"], d["detail"])
+            for d in session["dissent"] if d["severity"] == "material")
+        records = self._session_records(request, session)
+        deliverables = tuple(getattr(route, "deliverables", ()) or ())
+        if session["software"]["enabled"] and "software_design" not in deliverables:
+            deliverables = deliverables + ("software_design",)
+        stage_chain = tuple(r.stage for r in records) or route.stage_chain
+        return PromptCompileProposal(
+            status=status, original_prompt=request.original_prompt, proposed_prompt=prompt or request.original_prompt,
+            stage_chain=stage_chain, stage_records=records,
+            requested_capabilities=request.requested_capabilities,
+            verification_contract=PromptVerificationContract(criteria),
+            unresolved_questions=_dedupe(unresolved), rationale=route.rationale,
+            blocking_questions=_dedupe(blocking), artifact=artifact, deliverables=deliverables,
+            session=session,
+        )
+
+    def _session_records(self, request, session) -> Tuple[PromptStageRecord, ...]:
+        """One durable record per stage that ran: first input, last output, final status."""
+        out = []
+        provider = self._provider or CompilerProvider("", "", "")
+        for stage in PromptStageName:
+            entries = [e for e in session["lineage"] if e["stage"] == stage.value]
+            if not entries:
+                continue
+            failed = any(not (e.get("validation") or {"ok": True}).get("ok", True) for e in entries)
+            criteria = [x for e in entries for x in (e.get("diff", {}).get("successCriteria", {}) or {}).get("added", [])]
+            out.append(PromptStageRecord(
+                stage=stage, version=STAGE_CONTRACT_VERSION + "+" + PROTOCOL, execution_enabled=True,
+                input_digest=entries[0]["inputDigest"], output_digest=entries[-1]["outputDigest"],
+                provider_id=provider.provider_id, model=provider.model, endpoint_class=provider.endpoint_class,
+                summary="%d call(s); passes completed: %s" % (len(entries), max(e["passNo"] for e in entries)),
+                acceptance_criteria_added=tuple(_dedupe(criteria))[:32],
+                evidence_digest=next((e.get("evidenceDigest", "") for e in reversed(entries)
+                                      if e.get("evidenceDigest")), ""),
+                status="refused" if failed else "admitted",
+                result_digest=digest([e["outputDigest"] for e in entries]),
+            ))
+        return tuple(out)
 
     @staticmethod
     def _sdr_artifact(request, sigma_result, conserved, *, refused):

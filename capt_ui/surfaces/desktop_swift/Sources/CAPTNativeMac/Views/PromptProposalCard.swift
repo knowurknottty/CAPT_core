@@ -7,18 +7,39 @@ struct PromptProposalCard: View {
     let isBusy: Bool
     let select: (CAPTPromptSelection, String) -> Void
     let cancel: () -> Void
+    // capt.passes/1 controls. Each one sends a RuntimeService command; the
+    // card only shows what the runtime persisted.
+    var passBusy: Bool = false
+    var passMessage: String? = nil
+    var answer: ([String: String]) -> Void = { _ in }
+    var resume: () -> Void = {}
+    var enableSoftware: () -> Void = {}
+    /// Council P0-2: authoritative readiness for this revision on the current
+    /// runtime connection. Governed upgrade/edit require `.ready`.
+    var readiness: CAPTProposalReadiness? = nil
+
+    private var governedActionable: Bool {
+        guard proposal.isGoverned else { return true }
+        return readiness?.isActionable ?? false
+    }
 
     @State private var editing = false
     @State private var editedPrompt = ""
     @State private var showPromptDetails = true
     @State private var showVerification = true
     @State private var showConsiderations = true
+    @State private var answers: [String: String] = [:]
 
     private var canSelect: Bool {
         proposal.isActive && proposal.isApprovalSelectable && !isBusy
     }
 
     private var statusLabel: String {
+        if proposal.isGoverned {
+            // Governed: missing, refused, blocked and indeterminate are
+            // labelled distinctly; only confirmed Ready reads as ready.
+            return readiness?.label ?? "INDETERMINATE · NOT ACTIONABLE"
+        }
         if proposal.status == "clarification_required" && proposal.isApprovalSelectable {
             return "READY FOR APPROVAL"
         }
@@ -26,6 +47,7 @@ struct PromptProposalCard: View {
     }
 
     private var statusTone: InversionTone {
+        if proposal.isGoverned && !governedActionable { return .warning }
         if !proposal.isApprovalSelectable { return .warning }
         return .neutral
     }
@@ -51,6 +73,7 @@ struct PromptProposalCard: View {
             VStack(alignment: .leading, spacing: 14) {
                 header
                 stagePipeline
+                if let pass = proposal.passSession { passSection(pass) }
                 if showPromptDetails { promptComparison }
                 verificationSection
                 if editing { editSection }
@@ -58,6 +81,7 @@ struct PromptProposalCard: View {
             }
         }
         .task(id: proposal.proposalID) { editedPrompt = proposal.proposedPrompt }
+        .onChange(of: proposal.revision) { _ in answers = [:] }
     }
 
     private var header: some View {
@@ -65,6 +89,7 @@ struct PromptProposalCard: View {
             HStack(alignment: .top, spacing: 12) {
                 InversionSectionHeader(
                     proposal.status == "compiler_unavailable" ? "Compilation unavailable"
+                        : (proposal.isGoverned && !governedActionable) ? "Not actionable · " + (readiness?.label ?? "INDETERMINATE").capitalized
                         : (proposal.hasMaterialUpgrade ? "Enhanced proposal ready" : "Prompt Intelligence proposal"),
                     eyebrow: "PRE-EXECUTION · GOVERNED REVIEW",
                     detail: proposal.status == "compiler_unavailable"
@@ -184,7 +209,7 @@ struct PromptProposalCard: View {
                     .disabled(!canSelect)
                 if editing {
                     Button("Use Edited") { select(.edited, editedPrompt) }
-                        .disabled(!canSelect || editedPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(!canSelect || !governedActionable || editedPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 Button {
                     select(.upgrade, "")
@@ -192,7 +217,9 @@ struct PromptProposalCard: View {
                     Label("Use Enhanced Prompt", systemImage: "arrow.right")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!canSelect || !proposal.hasMaterialUpgrade)
+                .disabled(!canSelect || !proposal.hasMaterialUpgrade || !proposal.isUpgradeEligible || !governedActionable)
+                .help(proposal.isUpgradeEligible && governedActionable ? "Bind the enhanced prompt into HumanApproval"
+                      : "Not actionable: " + (readiness?.detail ?? "runtime status \(proposal.status)"))
             }
         }
     }
@@ -354,6 +381,118 @@ struct PromptProposalCard: View {
                             }
                         }
                     )
+                }
+            }
+        }
+    }
+
+    // MARK: capt.passes/1
+
+    private func passSection(_ pass: CAPTPassSession) -> some View {
+        let total = CAPTPassSession.passesPerPhase
+        let toggle = pass.softwareToggle
+        let open = pass.openQuestions
+        let canAnswer = !passBusy && !isBusy && proposal.isActive &&
+            CAPTPassControls.allOpenQuestionsAnswered(proposal, answers: answers)
+        return InversionPanel(tone: open.isEmpty ? .cyan : .amber, padding: 13) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("REFINEMENT PASSES · \(pass.protocolVersion)")
+                        .font(.caption2.weight(.semibold))
+                        .tracking(1.0)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("phase: " + pass.phase)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 10) {
+                    InversionMetric("intent", value: "\(pass.intentPasses)/\(total)", symbol: "text.magnifyingglass", tone: .violet)
+                    InversionMetric("FORGE", value: "\(pass.forgePasses)/\(total)", symbol: "hammer", tone: .cyan)
+                    InversionMetric("SIGMA", value: "\(pass.sigmaPasses)/\(total)", symbol: "doc.text.magnifyingglass", tone: .cyan)
+                    Spacer(minLength: 0)
+                }
+                .accessibilityIdentifier("pi-pass-counts")
+
+                if !open.isEmpty {
+                    Text("Only you can answer these. Your answers are saved with your identity before any further inference. Resume Compilation continues the saved pass.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach(open) { question in
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(question.id)
+                                    .font(.caption.monospaced().weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(InversionTone.amber.color.opacity(0.15), in: Capsule())
+                                    .textSelection(.enabled)
+                                    .accessibilityIdentifier("pi-question-id-" + question.id)
+                                Text(question.question)
+                                    .font(.callout)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                            TextField("Answer " + question.id, text: Binding(
+                                get: { answers[question.id] ?? "" },
+                                set: { answers[question.id] = $0 }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .disabled(passBusy || isBusy)
+                            .accessibilityIdentifier("pi-answer-" + question.id)
+                        }
+                    }
+                    HStack {
+                        Spacer()
+                        Button("Save Answers") {
+                            answer(answers.filter { key, _ in open.contains { $0.id == key } })
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!canAnswer)
+                        .accessibilityIdentifier("pi-submit-answers")
+                    }
+                }
+
+                ForEach(pass.blockers, id: \.self) { item in
+                    Label(item, systemImage: "hand.raised")
+                        .font(.caption)
+                        .foregroundStyle(InversionTone.warning.color)
+                }
+
+                InversionDivider()
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("SOFTWARE DEVELOPMENT")
+                            .font(.caption2.weight(.semibold))
+                            .tracking(0.9)
+                        Text(toggle.reason)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("pi-software-reason")
+                    }
+                    Spacer()
+                    if pass.canResume {
+                        Button("Resume Compilation", action: resume)
+                            .disabled(passBusy || isBusy || !proposal.isActive)
+                            .accessibilityIdentifier("pi-resume")
+                    }
+                    if toggle.isOffered {
+                        Button(pass.softwareEnabled ? "Software Development Enabled" : "Enable Software Development",
+                               action: enableSoftware)
+                            .disabled(!toggle.isAvailable || passBusy || isBusy || !proposal.isActive)
+                            .help(toggle.reason)
+                            .accessibilityIdentifier("pi-software-toggle")
+                    }
+                }
+                if passBusy {
+                    ProgressView().controlSize(.small)
+                }
+                if let passMessage {
+                    Text(passMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("pi-pass-message")
                 }
             }
         }

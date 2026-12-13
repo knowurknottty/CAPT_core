@@ -221,10 +221,15 @@ def _software_work(prompt: str) -> bool:
 
 
 def _deliverables(prompt: str, development_task: bool) -> Tuple[str, ...]:
-    _engineering, documents = _classify(prompt)
+    engineering, documents = _classify(prompt)
     out: list[str] = []
     if development_task:
         out.append("software_design")
+    elif engineering and documents:
+        # Standard mode never designs software, but a mixed request ("build X
+        # and write a guide") still asks for the build. Recording only the
+        # document would silently drop a deliverable (IC-02 conservation).
+        out.append("standard")
     out.extend(documents)
     return tuple(out) or ("standard",)
 

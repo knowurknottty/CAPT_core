@@ -35,13 +35,14 @@ class PromptProposalAggregate(object):
             "prompt_proposal.blockingQuestions",
             "prompt_proposal.deliverables",
             "prompt_proposal.artifact",
+            "prompt_proposal.compilerSession",
             "prompt_proposal.state",
             "prompt_proposal.revision",
             "prompt_proposal.cancelReason",
         }
     )
     REFERENCE_FIELDS: FrozenSet[str] = frozenset(
-        {"proposalId", "originalPrompt", "originalPromptDigest", "mode", "targetRoot"}
+        {"proposalId", "originalPrompt", "originalPromptDigest", "mode", "targetRoot", "targetIdentity"}
     )
 
     @staticmethod
@@ -75,6 +76,8 @@ class PromptProposalAggregate(object):
             "revision": 0,
             "cancelReason": None,
         }
+        if "targetIdentity" in proposal:
+            state["targetIdentity"] = dict(proposal["targetIdentity"])
         if "compilationStatus" in proposal:
             state["compilationStatus"] = str(proposal["compilationStatus"])
         if "rationale" in proposal:
@@ -87,7 +90,47 @@ class PromptProposalAggregate(object):
             state["deliverables"] = list(proposal["deliverables"])
         if "artifact" in proposal:
             state["artifact"] = proposal["artifact"]
+        if "compilerSession" in proposal:
+            state["compilerSession"] = proposal["compilerSession"]
         return state
+
+    _ADVANCE_FIELDS = (
+        "proposedPrompt", "stageChain", "stageRecords", "verificationContract", "compilationStatus",
+        "unresolvedQuestions", "blockingQuestions", "deliverables", "artifact", "compilerSession",
+    )
+
+    @classmethod
+    def advance(cls, state: Dict[str, Any], changes: Dict[str, Any]) -> Dict[str, Any]:
+        """Record one compiler-session step (capt.passes/1). Reference fields never change."""
+        if state["state"] != "active":
+            raise IllegalTransition("prompt proposal %s" % state["proposalId"], state["state"], "active")
+        if not isinstance(state.get("compilerSession"), dict):
+            raise IllegalTransition("prompt proposal %s" % state["proposalId"], "no_session", "advanced")
+        unknown = set(changes) - set(cls._ADVANCE_FIELDS)
+        if unknown:
+            raise ValueError("prompt proposal advance has unknown fields: %s" % sorted(unknown))
+        if not isinstance(changes.get("compilerSession", state["compilerSession"]), dict):
+            raise ValueError("prompt proposal advance requires a compiler session")
+        nxt = dict(state)
+        for key, value in changes.items():
+            nxt[key] = value
+        nxt["proposedPromptDigest"] = digest(str(nxt["proposedPrompt"]))
+        nxt["revision"] = int(state["revision"]) + 1
+        return nxt
+
+    @classmethod
+    def replay_advance(cls, state: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, Any]:
+        for key in cls.REFERENCE_FIELDS:
+            if snapshot.get(key) != state.get(key):
+                raise IntegrityViolation("prompt proposal advance changed reference field %s" % key)
+        if int(snapshot.get("revision", -1)) != int(state["revision"]) + 1:
+            raise IntegrityViolation("prompt proposal advance revision is not consecutive")
+        if snapshot.get("proposedPromptDigest") != digest(snapshot.get("proposedPrompt", "")):
+            raise IntegrityViolation("prompt proposal proposed prompt digest mismatch")
+        rebuilt = cls.advance(state, {k: snapshot[k] for k in cls._ADVANCE_FIELDS if k in snapshot})
+        if rebuilt != snapshot:
+            raise IntegrityViolation("prompt proposal advance snapshot does not follow from prior state")
+        return dict(snapshot)
 
     @staticmethod
     def revise(state: Dict[str, Any], revision: Dict[str, Any]) -> Dict[str, Any]:

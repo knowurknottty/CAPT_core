@@ -70,7 +70,7 @@
       "title": "PromptCompilationStatus",
       "type": "string",
       "description": "Lifecycle of a compilation, not epistemic confidence. Only ready_for_approval is eligible for enhanced (upgrade) approval.",
-      "enum": ["ready_for_approval", "clarification_required", "compiler_unavailable", "blocked", "refused", "draft_generated"]
+      "enum": ["ready_for_approval", "clarification_required", "compiler_unavailable", "blocked", "refused", "draft_generated", "awaiting_software_toggle"]
     },
     "PromptArtifact": {
       "title": "PromptArtifact",
@@ -87,7 +87,8 @@
         "documentDigest": {"type": "string", "maxLength": 80},
         "markdownDigest": {"type": "string", "maxLength": 80},
         "defects": {"type": "array", "maxItems": 256, "items": {"type": "string", "maxLength": 4096}},
-        "blockers": {"type": "array", "maxItems": 256, "items": {"type": "string", "maxLength": 4096}}
+        "blockers": {"type": "array", "maxItems": 256, "items": {"type": "string", "maxLength": 4096}},
+        "dissent": {"type": "array", "maxItems": 256, "items": {"type": "string", "maxLength": 4096}}
       }
     },
     "PromptProposalState": {
@@ -111,6 +112,7 @@
         "stageChain": {"type": "array", "minItems": 0, "maxItems": 8, "items": {"$ref": "prompt.schema.json#/$defs/PromptStageName"}},
         "stageRecords": {"type": "array", "maxItems": 8, "items": {"$ref": "prompt.schema.json#/$defs/PromptStageRecord"}},
         "targetRoot": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "targetIdentity": {"type": "object", "additionalProperties": false, "required": ["canonicalPath", "device", "inode"], "properties": {"canonicalPath": {"type": "string", "minLength": 1, "maxLength": 4096}, "device": {"type": "integer", "minimum": 0}, "inode": {"type": "integer", "minimum": 0}}, "description": "Exact canonical target bound before the first compiler call: canonical path plus directory (device, inode). Revalidated at approval and immediately before execution; a different directory at the same path has no authority."},
         "provider": {"type": ["string", "null"], "maxLength": 256},
         "model": {"type": ["string", "null"], "maxLength": 256},
         "reasoningEffort": {"type": "string", "enum": ["", "none", "minimal", "low", "medium", "high", "xhigh"]},
@@ -124,6 +126,7 @@
         "blockingQuestions": {"type": "array", "maxItems": 128, "items": {"type": "string", "maxLength": 2048}},
         "deliverables": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 128}},
         "artifact": {"oneOf": [{"type": "null"}, {"$ref": "prompt.schema.json#/$defs/PromptArtifact"}]},
+        "compilerSession": {"type": ["object", "null"], "additionalProperties": true, "description": "capt.passes/1 governed critique/repair/validate session: phase, pass lineage, operator answers with provenance, toggle, dissent, blockers, metering. Advisory state; confers no authority."},
         "state": {"$ref": "prompt.schema.json#/$defs/PromptProposalState"},
         "revision": {"type": "integer", "minimum": 0},
         "cancelReason": {"type": ["string", "null"], "maxLength": 2048}

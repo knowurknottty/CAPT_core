@@ -463,8 +463,11 @@ def test_B14_blocked_proposal_never_reaches_approval_builder(tmp_path, monkeypat
         "promptIntelligence": "AUTO", "mode": "normal", "provider": "mtplx", "model": "qwen3.8-27b-mtplx",
         "requestedContextBudget": 64000, "requestedCapabilities": [],
     }, "c1"))["result"]
-    assert proposal["status"] == "blocked"
-    assert proposal["blockingQuestions"] == ["Which calendar system is authoritative?"]
+    # capt.passes/1: OMNI's blocking question is about the operator's intent,
+    # so it is asked of the operator (UQ-0-1) before META pass 1; still never
+    # approvable.
+    assert proposal["status"] == "clarification_required"
+    assert proposal["blockingQuestions"] == ["UQ-0-1: Which calendar system is authoritative?"]
 
     builder_calls = []
     real_builder = prompt_proposals.request_model_prompt_approval

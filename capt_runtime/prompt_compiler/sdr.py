@@ -31,6 +31,7 @@ import json
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .operator_scope import OperatorScope
 from ..contracts import digest
 from .models import _FORBIDDEN_MODEL_CHARS, _identity_key
 
@@ -102,6 +103,11 @@ def sdr_wire_schema() -> Dict[str, Any]:
             "operatorSpan": text,
         })},
         "exclusions": {"type": "array", "items": obj({"capability": text, "reason": text})},
+        # Optional locally (capt.sdr/1 producers may omit it); strict wire
+        # schemas list every property as required.
+        "tradeoffs": {"type": "array", "items": obj({
+            "subject": text, "chosen": text, "alternatives": strings, "rationale": text,
+        })},
     })
 
 
@@ -181,7 +187,10 @@ def _mentions(corpus: Sequence[str], item: str) -> bool:
 def normalize_sdr(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
     """Type-check and normalize a model-proposed SDR. Returns (document, defects)."""
     out = _Collector()
-    top = _obj(raw, "sdr", list(sdr_wire_schema()["properties"]), out)
+    keys = list(sdr_wire_schema()["properties"])
+    if isinstance(raw, Mapping) and "tradeoffs" not in raw:
+        keys.remove("tradeoffs")
+    top = _obj(raw, "sdr", keys, out)
     doc: Dict[str, Any] = {"title": _text(top.get("title", ""), "sdr.title", out)}
 
     sections: List[Dict[str, Any]] = []
@@ -247,6 +256,9 @@ def normalize_sdr(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
         "operatorSpan": "opt_text",
     })
     doc["exclusions"] = records("exclusions", {"capability": "text", "reason": "text"})
+    doc["tradeoffs"] = records("tradeoffs", {
+        "subject": "text", "chosen": "text", "alternatives": "strings", "rationale": "text",
+    }) if "tradeoffs" in top else []
     return doc, out.defects
 
 
@@ -364,6 +376,22 @@ def validate_sdr(
         if q["blocking"]:
             blockers.append("Blocking question %s: %s" % (q["id"], q["question"]))
 
+    # QUAD Dogfood R2: scope-widening capabilities (closed vocabulary, polarity
+    # aware) must be affirmed by the operator's own words. A requirement that
+    # merely quotes an unrelated operator span does not make them supported;
+    # one the operator prohibited is a contradiction and is inadmissible.
+    scope = OperatorScope.from_corpus(original_prompt)
+    scoped = [("requirement", r["id"], r["statement"]) for r in requirements]
+    scoped += [("acceptance criterion", ac["id"], ac["predicate"]) for ac in criteria]
+    for where, ident, text in scoped:
+        for capability, kind in scope.check(text):
+            if kind == "contradicts":
+                out.add("E-SDR-SCOPE-CONTRADICTS-OPERATOR",
+                        "%s %s adds %s, which the operator's own words rule out: %r" % (where, ident, capability, text))
+            else:
+                blockers.append("[B-SDR-SCOPE-UNSUPPORTED] %s %s adds %s, which the operator never asked for; "
+                                "remove it or ask the operator: %r" % (where, ident, capability, text))
+
     # Conservation of upstream contract into the SDR (IC-06, IC-08).
     corpus: List[str] = []
     for sec in doc.get("sections", []):
@@ -376,9 +404,16 @@ def validate_sdr(
     for label, items in (("criterion", conserved_criteria), ("constraint", conserved_constraints),
                          ("input", conserved_inputs)):
         for item in items:
-            if not (_mentions(corpus, item) or _mentions(excluded, item)):
+            carried = _mentions(corpus, item)
+            if not (carried or _mentions(excluded, item)):
                 out.add("E-SDR-CONSERVATION",
                         "upstream %s not carried into the SDR or excluded with a reason: %r" % (label, item))
+            elif label == "constraint" and not carried:
+                # Council P1-4: an upstream constraint is mandatory intent. Moving it
+                # to exclusions drops it; the SDR is kept (partial) but not approvable
+                # until the operator decides. Criteria/inputs keep IC-06 behaviour.
+                blockers.append("Mandatory upstream constraint moved to exclusions (operator must decide): %r"
+                                % item)
 
     return SDRValidation(defects=tuple(out.defects), blockers=tuple(blockers))
 
@@ -446,6 +481,8 @@ def render_sdr_markdown(doc: Mapping[str, Any], validation: SDRValidation, *, or
              d["id"], d["status"], d["question"], "; ".join(d["options"]) or "none",
              (' Operator: "%s"' % d["operatorSpan"]) if d["operatorSpan"] else "")),
         ("Exclusions", doc.get("exclusions", []), lambda e: "%s: %s" % (e["capability"], e["reason"])),
+        ("Tradeoffs", doc.get("tradeoffs", []), lambda t: "%s: chose %s over %s. %s" % (
+            t["subject"], t["chosen"], "; ".join(t["alternatives"]) or "nothing", t["rationale"])),
     ):
         lines += ["", "## " + title, ""]
         lines += _bullets([fmt(row) for row in rows]) if rows else ["_None._"]

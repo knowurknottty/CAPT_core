@@ -34,10 +34,16 @@ final class CAPTOperatorStore: ObservableObject {
     @Published var inspectedTaskJSON = ""
     @Published var inspectingTask = false
     @Published var runtimeIdentity = "Not connected"
+    /// Council P0-2: a fresh id per successful connection. Proposal readiness
+    /// counts only runtime state confirmed under the current generation.
+    @Published private(set) var runtimeGeneration: String?
     @Published var taskState = "—"
     @Published var isBusy = false
     @Published var lastError: String?
     @Published var piRecoveryMessage: String?
+    /// capt.passes/1 command in flight (answer / resume / software toggle).
+    @Published var passCommandBusy = false
+    @Published var passCommandMessage: String?
     @Published var piRecoveryBusy = false
     @Published var nativeAttachmentBusy = false
     @Published var nativeAttachmentMessage = ""
@@ -108,7 +114,8 @@ final class CAPTOperatorStore: ObservableObject {
         self.botRuntime = CAPTBackgroundRuntime(profile: profile)
         self.mediaRuntime = CAPTBackgroundRuntime(profile: profile)
         self.sessionStore = sessionStore ?? CAPTEncryptedSessionStore(
-            fileURL: CAPTEncryptedSessionStore.defaultFileURL(profile: profile)
+            fileURL: CAPTEncryptedSessionStore.defaultFileURL(profile: profile),
+            keyProvider: CAPTSessionKeySource.provider()
         )
         self.runtimeStateDirectory = profile.stateDirectory
         let defaults = UserDefaults.standard
@@ -120,7 +127,9 @@ final class CAPTOperatorStore: ObservableObject {
         self.reasoningEffort = allowedReasoning.contains(storedReasoning) ? storedReasoning : ""
         if let data = defaults.data(forKey: "capt.executionAuthoritySettings"),
            let decoded = try? JSONDecoder().decode(CAPTExecutionAuthoritySettings.self, from: data) {
-            self.authoritySettings = decoded
+            // A stored Local-only permission with a leftover compiler opt-in is
+            // read back with the opt-in cleared (pre-fix builds could save it).
+            self.authoritySettings = decoded.normalized
         }
         restoreSessionsAsync()
         refreshOperatorState()
@@ -264,6 +273,7 @@ final class CAPTOperatorStore: ObservableObject {
                 // Only inspect the original durable attempt after restoring.
                 // No automatic model dispatch or retry on launch.
                 recoverPIRequest()
+                refreshGovernedProposals()
             case .failure(let error):
                 lastError = "Native session cache: " + error.localizedDescription
             }
@@ -288,6 +298,7 @@ final class CAPTOperatorStore: ObservableObject {
             defer { isBusy = false }
             do {
                 let identity = try await runtime.connect()
+                runtimeGeneration = UUID().uuidString.lowercased()
                 runtimeIdentity = "CAPT app \(Self.appBundleVersion) · checkpoint contract \(identity.runtimeVersion) · integrity \(identity.integrity)"
                 connectionState = .connected
                 let operatorSnapshot = try await runtime.operatorSnapshot()
@@ -300,8 +311,10 @@ final class CAPTOperatorStore: ObservableObject {
                 refreshBots()
                 refreshSkills()
                 recoverPIRequest()
+                refreshGovernedProposals()
             } catch {
                 let message = error.localizedDescription
+                runtimeGeneration = nil
                 lastError = message
                 connectionState = .failed(message)
                 refreshOperatorState()
@@ -310,6 +323,7 @@ final class CAPTOperatorStore: ObservableObject {
     }
 
     func disconnect() {
+        runtimeGeneration = nil
         Task { await runtime.disconnect() }
         connectionState = .disconnected
         runtimeIdentity = "Not connected"
@@ -333,15 +347,25 @@ final class CAPTOperatorStore: ObservableObject {
         }
 
         if activeSessionID == nil {
-            let defaults = newChatDefaults
-            _ = mutateWorkspace {
-                $0.newChat(
-                    provider: defaults.providerID,
-                    model: defaults.modelID,
-                    targetRoot: defaults.targetRoot
-                )
+            // Council P0-1: bind the selection the operator can see (Inspector
+            // draft), not a re-applied default. No silent fallback.
+            switch CAPTFirstSendSelectionResolver.resolve(
+                visibleProvider: provider, visibleModel: model,
+                visibleTargetRoot: targetRoot, defaults: newChatDefaults
+            ) {
+            case .failure(let error):
+                lastError = error.localizedDescription
+                return
+            case .success(let selection):
+                _ = mutateWorkspace {
+                    $0.newChat(
+                        provider: selection.providerID,
+                        model: selection.modelID,
+                        targetRoot: selection.targetRoot
+                    )
+                }
+                syncSelectionFromActiveSession()
             }
-            syncSelectionFromActiveSession()
         }
 
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -361,11 +385,11 @@ final class CAPTOperatorStore: ObservableObject {
         let selectedProvider = provider
         let selectedModel = model
         let root = targetRoot
+        let sendGeneration = runtimeGeneration
         let intelligence = promptIntelligence
         let selectedDevelopmentMode = developmentMode
         let selectedReasoningEffort = reasoningEffort
-        let remoteCompilationAuthorized = authoritySettings.remotePromptCompilationAllowed &&
-            authoritySettings.providerNetwork == .remoteAllowed
+        let remoteCompilationAuthorized = authoritySettings.remoteCompilationAuthorized
 
         // Each submitted PI request has its own authenticated actor and socket.
         // Abandoning one wait must not queue every future chat behind it.
@@ -393,10 +417,15 @@ final class CAPTOperatorStore: ObservableObject {
                 )
                 guard !Task.isCancelled,
                       compilationVersions[sessionID] == compilationVersion else { return }
-                mutateWorkspace { $0.receiveProposal(proposal, for: sessionID) }
+                mutateWorkspace { $0.receiveProposal(proposal, for: sessionID, generation: sendGeneration) }
                 if activeSessionID == sessionID {
                     updateTaskStateFromActiveFlow()
-                    if proposal.status != "ready_for_approval" {
+                    if let pass = proposal.passSession {
+                        // Governed: questions are answered in the proposal card.
+                        passCommandMessage = pass.openQuestions.isEmpty
+                            ? "Runtime status: " + proposal.status + "."
+                            : "Answer " + pass.openQuestions.map(\.id).joined(separator: ", ") + " to continue."
+                    } else if proposal.status != "ready_for_approval" {
                         lastError = proposal.unresolvedQuestions.first
                     }
                 }
@@ -433,7 +462,14 @@ final class CAPTOperatorStore: ObservableObject {
         _ selection: CAPTPromptSelection,
         editedPrompt: String = ""
     ) {
-        guard let sessionID = activeSessionID, promptProposal != nil else { return }
+        guard let sessionID = activeSessionID, let current = promptProposal else { return }
+        if current.isGoverned && selection != .original {
+            let readiness = activeProposalReadiness
+            guard readiness.isActionable else {
+                lastError = "Not actionable: " + readiness.label + ". " + readiness.detail
+                return
+            }
+        }
         guard let proposal = mutateWorkspace({
             $0.beginProposalApproval(for: sessionID)
         }) else { return }
@@ -725,6 +761,17 @@ final class CAPTOperatorStore: ObservableObject {
         )
     }
 
+    /// Council P0-2: readiness of the active chat's proposal from
+    /// authoritative runtime state on the current connection only.
+    var activeProposalReadiness: CAPTProposalReadiness {
+        guard let id = activeSessionID else { return .missing("No active chat.") }
+        return chatWorkspace.proposalReadiness(for: id, generation: runtimeGeneration)
+    }
+
+    /// True when the visible target root is the built-in default, so the
+    /// Inspector can label it instead of implying the operator chose it.
+    var targetRootIsDefault: Bool { targetRoot == newChatDefaults.targetRoot }
+
     private var newChatDefaults: CAPTNewChatDefaults {
         let operatorSelection = operatorPreferenceSelection
         return CAPTNewChatDefaultsResolver.resolve(
@@ -874,7 +921,8 @@ final class CAPTOperatorStore: ObservableObject {
         defaults.set(selectedSkillNames.sorted(), forKey: "capt.selectedSkillNames")
     }
 
-    func setAuthoritySettings(_ settings: CAPTExecutionAuthoritySettings) {
+    func setAuthoritySettings(_ proposed: CAPTExecutionAuthoritySettings) {
+        let settings = proposed.normalized
         guard settings != authoritySettings else { return }
         authoritySettings = settings
         if let data = try? JSONEncoder().encode(settings) {
@@ -906,6 +954,9 @@ final class CAPTOperatorStore: ObservableObject {
         let requiredQueries = ["managed_skills", "bots"]
         let requiredCommands = [
             "compile_prompt_proposal",
+            "answer_prompt_proposal_questions",
+            "resume_prompt_proposal_compilation",
+            "enable_prompt_proposal_software_development",
             "request_prompt_proposal_approval",
             "run_approved_hermes_inspection",
             "install_managed_skill",
@@ -1610,6 +1661,7 @@ extension CAPTOperatorStore {
             piRecoveryMessage = "Checking durable PI attempt " + requestID + "…"
         }
         let recoveryRuntime = CAPTBackgroundRuntime(profile: runtimeProfile)
+        let recoveryGeneration = runtimeGeneration
         Task {
             defer { piRecoveryBusy = false }
             do {
@@ -1623,7 +1675,7 @@ extension CAPTOperatorStore {
                         throw CAPTRuntimeClientError.malformedResponse("PI proposal missing from completed receipt")
                     }
                     let proposal = try CAPTPromptProposal(dictionary: data)
-                    mutateWorkspace { $0.receiveProposal(proposal, for: sessionID) }
+                    mutateWorkspace { $0.receiveProposal(proposal, for: sessionID, generation: recoveryGeneration) }
                     if activeSessionID == sessionID {
                         updateTaskStateFromActiveFlow()
                         piRecoveryMessage = "Recovered PI proposal " + proposal.proposalID + " from EventStore. No second provider call."
@@ -1913,5 +1965,151 @@ extension CAPTOperatorStore {
                 mediaWorkflowMessage = "Media job check failed: " + error.localizedDescription
             }
         }
+    }
+}
+
+
+extension CAPTOperatorStore {
+    // MARK: capt.passes/1 operator controls
+    //
+    // Questions, answers, resume and the software-development toggle all go
+    // through RuntimeService commands. The surface never decides readiness:
+    // after every command (accepted OR rejected) it re-reads the persisted
+    // proposal and shows exactly what the runtime stored.
+
+    func answerPassQuestions(_ answers: [String: String]) {
+        runPassCommand("Answers") { runtime, proposal in
+            try await runtime.answerQuestions(proposal, answers: answers)
+        }
+    }
+
+    func resumePassCompilation(acknowledgeIndeterminate: Bool = false) {
+        runPassCommand("Resume") { runtime, proposal in
+            try await runtime.resumeCompilation(proposal, acknowledgeIndeterminate: acknowledgeIndeterminate)
+        }
+    }
+
+    func enablePassSoftwareDevelopment() {
+        // Normal proposals never pivot to engineering; nothing is sent.
+        if let pass = promptProposal?.passSession, !pass.softwareToggle.isOffered {
+            passCommandMessage = pass.softwareToggle.reason
+            return
+        }
+        runPassCommand("Software development") { runtime, proposal in
+            try await runtime.enableSoftwareDevelopment(proposal)
+        }
+    }
+
+    /// Read-only: after launch, session restore or reconnect, replace every
+    /// cached governed proposal with the runtime's persisted snapshot so open
+    /// questions, pass counts and status survive an app or daemon restart.
+    /// Never compiles, answers or resumes anything.
+    func refreshGovernedProposals() {
+        let targets: [(UUID, String)] = chatWorkspace.sessions.compactMap { session in
+            guard session.pendingApproval == nil,
+                  let proposal = session.promptProposal,
+                  proposal.isGoverned, proposal.isActive else { return nil }
+            return (session.id, proposal.proposalID)
+        }
+        guard !targets.isEmpty else { return }
+        let readRuntime = CAPTBackgroundRuntime(profile: runtimeProfile)
+        guard let readGeneration = runtimeGeneration else { return }
+        Task {
+            do {
+                try await readRuntime.connectReadOnly()
+                var restored = 0
+                for (sessionID, proposalID) in targets {
+                    // Read-only (get_state). A failed read leaves the cached
+                    // snapshot visibly unconfirmed; it is never treated as ready.
+                    do {
+                        let snapshot = try await readRuntime.proposalState(proposalID)
+                        if mutateWorkspace({ $0.refreshProposal(snapshot, for: sessionID,
+                                                                generation: readGeneration,
+                                                                currentGeneration: runtimeGeneration) }) { restored += 1 }
+                    } catch {
+                        let detail = Self.runtimeDetail(error)
+                        let verdict: CAPTProposalAuthority.Verdict =
+                            detail.contains("NOT_FOUND") || detail.lowercased().contains("not found") ? .missing : .indeterminate
+                        if readGeneration == runtimeGeneration {
+                            mutateWorkspace { $0.markProposalUnconfirmed(for: sessionID, verdict: verdict,
+                                                                         generation: readGeneration, detail: detail) }
+                        }
+                    }
+                }
+                if restored > 0 {
+                    updateTaskStateFromActiveFlow()
+                    if let open = promptProposal?.passSession?.openQuestions, !open.isEmpty {
+                        passCommandMessage = "Restored pending questions from the runtime: " +
+                            open.map(\.id).joined(separator: ", ")
+                    }
+                    saveSessions()
+                }
+            } catch {
+                passCommandMessage = "Proposal status unavailable: " + Self.runtimeDetail(error) +
+                    ". Showing the cached snapshot; it is not ready until the runtime says so."
+            }
+        }
+    }
+
+    private func runPassCommand(
+        _ label: String,
+        _ send: @escaping (CAPTBackgroundRuntime, CAPTPromptProposal) async throws -> CAPTPromptProposal
+    ) {
+        guard !passCommandBusy,
+              connectionState == .connected,
+              let sessionID = activeSessionID,
+              let proposal = promptProposal,
+              proposal.isGoverned,
+              chatWorkspace.session(sessionID)?.pendingApproval == nil else { return }
+        passCommandBusy = true
+        passCommandMessage = label + " sent to RuntimeService…"
+        lastError = nil
+        // Resume may run compiler passes; keep it off the control-plane socket.
+        let passRuntime = CAPTBackgroundRuntime(profile: runtimeProfile)
+        let passGeneration = runtimeGeneration
+        Task {
+            defer { passCommandBusy = false }
+            do {
+                _ = try await passRuntime.connect()
+                let updated = try await send(passRuntime, proposal)
+                mutateWorkspace { $0.refreshProposal(updated, for: sessionID, generation: passGeneration,
+                                                     currentGeneration: runtimeGeneration) }
+                if activeSessionID == sessionID {
+                    updateTaskStateFromActiveFlow()
+                    passCommandMessage = label + " accepted. Runtime status: " + updated.status +
+                        (updated.isReadyForApproval ? "." : " (not ready for approval).")
+                }
+                saveSessions()
+                refreshHistory()
+            } catch {
+                let detail = Self.runtimeDetail(error)
+                // Whatever happened, show the runtime's stored state, never a guess.
+                if let reloaded = try? await passRuntime.proposalState(proposal.proposalID) {
+                    mutateWorkspace { $0.refreshProposal(reloaded, for: sessionID, generation: passGeneration,
+                                                         currentGeneration: runtimeGeneration) }
+                    saveSessions()
+                }
+                if activeSessionID == sessionID {
+                    updateTaskStateFromActiveFlow()
+                    if case CAPTRuntimeClientError.runtimeRejected = error {
+                        lastError = label + " rejected by runtime: " + detail
+                        passCommandMessage = nil
+                    } else {
+                        // A transport failure is not a refusal. Recover from
+                        // the original persisted proposal, never resend it.
+                        lastError = nil
+                        passCommandMessage = label + " outcome unconfirmed: " + detail +
+                            ". Check the saved proposal state; no retry was sent."
+                        refreshGovernedProposals()
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated static func runtimeDetail(_ error: Error) -> String {
+        if case CAPTRuntimeClientError.runtimeRejected(let message) = error { return message }
+        if case CAPTRuntimeClientError.malformedResponse(let message) = error { return message }
+        return error.localizedDescription
     }
 }

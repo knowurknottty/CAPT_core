@@ -31,6 +31,9 @@ public struct CAPTNativeSession: Identifiable, Codable, Equatable, Sendable {
     public var promptProposal: CAPTPromptProposal?
     public var pendingApproval: CAPTPendingApproval?
     public var verificationDriverRunID: String?
+    /// Council P0-2: last authoritative runtime confirmation (optional, so
+    /// caches written before this field still decode).
+    public var proposalAuthority: CAPTProposalAuthority?
 
     public init(
         id: UUID = UUID(), missionID: String? = nil, title: String,

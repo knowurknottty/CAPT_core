@@ -46,8 +46,27 @@ public struct CAPTPromptProposal: Codable, Equatable, Sendable {
     public let model: String?
     public let reasoningEffort: String?
     public let rationale: String
+    /// capt.passes/1 session as persisted by RuntimeService. Nil for legacy
+    /// (non-pass) proposals and for sessions persisted before this field.
+    public let passSession: CAPTPassSession?
+    public let blockingQuestions: [String]?
+    public let artifactStatus: String?
+
+    /// Raw compilation statuses that RuntimeService may write. Command
+    /// receipt statuses (idempotent/applied/accepted) are never a compilation
+    /// status and must not be mistaken for readiness.
+    public static let receiptStatuses: Set<String> = ["idempotent", "applied", "accepted"]
 
     public var isActive: Bool { state == "active" }
+    /// A governed proposal runs the capt.passes/1 protocol; the runtime gates
+    /// every transition and only `ready_for_approval` may be upgraded.
+    public var isGoverned: Bool { passSession != nil }
+    public var isReadyForApproval: Bool { status == "ready_for_approval" }
+    /// The enhanced (upgrade) prompt may be selected only when the runtime
+    /// reports the compilation ready. RuntimeService re-checks at approval.
+    public var isUpgradeEligible: Bool {
+        isGoverned ? isReadyForApproval : isApprovalSelectable
+    }
     public var isApprovalSelectable: Bool {
         if status == "ready_for_approval" || status == "compiler_unavailable" { return true }
         if status == "clarification_required" {
@@ -77,7 +96,7 @@ public struct CAPTPromptProposal: Codable, Equatable, Sendable {
         proposalID = try string("proposalId")
         revision = dictionary["revision"] as? Int ?? 0
         state = try string("state")
-        status = (dictionary["status"] as? String) ?? "ready_for_approval"
+        status = Self.compilationStatus(dictionary)
         originalPrompt = try string("originalPrompt")
         proposedPrompt = try string("proposedPrompt")
         originalPromptDigest = try string("originalPromptDigest")
@@ -88,6 +107,9 @@ public struct CAPTPromptProposal: Codable, Equatable, Sendable {
         model = dictionary["model"] as? String
         reasoningEffort = dictionary["reasoningEffort"] as? String
         rationale = dictionary["rationale"] as? String ?? ""
+        passSession = CAPTPassSession(dictionary: dictionary["compilerSession"] as? [String: Any])
+        blockingQuestions = dictionary["blockingQuestions"] as? [String]
+        artifactStatus = (dictionary["artifact"] as? [String: Any])?["status"] as? String
 
         let verification = dictionary["verificationContract"] as? [String: Any]
         verificationCriteria = verification?["acceptanceCriteria"] as? [String] ?? []
@@ -104,5 +126,16 @@ public struct CAPTPromptProposal: Codable, Equatable, Sendable {
                 rationale: item["rationale"] as? String ?? ""
             )
         }
+    }
+
+    /// Readiness comes only from the runtime's compilation status. A missing
+    /// or receipt-shaped status is "unknown", never "ready_for_approval".
+    public static func compilationStatus(_ dictionary: [String: Any]) -> String {
+        if let value = dictionary["compilationStatus"] as? String, !value.isEmpty { return value }
+        if let value = dictionary["status"] as? String, !value.isEmpty,
+           !receiptStatuses.contains(value.lowercased()) {
+            return value
+        }
+        return "unknown"
     }
 }

@@ -235,6 +235,7 @@ class OpenAICompatiblePromptCompilerTransport:
         if self.max_output_tokens <= 0:
             raise ValueError("prompt compiler output token limit must be positive")
         self._resolved_model: Optional[str] = None
+        self.last_usage: Optional[dict] = None
 
     @staticmethod
     def _normalized_model_id(value: str) -> str:
@@ -340,6 +341,13 @@ class OpenAICompatiblePromptCompilerTransport:
                 # A cut-off remote envelope is a transport interruption.
                 raise OSError("prompt compiler response envelope interrupted") from exc
             raise
+        usage = envelope.get("usage") if isinstance(envelope, dict) else None
+        # Provider-reported usage, numbers only (never provider text), so a
+        # pass session can log measured tokens/cost separately from estimates.
+        self.last_usage = {
+            k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens", "cost")
+            if isinstance(usage, dict) and isinstance(usage.get(k), (int, float)) and not isinstance(usage.get(k), bool)
+        } if isinstance(usage, dict) else None
         return _structured_content(envelope)
 
 

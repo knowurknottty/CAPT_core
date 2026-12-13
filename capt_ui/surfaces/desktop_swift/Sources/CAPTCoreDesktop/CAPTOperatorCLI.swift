@@ -152,6 +152,56 @@ public enum CAPTNewChatDefaultsResolver {
     }
 }
 
+/// Council P0-1: the first send of a chat that has no session yet uses the
+/// selection the operator can SEE (the Inspector draft), never a re-applied
+/// default. Each coordinate says whether it equals the default, so the UI can
+/// label "default" honestly. An empty coordinate is refused, not defaulted.
+public struct CAPTFirstSendSelection: Equatable, Sendable {
+    public let providerID: String
+    public let modelID: String
+    public let targetRoot: String
+    public let providerIsDefault: Bool
+    public let modelIsDefault: Bool
+    public let targetRootIsDefault: Bool
+}
+
+public enum CAPTFirstSendSelectionError: Error, Equatable, LocalizedError {
+    case missing(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .missing(let field):
+            return "No \(field) is selected. Choose one in the Inspector before sending; CAPT does not substitute a default."
+        }
+    }
+}
+
+public enum CAPTFirstSendSelectionResolver {
+    public static func resolve(
+        visibleProvider: String,
+        visibleModel: String,
+        visibleTargetRoot: String,
+        defaults: CAPTNewChatDefaults
+    ) -> Result<CAPTFirstSendSelection, CAPTFirstSendSelectionError> {
+        let provider = visibleProvider.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = visibleModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The root is passed byte-for-byte (no trimming, no resolution): the
+        // runtime binds exactly this canonical path or refuses it.
+        let root = visibleTargetRoot
+        if provider.isEmpty { return .failure(.missing("provider")) }
+        if model.isEmpty { return .failure(.missing("model")) }
+        if root.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .failure(.missing("target root")) }
+        return .success(CAPTFirstSendSelection(
+            providerID: provider,
+            modelID: model,
+            targetRoot: root,
+            providerIsDefault: provider == defaults.providerID,
+            modelIsDefault: model == defaults.modelID,
+            targetRootIsDefault: root == defaults.targetRoot
+        ))
+    }
+}
+
 public enum CAPTOperatorCLIError: Error, LocalizedError {
     case executableMissing(String)
     case commandFailed(String)

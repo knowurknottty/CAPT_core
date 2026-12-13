@@ -286,6 +286,8 @@ def _apply(state: ReplayState, envelope: Dict[str, Any]) -> None:
         nxt = ReplayForkAggregate.create(payload["fork"])
     elif event_type == "PromptProposalCreated":
         nxt = PromptProposalAggregate.replay_create(payload["proposal"])
+    elif event_type == "PromptProposalCompilationAdvanced":
+        nxt = PromptProposalAggregate.replay_advance(existing(), payload["proposal"])
     elif event_type == "PromptProposalRevised":
         nxt = PromptProposalAggregate.revise(existing(), payload["revision"])
     elif event_type == "PromptProposalCancelled":

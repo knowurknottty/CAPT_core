@@ -122,15 +122,18 @@ def test_execution_time_check_refuses_ineligible_upgrade_binding(status):
         authoritative_proposal_binding_for_execution(Store(), "req-1", "p")
 
 
-def test_execution_time_check_allows_original_selection_on_ineligible_proposal():
+def test_execution_time_check_allows_original_selection_on_ineligible_proposal(tmp_path):
     from capt_runtime.contracts import digest
-    from capt_runtime.prompt_proposals import authoritative_proposal_binding_for_execution
+    from capt_runtime.prompt_proposals import authoritative_proposal_binding_for_execution, bind_target_identity
 
+    identity = bind_target_identity(str(tmp_path))  # every proposal binds its target (council P0-1)
     proposal = {"state": "active", "revision": 0, "originalPromptDigest": digest("o"),
-                "compilationStatus": "blocked", "proposedPrompt": "p"}
+                "compilationStatus": "blocked", "proposedPrompt": "p", "targetIdentity": identity,
+                "targetRoot": str(tmp_path)}
     binding = {"proposalId": "pp-abcdefgh", "proposalRevision": 0,
                "proposalSnapshotDigest": digest(proposal), "originalHumanPromptDigest": digest("o"),
-               "selectedPromptKind": "original", "selectedPromptDigest": digest("o")}
+               "selectedPromptKind": "original", "selectedPromptDigest": digest("o"),
+               "targetIdentityDigest": digest(identity)}
 
     class Store:
         def require_state(self, key):
