@@ -21,7 +21,11 @@ from capt_runtime.resource_governor import TokenCostGovernor
 from capt_ui.operator.secrets import resolve as resolve_secret
 from capt_runtime import http_client
 
-_MAX_RESPONSE_BYTES = 262_144
+# Discovery and completion have different payload shapes. A completion
+# may include reasoning and JSON-escaped structured output in addition to
+# the requested answer. Use the common CAPT HTTP envelope bound rather
+# than the legacy 256 KiB discovery ceiling.
+_MAX_MODEL_DISCOVERY_BYTES = 262_144
 _DEFAULT_COMPILER_MAX_OUTPUT_TOKENS = 32_768
 # TokenCostGovernor's session count is CUMULATIVE over the sequential
 # OMNI/META/FORGE/SIGMA stages, not the provider's per-request context window.
@@ -253,13 +257,13 @@ class OpenAICompatiblePromptCompilerTransport:
         )
         try:
             with http_client.open_url(request, timeout=min(self.timeout_seconds, 5)) as response:
-                raw = response.read(_MAX_RESPONSE_BYTES + 1)
+                raw = response.read(_MAX_MODEL_DISCOVERY_BYTES + 1)
         except urllib.error.HTTPError:
             # Endpoint is reachable but may not implement model discovery.
             return self.selection.model
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise OSError("prompt compiler endpoint unavailable") from exc
-        if len(raw) > _MAX_RESPONSE_BYTES:
+        if len(raw) > _MAX_MODEL_DISCOVERY_BYTES:
             raise ValueError("prompt compiler model discovery exceeded byte limit")
         try:
             envelope = json.loads(raw.decode("utf-8"))
@@ -288,6 +292,8 @@ class OpenAICompatiblePromptCompilerTransport:
         raise ValueError("configured prompt compiler model is not advertised by local endpoint")
 
     def __call__(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        # Never attribute the previous request's usage to a failed request.
+        self.last_usage = None
         response_schema = payload.get("responseSchema")
         if not isinstance(response_schema, Mapping):
             raise ValueError("prompt compiler response schema is required")
@@ -327,11 +333,16 @@ class OpenAICompatiblePromptCompilerTransport:
         )
         try:
             with http_client.open_url(request, timeout=self.timeout_seconds) as response:
-                raw = response.read(_MAX_RESPONSE_BYTES + 1)
+                raw = http_client.read_bounded(response)
+        except http_client.ResponseTooLarge as exc:
+            # The provider may already have incurred cost; do not fall back
+            # to another provider merely because the envelope was too large.
+            raise CompilerResponseError(
+                "COMPILER_RESPONSE_ENVELOPE_TOO_LARGE",
+                "compiler response exceeded CAPT HTTP envelope capacity; usage unconfirmed",
+            ) from exc
         except http.client.IncompleteRead as exc:
             raise OSError("prompt compiler response stream interrupted") from exc
-        if len(raw) > _MAX_RESPONSE_BYTES:
-            raise ValueError("prompt compiler response exceeded byte limit")
         try:
             envelope = strict_json_loads(raw.decode("utf-8"))
         except UnicodeDecodeError as exc:
@@ -517,7 +528,7 @@ def _outcome_uncertain(exc: BaseException, code: str) -> bool:
     A refused connection (URLError before send) is certain: nothing was
     processed. A timeout, an interrupted response, or a 5xx after send is not.
     """
-    if code == "TIMEOUT":
+    if code in ("TIMEOUT", "COMPILER_RESPONSE_ENVELOPE_TOO_LARGE"):
         return True
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code >= 500

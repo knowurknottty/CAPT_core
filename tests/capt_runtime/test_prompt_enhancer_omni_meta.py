@@ -318,3 +318,31 @@ def test_failover_degrades_null_message_to_compiler_unavailable(monkeypatch):
     assert proposal.status == "compiler_unavailable"
     assert proposal.proposed_prompt == PROMPT
     assert "p: STRUCTURED_RESPONSE_INVALID" in proposal.rationale
+
+
+def test_large_reasoning_envelope_no_longer_uses_discovery_byte_ceiling(monkeypatch):
+    body = json.dumps(_stage("OMNI"))
+    result = _transport(monkeypatch, {"choices": [{"finish_reason": "stop",
+        "message": {"content": body, "reasoning": "x" * 524288}}]})
+    assert result["stage"] == "OMNI"
+
+
+def test_oversize_completion_is_distinct_and_usage_not_carried_forward(monkeypatch):
+    from desktop.prompt_compiler_provider import (
+        CompilerResponseError, OpenAICompatiblePromptCompilerTransport,
+        PromptCompilerSelection, _failure_code, _outcome_uncertain,
+    )
+    from capt_runtime import http_client
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def read(self, n): return b"x" * n
+    monkeypatch.setattr(http_client, "open_url", lambda *_a, **_k: Response())
+    selection = PromptCompilerSelection("p", "m", "https://example.invalid/v1", "remote", "", True)
+    transport = OpenAICompatiblePromptCompilerTransport(selection, api_key="k")
+    transport.last_usage = {"cost": 0.1}
+    with pytest.raises(CompilerResponseError) as info:
+        transport({"responseSchema": stage_response_schema(), "stage": "META"})
+    assert _failure_code(info.value) == "COMPILER_RESPONSE_ENVELOPE_TOO_LARGE"
+    assert _outcome_uncertain(info.value, _failure_code(info.value))
+    assert transport.last_usage is None
