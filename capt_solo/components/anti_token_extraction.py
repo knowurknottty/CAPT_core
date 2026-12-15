@@ -202,10 +202,22 @@ def installed_provenance() -> Dict[str, Optional[str]]:
     return {"version": version, "commit": commit, "url": url, "vcs": vcs}
 
 
+# The pinned repository reached over SSH with a read-only deploy key (CI).
+# pip records the URL it cloned from in direct_url.json, so the same
+# repository appears as ssh://git@github.com/<owner>/<repo>.git. Only that exact
+# form (user "git", host "github.com", no port) maps to the HTTPS identity;
+# any other host, user, port or path stays different and fails verification.
+_GITHUB_SSH_PREFIX = "ssh://git@github.com/"
+_GITHUB_HTTPS_PREFIX = "https://github.com/"
+
+
 def _normalize_url(url: Optional[str]) -> str:
     if not url:
         return ""
-    return url.rstrip("/").removesuffix(".git").rstrip().lower()
+    norm = url.rstrip("/").removesuffix(".git").rstrip().lower()
+    if norm.startswith(_GITHUB_SSH_PREFIX):
+        norm = _GITHUB_HTTPS_PREFIX + norm[len(_GITHUB_SSH_PREFIX):]
+    return norm
 
 
 def _provenance_verified(prov: Dict[str, Optional[str]]) -> bool:

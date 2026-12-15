@@ -83,10 +83,15 @@ jobs:
         if: steps.anti_token.outcome == 'success'
         run: |
           python - <<'PY'
-          from capt_solo.components.anti_token_extraction import installed_provenance, PINNED_COMMIT, PINNED_VERSION
+          from capt_solo.components.anti_token_extraction import (
+              AntiTokenExtractionComponent, _provenance_verified, installed_provenance, PINNED_COMMIT, PINNED_VERSION)
           p = installed_provenance()
           assert p["version"] == PINNED_VERSION, p
           assert p["commit"] == PINNED_COMMIT, p
+          # Same check the runtime uses (version, commit, vcs and origin), so
+          # CI cannot record FULL for an install the component would refuse.
+          assert _provenance_verified(p), p
+          assert AntiTokenExtractionComponent().discover()["state"] == "present-ok"
           print(p)
           PY
       - name: Note if Anti-Token-Extraction unavailable
