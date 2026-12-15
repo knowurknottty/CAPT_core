@@ -72,6 +72,74 @@ public final class CAPTChatCoordinator {
         try Self.ensureAcceptedOrApplied(response)
     }
 
+    // MARK: capt.passes/1 operator commands
+    //
+    // Each command goes through RuntimeService, which is the only authority
+    // for question validity, revision, toggle eligibility and readiness. The
+    // returned proposal is always re-read from the persisted stream so the
+    // surface never shows a status the runtime did not store.
+
+    /// Authoritative persisted snapshot of a proposal (read-only).
+    public func proposalState(_ proposalID: String) throws -> CAPTPromptProposal {
+        let response = try client.query(
+            op: "get_state",
+            payload: ["streamId": "prompt_proposal-" + proposalID]
+        )
+        guard response["ok"] as? Bool == true else {
+            throw CAPTRuntimeClientError.runtimeRejected(Self.runtimeErrorMessage(response))
+        }
+        guard let state = response["result"] as? [String: Any] else {
+            throw CAPTRuntimeClientError.malformedResponse("proposal state result missing")
+        }
+        return try CAPTPromptProposal(dictionary: state)
+    }
+
+    public func answerQuestions(
+        _ proposal: CAPTPromptProposal,
+        answers: [String: String],
+        resume: Bool = true
+    ) throws -> CAPTPromptProposal {
+        var payload = CAPTPassControls.answerPayload(proposal, answers: answers)
+        payload["resume"] = resume
+        let response = try client.command(
+            op: "answer_prompt_proposal_questions",
+            payload: payload,
+            idempotencyKey: CAPTPassControls.idempotencyKey("native", "answer", proposal)
+        )
+        try Self.ensureAcceptedOrApplied(response)
+        return try proposalState(proposal.proposalID)
+    }
+
+    public func resumeCompilation(
+        _ proposal: CAPTPromptProposal,
+        acknowledgeIndeterminate: Bool = false
+    ) throws -> CAPTPromptProposal {
+        let response = try client.command(
+            op: "resume_prompt_proposal_compilation",
+            payload: [
+                "proposalId": proposal.proposalID,
+                "proposalRevision": proposal.revision,
+                "acknowledgeIndeterminate": acknowledgeIndeterminate,
+            ],
+            idempotencyKey: CAPTPassControls.idempotencyKey("native", "resume", proposal)
+        )
+        try Self.ensureAcceptedOrApplied(response)
+        return try proposalState(proposal.proposalID)
+    }
+
+    public func enableSoftwareDevelopment(_ proposal: CAPTPromptProposal) throws -> CAPTPromptProposal {
+        let response = try client.command(
+            op: "enable_prompt_proposal_software_development",
+            payload: [
+                "proposalId": proposal.proposalID,
+                "proposalRevision": proposal.revision,
+            ],
+            idempotencyKey: CAPTPassControls.idempotencyKey("native", "software", proposal)
+        )
+        try Self.ensureAcceptedOrApplied(response)
+        return try proposalState(proposal.proposalID)
+    }
+
     public func requestApproval(
         proposal: CAPTPromptProposal,
         selection: CAPTPromptSelection,
@@ -306,11 +374,11 @@ public final class CAPTChatCoordinator {
 
     private static func ensureAcceptedOrApplied(_ response: [String: Any]) throws {
         if response["ok"] as? Bool == false {
-            throw CAPTRuntimeClientError.malformedResponse(runtimeErrorMessage(response))
+            throw CAPTRuntimeClientError.runtimeRejected(runtimeErrorMessage(response))
         }
         if let status = response["status"] as? String,
            ["rejected", "denied", "failed"].contains(status.lowercased()) {
-            throw CAPTRuntimeClientError.malformedResponse(runtimeErrorMessage(response))
+            throw CAPTRuntimeClientError.runtimeRejected(runtimeErrorMessage(response))
         }
     }
 

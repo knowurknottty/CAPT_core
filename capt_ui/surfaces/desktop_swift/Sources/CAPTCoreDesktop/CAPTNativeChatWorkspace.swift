@@ -168,7 +168,8 @@ public struct CAPTNativeChatWorkspace: Equatable, Sendable {
 
     public mutating func receiveProposal(
         _ proposal: CAPTPromptProposal,
-        for id: UUID
+        for id: UUID,
+        generation: String? = nil
     ) {
         guard let index = index(of: id) else { return }
         guard proposalMatchesConfiguration(proposal, session: sessions[index]) else {
@@ -176,6 +177,10 @@ public struct CAPTNativeChatWorkspace: Equatable, Sendable {
             return
         }
         sessions[index].promptProposal = proposal
+        sessions[index].proposalAuthority = generation.map {
+            CAPTProposalAuthority(verdict: .confirmed, proposalID: proposal.proposalID,
+                                  revision: proposal.revision, generation: $0)
+        }
         sessions[index].piRequestID = nil
         sessions[index].updatedAt = Date()
         sessions[index].messages.append(CAPTChatMessage(
@@ -186,6 +191,89 @@ public struct CAPTNativeChatWorkspace: Equatable, Sendable {
         var currentFlow = flow(for: id)
         currentFlow.proposalPrepared(proposal)
         flows[id] = currentFlow
+    }
+
+    /// Replaces the reviewed proposal with a persisted snapshot of the SAME
+    /// proposal (answers, resume, software toggle, reconnect refresh).
+    /// Council P0-2 rules: a strictly newer revision is adopted; an equal
+    /// revision is adopted only when it is byte-identical in status and
+    /// prompt digest, and otherwise marks the revision indeterminate; an older
+    /// revision (a delayed reply) is never adopted and never reopens anything.
+    /// When `generation` is given and differs from `currentGeneration`, the
+    /// reply came from an earlier connection and is ignored. Never adopts a
+    /// different proposal and never touches a session already in approval.
+    /// Returns true when the snapshot was adopted.
+    @discardableResult
+    public mutating func refreshProposal(
+        _ proposal: CAPTPromptProposal,
+        for id: UUID,
+        generation: String? = nil,
+        currentGeneration: String? = nil
+    ) -> Bool {
+        guard let index = index(of: id),
+              let current = sessions[index].promptProposal,
+              current.proposalID == proposal.proposalID,
+              sessions[index].pendingApproval == nil else { return false }
+        if let generation, generation != currentGeneration { return false }
+        if proposal.revision < current.revision { return false }
+        if proposal.revision == current.revision,
+           current.status != proposal.status || current.proposedPromptDigest != proposal.proposedPromptDigest {
+            if let generation {
+                sessions[index].proposalAuthority = CAPTProposalAuthority(
+                    verdict: .indeterminate, proposalID: current.proposalID, revision: current.revision,
+                    generation: generation,
+                    detail: "The runtime reported two different states for revision \(current.revision). Refresh before acting."
+                )
+            }
+            return false
+        }
+        let changed = current.revision != proposal.revision || current.status != proposal.status
+        sessions[index].promptProposal = proposal
+        sessions[index].updatedAt = Date()
+        if let generation {
+            sessions[index].proposalAuthority = CAPTProposalAuthority(
+                verdict: .confirmed, proposalID: proposal.proposalID, revision: proposal.revision,
+                generation: generation
+            )
+        } else if sessions[index].proposalAuthority?.revision != proposal.revision {
+            sessions[index].proposalAuthority = nil
+        }
+        if changed {
+            var text = "Runtime compilation status: " + proposal.status
+            if let pass = proposal.passSession {
+                text += " (intent \(pass.intentPasses)/3, FORGE \(pass.forgePasses)/3, SIGMA \(pass.sigmaPasses)/3)"
+            }
+            text += proposal.isReadyForApproval ? "." : ". Not ready for approval."
+            sessions[index].messages.append(CAPTChatMessage(
+                role: .system, text: text, authorityState: "proposal_review"
+            ))
+        }
+        var currentFlow = flow(for: id)
+        if proposal.isActive { currentFlow.proposalPrepared(proposal) }
+        flows[id] = currentFlow
+        return true
+    }
+
+    /// Records that the runtime could not confirm the session's proposal on
+    /// this connection (no record, or the read failed). Read-only: nothing is
+    /// compiled, answered, resumed or resent.
+    public mutating func markProposalUnconfirmed(
+        for id: UUID, verdict: CAPTProposalAuthority.Verdict, generation: String, detail: String
+    ) {
+        guard verdict != .confirmed,
+              let index = index(of: id),
+              let current = sessions[index].promptProposal else { return }
+        sessions[index].proposalAuthority = CAPTProposalAuthority(
+            verdict: verdict, proposalID: current.proposalID, revision: current.revision,
+            generation: generation, detail: detail
+        )
+    }
+
+    public func proposalReadiness(for id: UUID, generation: String?) -> CAPTProposalReadiness {
+        let s = session(id)
+        return CAPTProposalReadinessResolver.classify(
+            proposal: s?.promptProposal, authority: s?.proposalAuthority, generation: generation
+        )
     }
 
     /// Adds local-only user-selected file metadata. This does not modify the

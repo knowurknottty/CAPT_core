@@ -105,6 +105,10 @@ def safe_model_authority_reason(exc: BaseException) -> str:
     })
     if candidate in exact_codes:
         return candidate
+    # Proposal/SDR execution-binding denials are fixed codes with no
+    # free-form detail (prompt_proposals.authoritative_proposal_binding_for_execution).
+    if re.fullmatch(r"PROMPT_PROPOSAL_[A-Z_]{3,80}_AT_EXECUTION", candidate):
+        return candidate
     match = re.fullmatch(
         r"MODEL_TOOL_NOT_AUTHORIZED:(file[.](?:read|search|write)|terminal[.]exec)",
         candidate,

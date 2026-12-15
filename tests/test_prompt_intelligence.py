@@ -1,11 +1,26 @@
 from capt_ui.operator.prompt_intelligence import CONTEXT_BUDGETS, PromptPreferences, inspect_prompt
 
 
-def test_auto_routes_implementation_prompt_to_forge():
-    proposal = inspect_prompt("Implement a tested fix for the provider run failure.")
-    assert proposal.engine == "FORGE"
-    assert "acceptance tests" in proposal.optimized_prompt
-    assert not proposal.questions
+def test_auto_preview_matches_runtime_router_for_implementation_prompt():
+    from capt_runtime.prompt_compiler import PromptCompileRequest, route_stages
+
+    prompt = "Implement a tested fix for the provider run failure."
+    for mode in ("normal", "software-development"):
+        proposal = inspect_prompt(prompt, mode=mode)
+        runtime = route_stages(PromptCompileRequest(original_prompt=prompt, mode=mode))
+        assert proposal.stage_chain == tuple(stage.value for stage in runtime)
+        assert not proposal.questions
+    dev = inspect_prompt(prompt, mode="software-development")
+    assert dev.stage_chain == ("OMNI", "META", "FORGE", "SIGMA")
+    assert dev.engine == "SIGMA" and "Reconcile constraints" in dev.optimized_prompt
+    # Outside Development Mode the runtime never runs FORGE; the preview
+    # used to claim it would.
+    assert "FORGE" not in inspect_prompt(prompt).stage_chain
+
+
+def test_preview_does_not_match_task_signals_inside_other_words():
+    proposal = inspect_prompt("the latest planet decoding shower")
+    assert proposal.questions
 
 
 def test_underspecified_prompt_requires_clarification_without_inventing_intent():

@@ -10,6 +10,7 @@ from capt_runtime.prompt_compiler import (
     PromptCompiler,
 )
 from capt_runtime.services import RuntimeService
+from tests.capt_runtime.pass_scripts import pass_aware
 from capt_runtime.replay import full_replay
 from capt_runtime.store import EventStore
 from desktop.m1_command_service import RuntimeCommandService
@@ -43,7 +44,7 @@ def _compiler() -> PromptCompiler:
             "requestedCapabilities": [],
         }
     return PromptCompiler(
-        runner=BoundedPromptCompilerRunner(transport),
+        runner=BoundedPromptCompilerRunner(pass_aware(transport)),
         provider=CompilerProvider("mtplx", "qwen3.8-27b-mtplx", "local"),
     )
 

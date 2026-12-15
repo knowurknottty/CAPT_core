@@ -4,7 +4,7 @@
 // regenerate:     python3 contracts/tools/generate.py
 // drift check:    python3 contracts/tools/check_drift.py
 // schema version: 1.0.0
-// source digest:  sha256:dfdbacd16120e6283ca9354d6240bcf4c9fc334713f09355f5b847dc1531f21b
+// source digest:  sha256:df920c843d8ba306dd1bcb072b1dbb0cdb4bf909b37ea63b84111a0650728c4d
 //
 // The JSON Schema source is normative (ADR-0101). Edits made here are
 // erased on the next generation and will fail the CI drift check.
@@ -1773,6 +1773,7 @@ export type EventPayload =
   | ToolExecutionSettlingPayload
   | ToolExecutionTerminatedPayload
   | PromptProposalCreatedPayload
+  | PromptProposalCompilationAdvancedPayload
   | PromptProposalRevisedPayload
   | PromptProposalCancelledPayload
   | BotRegisteredPayload
@@ -1795,7 +1796,7 @@ export type EventPayload =
   | MeetingEndedPayload;
 
 /** Closed set of authoritative event types. A driver-supplied name is not a member and is rejected by the store (ADR-0110). */
-export type EventType = "MissionCreated" | "PolicyEvaluated" | "MissionStateChanged" | "CheckpointCreated" | "MissionResumed" | "TaskCreated" | "TaskTransitioned" | "TaskResultSubmitted" | "CapabilityGranted" | "CapabilityLeaseActivated" | "CapabilityUseReserved" | "CapabilityUseFinalized" | "CapabilityGrantRevoked" | "CapabilityLeaseRevoked" | "DriverRunCreated" | "DriverRunStateChanged" | "DriverRunDispatchBoundaryRecorded" | "ClaimCreated" | "EvidenceRecorded" | "ClaimVerified" | "ClaimGuardDecided" | "HumanApprovalRequested" | "HumanApprovalDecided" | "HumanApprovalRevoked" | "HumanApprovalConsumed" | "HumanApprovalConsumedForCapability" | "PromptProposalCreated" | "PromptProposalRevised" | "PromptProposalCancelled" | "ArtifactPromotionPrepared" | "ArtifactPromotionAuthorized" | "ArtifactPromotionAdopted" | "ArtifactPromotionDiscarded" | "CohortCreated" | "CohortSnapshotPersisted" | "CohortSteered" | "CouncilAdmitted" | "CouncilAnalysisRecorded" | "ReplayForkCreated" | "ToolExecutionPrepared" | "ToolExecutionAdmitted" | "ToolExecutionDispatching" | "ToolExecutionEffectObserved" | "ToolExecutionSettling" | "ToolExecutionTerminated" | "BotRegistered" | "CognitiveCandidateProposed" | "CognitiveCandidateDecided" | "SkillCandidateCreated" | "SkillCandidateTransitioned" | "LabBoardItemCreated" | "LabBoardItemTransitioned" | "DelegateAssigned" | "DelegateAssignmentTransitioned" | "CloudflareResourceAdoptionApprovalConsumed" | "CloudflareResourceBindingCreated" | "SandboxLeaseReserved" | "SandboxLeaseTransitioned" | "MeetingLedgerBound" | "MeetingConvened" | "MeetingJoined" | "MeetingContributionRecorded" | "MeetingEnded";
+export type EventType = "MissionCreated" | "PolicyEvaluated" | "MissionStateChanged" | "CheckpointCreated" | "MissionResumed" | "TaskCreated" | "TaskTransitioned" | "TaskResultSubmitted" | "CapabilityGranted" | "CapabilityLeaseActivated" | "CapabilityUseReserved" | "CapabilityUseFinalized" | "CapabilityGrantRevoked" | "CapabilityLeaseRevoked" | "DriverRunCreated" | "DriverRunStateChanged" | "DriverRunDispatchBoundaryRecorded" | "ClaimCreated" | "EvidenceRecorded" | "ClaimVerified" | "ClaimGuardDecided" | "HumanApprovalRequested" | "HumanApprovalDecided" | "HumanApprovalRevoked" | "HumanApprovalConsumed" | "HumanApprovalConsumedForCapability" | "PromptProposalCreated" | "PromptProposalRevised" | "PromptProposalCancelled" | "PromptProposalCompilationAdvanced" | "ArtifactPromotionPrepared" | "ArtifactPromotionAuthorized" | "ArtifactPromotionAdopted" | "ArtifactPromotionDiscarded" | "CohortCreated" | "CohortSnapshotPersisted" | "CohortSteered" | "CouncilAdmitted" | "CouncilAnalysisRecorded" | "ReplayForkCreated" | "ToolExecutionPrepared" | "ToolExecutionAdmitted" | "ToolExecutionDispatching" | "ToolExecutionEffectObserved" | "ToolExecutionSettling" | "ToolExecutionTerminated" | "BotRegistered" | "CognitiveCandidateProposed" | "CognitiveCandidateDecided" | "SkillCandidateCreated" | "SkillCandidateTransitioned" | "LabBoardItemCreated" | "LabBoardItemTransitioned" | "DelegateAssigned" | "DelegateAssignmentTransitioned" | "CloudflareResourceAdoptionApprovalConsumed" | "CloudflareResourceBindingCreated" | "SandboxLeaseReserved" | "SandboxLeaseTransitioned" | "MeetingLedgerBound" | "MeetingConvened" | "MeetingJoined" | "MeetingContributionRecorded" | "MeetingEnded";
 export const EventTypeValues = [
   "MissionCreated",
   "PolicyEvaluated",
@@ -1826,6 +1827,7 @@ export const EventTypeValues = [
   "PromptProposalCreated",
   "PromptProposalRevised",
   "PromptProposalCancelled",
+  "PromptProposalCompilationAdvanced",
   "ArtifactPromotionPrepared",
   "ArtifactPromotionAuthorized",
   "ArtifactPromotionAdopted",
@@ -2035,6 +2037,13 @@ export interface PolicyEvaluatedPayload {
 export interface PromptProposalCancelledPayload {
   readonly cancellation: PromptProposalCancellation;
   readonly eventType: "PromptProposalCancelled";
+}
+
+/** PromptProposalCompilationAdvancedPayload */
+export interface PromptProposalCompilationAdvancedPayload {
+  readonly eventType: "PromptProposalCompilationAdvanced";
+  readonly proposal: PromptProposalSnapshot;
+  readonly transition: Readonly<Record<string, unknown>>;
 }
 
 /** PromptProposalCreatedPayload */
@@ -2350,6 +2359,20 @@ export const PolicyEffectValues = [
   "escalate",
 ] as const;
 
+/** Typed compiler deliverable, e.g. a populated Software Design Requirements document. Advisory: it confers no execution, tool or approval authority. */
+export interface PromptArtifact {
+  readonly blockers: readonly string[];
+  readonly defects: readonly string[];
+  readonly document: unknown | null;
+  readonly documentDigest: string;
+  readonly kind: string;
+  readonly markdown: string;
+  readonly markdownDigest: string;
+  readonly schemaVersion: string;
+  readonly status: string;
+  readonly dissent?: readonly string[];
+}
+
 /** A proposed capability envelope. RuntimeService and human approval remain the sole admission authorities. */
 export interface PromptCapabilityRequest {
   readonly capability: string;
@@ -2357,12 +2380,16 @@ export interface PromptCapabilityRequest {
   readonly resource: string;
 }
 
-/** PromptCompilationStatus */
-export type PromptCompilationStatus = "ready_for_approval" | "clarification_required" | "compiler_unavailable";
+/** Lifecycle of a compilation, not epistemic confidence. Only ready_for_approval is eligible for enhanced (upgrade) approval. */
+export type PromptCompilationStatus = "ready_for_approval" | "clarification_required" | "compiler_unavailable" | "blocked" | "refused" | "draft_generated" | "awaiting_software_toggle";
 export const PromptCompilationStatusValues = [
   "ready_for_approval",
   "clarification_required",
   "compiler_unavailable",
+  "blocked",
+  "refused",
+  "draft_generated",
+  "awaiting_software_toggle",
 ] as const;
 
 /** PromptMode */
@@ -2411,10 +2438,15 @@ export interface PromptProposalSnapshot {
   readonly state: PromptProposalState;
   readonly targetRoot: string;
   readonly verificationContract: PromptVerificationContract;
+  readonly artifact?: PromptArtifact | null;
+  readonly blockingQuestions?: readonly string[];
   readonly cancelReason?: string | null;
   readonly compilationStatus?: PromptCompilationStatus;
+  readonly compilerSession?: unknown | null;
+  readonly deliverables?: readonly string[];
   readonly rationale?: string;
   readonly reasoningEffort?: string;
+  readonly targetIdentity?: Readonly<Record<string, unknown>>;
   readonly unresolvedQuestions?: readonly string[];
 }
 
@@ -2447,11 +2479,14 @@ export interface PromptStageRecord {
   readonly stage: PromptStageName;
   readonly unresolvedQuestions: readonly string[];
   readonly version: string;
+  readonly blockingQuestions?: readonly string[];
   readonly endpointClass?: string | null;
   readonly executionEnabled?: boolean;
   readonly inputDigest?: Digest;
   readonly model?: string | null;
   readonly provider?: string | null;
+  readonly stageResultDigest?: Digest;
+  readonly stageStatus?: string;
 }
 
 /** PromptVerificationContract */

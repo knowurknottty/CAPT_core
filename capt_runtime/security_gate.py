@@ -191,11 +191,16 @@ def main(argv:Optional[Sequence[str]]=None)->int:
     sub=parser.add_subparsers(dest="command",required=True)
     p=sub.add_parser("catalog"); p.add_argument("--json",action="store_true")
     p=sub.add_parser("evaluate"); p.add_argument("--profile",type=Path,required=True); p.add_argument("--evidence",type=Path,required=True); p.add_argument("--source-sha",required=True); p.add_argument("--output",type=Path)
+    p.add_argument("--run-id",default=None,help="workflow run id to bind into the result (contextual, not a signature)")
+    p.add_argument("--run-attempt",default=None,help="workflow run attempt to bind into the result")
     args=parser.parse_args(argv)
     if args.command=="catalog":
         print(json.dumps(catalog_json(),indent=2)); return 0
     result=evaluate_security_gate(load_profile(args.profile),load_evidence(args.evidence),source_sha=args.source_sha)
-    text=json.dumps(result.to_dict(),indent=2)
+    payload=result.to_dict()
+    if args.run_id is not None: payload["runId"]=str(args.run_id)
+    if args.run_attempt is not None: payload["runAttempt"]=str(args.run_attempt)
+    text=json.dumps(payload,indent=2)
     if args.output:
         args.output.parent.mkdir(parents=True,exist_ok=True); args.output.write_text(text+"\n",encoding="utf-8")
     print(text); return 0 if result.decision=="PASS" else 2

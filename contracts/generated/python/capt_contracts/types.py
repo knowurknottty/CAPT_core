@@ -4,7 +4,7 @@
 # regenerate:     python3 contracts/tools/generate.py
 # drift check:    python3 contracts/tools/check_drift.py
 # schema version: 1.0.0
-# source digest:  sha256:dfdbacd16120e6283ca9354d6240bcf4c9fc334713f09355f5b847dc1531f21b
+# source digest:  sha256:df920c843d8ba306dd1bcb072b1dbb0cdb4bf909b37ea63b84111a0650728c4d
 #
 # The JSON Schema source is normative (ADR-0101). Edits made here are
 # erased on the next generation and will fail the CI drift check.
@@ -2193,6 +2193,15 @@ class PromptProposalCancelledPayload(object):
 
 
 @dataclass(frozen=True)
+class PromptProposalCompilationAdvancedPayload(object):
+    """PromptProposalCompilationAdvancedPayload"""
+
+    eventType: Literal["PromptProposalCompilationAdvanced"]
+    proposal: PromptProposalSnapshot
+    transition: Dict[str, Any]
+
+
+@dataclass(frozen=True)
 class PromptProposalCreatedPayload(object):
     """PromptProposalCreatedPayload"""
 
@@ -2333,7 +2342,7 @@ class ToolExecutionTerminatedPayload(object):
 
 
 # discriminated on 'eventType'
-EventPayload = Union[MissionCreatedPayload, PolicyEvaluatedPayload, MissionStateChangedPayload, CheckpointCreatedPayload, MissionResumedPayload, TaskCreatedPayload, TaskTransitionedPayload, TaskResultSubmittedPayload, CapabilityGrantedPayload, CapabilityLeaseActivatedPayload, CapabilityUseReservedPayload, CapabilityUseFinalizedPayload, CapabilityGrantRevokedPayload, CapabilityLeaseRevokedPayload, DriverRunCreatedPayload, DriverRunStateChangedPayload, DriverRunDispatchBoundaryRecordedPayload, ClaimCreatedPayload, EvidenceRecordedPayload, ClaimVerifiedPayload, ClaimGuardDecidedPayload, HumanApprovalRequestedPayload, HumanApprovalDecidedPayload, HumanApprovalRevokedPayload, HumanApprovalConsumedPayload, HumanApprovalConsumedForCapabilityPayload, ArtifactPromotionPreparedPayload, ArtifactPromotionAuthorizedPayload, ArtifactPromotionAdoptedPayload, ArtifactPromotionDiscardedPayload, CohortCreatedPayload, CohortSnapshotPersistedPayload, CohortSteeredPayload, CouncilAdmittedPayload, CouncilAnalysisRecordedPayload, ReplayForkCreatedPayload, ToolExecutionPreparedPayload, ToolExecutionAdmittedPayload, ToolExecutionDispatchingPayload, ToolExecutionEffectObservedPayload, ToolExecutionSettlingPayload, ToolExecutionTerminatedPayload, PromptProposalCreatedPayload, PromptProposalRevisedPayload, PromptProposalCancelledPayload, BotRegisteredPayload, CognitiveCandidateProposedPayload, CognitiveCandidateDecidedPayload, SkillCandidateCreatedPayload, SkillCandidateTransitionedPayload, LabBoardItemCreatedPayload, LabBoardItemTransitionedPayload, DelegateAssignedPayload, DelegateAssignmentTransitionedPayload, CloudflareResourceAdoptionApprovalConsumedPayload, CloudflareResourceBindingCreatedPayload, SandboxLeaseReservedPayload, SandboxLeaseTransitionedPayload, MeetingLedgerBoundPayload, MeetingConvenedPayload, MeetingJoinedPayload, MeetingContributionRecordedPayload, MeetingEndedPayload]
+EventPayload = Union[MissionCreatedPayload, PolicyEvaluatedPayload, MissionStateChangedPayload, CheckpointCreatedPayload, MissionResumedPayload, TaskCreatedPayload, TaskTransitionedPayload, TaskResultSubmittedPayload, CapabilityGrantedPayload, CapabilityLeaseActivatedPayload, CapabilityUseReservedPayload, CapabilityUseFinalizedPayload, CapabilityGrantRevokedPayload, CapabilityLeaseRevokedPayload, DriverRunCreatedPayload, DriverRunStateChangedPayload, DriverRunDispatchBoundaryRecordedPayload, ClaimCreatedPayload, EvidenceRecordedPayload, ClaimVerifiedPayload, ClaimGuardDecidedPayload, HumanApprovalRequestedPayload, HumanApprovalDecidedPayload, HumanApprovalRevokedPayload, HumanApprovalConsumedPayload, HumanApprovalConsumedForCapabilityPayload, ArtifactPromotionPreparedPayload, ArtifactPromotionAuthorizedPayload, ArtifactPromotionAdoptedPayload, ArtifactPromotionDiscardedPayload, CohortCreatedPayload, CohortSnapshotPersistedPayload, CohortSteeredPayload, CouncilAdmittedPayload, CouncilAnalysisRecordedPayload, ReplayForkCreatedPayload, ToolExecutionPreparedPayload, ToolExecutionAdmittedPayload, ToolExecutionDispatchingPayload, ToolExecutionEffectObservedPayload, ToolExecutionSettlingPayload, ToolExecutionTerminatedPayload, PromptProposalCreatedPayload, PromptProposalCompilationAdvancedPayload, PromptProposalRevisedPayload, PromptProposalCancelledPayload, BotRegisteredPayload, CognitiveCandidateProposedPayload, CognitiveCandidateDecidedPayload, SkillCandidateCreatedPayload, SkillCandidateTransitionedPayload, LabBoardItemCreatedPayload, LabBoardItemTransitionedPayload, DelegateAssignedPayload, DelegateAssignmentTransitionedPayload, CloudflareResourceAdoptionApprovalConsumedPayload, CloudflareResourceBindingCreatedPayload, SandboxLeaseReservedPayload, SandboxLeaseTransitionedPayload, MeetingLedgerBoundPayload, MeetingConvenedPayload, MeetingJoinedPayload, MeetingContributionRecordedPayload, MeetingEndedPayload]
 
 
 class EventType(str, Enum):
@@ -2368,6 +2377,7 @@ class EventType(str, Enum):
     PROMPTPROPOSALCREATED = "PromptProposalCreated"
     PROMPTPROPOSALREVISED = "PromptProposalRevised"
     PROMPTPROPOSALCANCELLED = "PromptProposalCancelled"
+    PROMPTPROPOSALCOMPILATIONADVANCED = "PromptProposalCompilationAdvanced"
     ARTIFACTPROMOTIONPREPARED = "ArtifactPromotionPrepared"
     ARTIFACTPROMOTIONAUTHORIZED = "ArtifactPromotionAuthorized"
     ARTIFACTPROMOTIONADOPTED = "ArtifactPromotionAdopted"
@@ -2663,6 +2673,22 @@ class PolicyEffect(str, Enum):
 
 
 @dataclass(frozen=True)
+class PromptArtifact(object):
+    """Typed compiler deliverable, e.g. a populated Software Design Requirements document. Advisory: it confers no execution, tool or approval authority."""
+
+    blockers: List[str]
+    defects: List[str]
+    document: Optional[Any]
+    documentDigest: str
+    kind: str
+    markdown: str
+    markdownDigest: str
+    schemaVersion: str
+    status: str
+    dissent: List[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class PromptCapabilityRequest(object):
     """A proposed capability envelope. RuntimeService and human approval remain the sole admission authorities."""
 
@@ -2672,11 +2698,15 @@ class PromptCapabilityRequest(object):
 
 
 class PromptCompilationStatus(str, Enum):
-    """PromptCompilationStatus"""
+    """Lifecycle of a compilation, not epistemic confidence. Only ready_for_approval is eligible for enhanced (upgrade) approval."""
 
     READY_FOR_APPROVAL = "ready_for_approval"
     CLARIFICATION_REQUIRED = "clarification_required"
     COMPILER_UNAVAILABLE = "compiler_unavailable"
+    BLOCKED = "blocked"
+    REFUSED = "refused"
+    DRAFT_GENERATED = "draft_generated"
+    AWAITING_SOFTWARE_TOGGLE = "awaiting_software_toggle"
 
 
 class PromptMode(str, Enum):
@@ -2731,10 +2761,15 @@ class PromptProposalSnapshot(object):
     state: PromptProposalState
     targetRoot: str
     verificationContract: PromptVerificationContract
+    artifact: Optional[PromptArtifact] = None
+    blockingQuestions: List[str] = field(default_factory=list)
     cancelReason: Optional[str] = None
     compilationStatus: Optional[PromptCompilationStatus] = None
+    compilerSession: Optional[Any] = None
+    deliverables: List[str] = field(default_factory=list)
     rationale: Optional[str] = None
     reasoningEffort: Optional[str] = None
+    targetIdentity: Optional[Dict[str, Any]] = None
     unresolvedQuestions: List[str] = field(default_factory=list)
 
 
@@ -2769,11 +2804,14 @@ class PromptStageRecord(object):
     stage: PromptStageName
     unresolvedQuestions: List[str]
     version: str
+    blockingQuestions: List[str] = field(default_factory=list)
     endpointClass: Optional[str] = None
     executionEnabled: Optional[bool] = None
     inputDigest: Optional[Digest] = None
     model: Optional[str] = None
     provider: Optional[str] = None
+    stageResultDigest: Optional[Digest] = None
+    stageStatus: Optional[str] = None
 
 
 @dataclass(frozen=True)

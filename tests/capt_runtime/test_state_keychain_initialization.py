@@ -117,3 +117,19 @@ def test_threaded_state_key_initialization_does_not_generate_many_keys(monkeypat
         values=list(executor.map(lambda _:ss.state_key(),range(50)))
     assert len(set(values))==1
     assert count[0]==1
+
+
+@pytest.mark.parametrize("slow", ["find-generic-password", "add-generic-password"])
+def test_keychain_timeout_fails_closed_with_typed_error(monkeypatch, slow):
+    store, history = _fixture_store(monkeypatch)
+    fake = ss.subprocess.run
+
+    def hang(args, **kwargs):
+        if args[1] == slow:
+            raise ss.subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+        return fake(args, **kwargs)
+
+    monkeypatch.setattr(ss.subprocess, "run", hang)
+    with pytest.raises(ss.AtRestProtectionError, match="STATE_KEYCHAIN_TIMEOUT"):
+        ss._keychain_key()
+    assert "key" not in store  # no fallback key was minted

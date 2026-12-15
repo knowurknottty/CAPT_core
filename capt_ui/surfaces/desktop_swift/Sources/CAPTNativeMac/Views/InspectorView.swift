@@ -83,7 +83,7 @@ struct InspectorView: View {
                     get: { store.model },
                     set: { store.setExecutionModel($0) }
                 ))
-                inspectorField("TARGET ROOT", text: Binding(
+                inspectorField(store.targetRootIsDefault ? "TARGET ROOT (DEFAULT)" : "TARGET ROOT", text: Binding(
                     get: { store.targetRoot },
                     set: { store.setExecutionTargetRoot($0) }
                 ), monospaced: true)

@@ -1,0 +1,1213 @@
+{
+  "schema": "capt.featuremap/1",
+  "ontology": "capt.evidence/1",
+  "mapVersion": "1.4.0",
+  "authoritative": false,
+  "feature": {
+    "title": "CAPT governed prompt compiler (OMNI, META, FORGE, SIGMA)",
+    "mapFile": "docs/feature-map/capt-governed-compiler.featuremap.json",
+    "owner": "Knowurknot (CAPT maintainer)",
+    "scope": "Narrow vertical slice: capt.passes/1 governed compile, no-pivot policy, canonical root, SDR digest binding, feature-map evidence."
+  },
+  "nodes": [
+    {
+      "id": "SRC-ASSIGN-QUAD",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Capt assignment QUAD-FINAL-20261211: governed OMNI/META/FORGE/SIGMA with exact three passes, human-only answers, explicit toggle, SDR digest bound to approval and execution.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "document",
+      "ref": "Operator message 2026-12-11T07:53Z in the SIGMA 3.0 project thread"
+    },
+    {
+      "id": "SRC-CAPTAIN-NO-PIVOT",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Captain decision: only software-development proposals may enable engineering, after intent pass 3, with no open material clarification; normal proposals never pivot.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "document",
+      "ref": "Operator message 2026-12-11T17:43Z in the SIGMA 3.0 project thread"
+    },
+    {
+      "id": "SRC-ASSIGN-FMAP",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Capt request for a versioned feature map and evidence ontology; native alias paths fail Forge before calling the compiler; final SDR unqualified until a real approved model route is inspected.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "document",
+      "ref": "Operator messages 2026-12-11T09:15Z and 20:37Z in the SIGMA 3.0 project thread"
+    },
+    {
+      "id": "SRC-WALKTHROUGH-MAC",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Hands-on macOS walkthrough of the native app (scratch copy, scripted daemon) on 2026-12-12; release-validation package receipts.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "document",
+      "ref": "quad-final-20261211/release-validation README, native walkthrough section"
+    },
+    {
+      "id": "SRC-NATIVE-NEWCHAT",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Native new-chat defaults: the default target root used when a chat is created.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_ui/surfaces/desktop_swift/Sources/CAPTNativeMac/Stores/CAPTOperatorStore.swift",
+      "symbol": "defaultNewChatTargetRoot",
+      "sha256": "e3c3b0c130a7a503e5008908169d3010276c0e73d972b3b23744615f5273ad7a"
+    },
+    {
+      "id": "SRC-PROBE-SERVE",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Scratch runtime for manual native walkthroughs, including the operator launchers.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "tests/capt_runtime/swift_pass_probe.py",
+      "symbol": "write_operator_shims",
+      "sha256": "43c4ebcbb142627db5d8a37c8a36575d817c8e88a7ef37cee2ec4d65070f4b55"
+    },
+    {
+      "id": "SRC-PASSES",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "capt.passes/1 protocol: three passes per governed block, questions, answers, toggle, lineage.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_runtime/prompt_compiler/passes.py",
+      "symbol": "PASSES_PER_PHASE",
+      "sha256": "23eedaf11900a051e377232d7f2adef5a1faa26bc305900313d99cea168fe8a3"
+    },
+    {
+      "id": "SRC-PASSES-TOGGLE",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Toggle eligibility inside the pass protocol.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_runtime/prompt_compiler/passes.py",
+      "symbol": "enable_software",
+      "sha256": "23eedaf11900a051e377232d7f2adef5a1faa26bc305900313d99cea168fe8a3"
+    },
+    {
+      "id": "SRC-PROPOSALS",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "RuntimeService command handlers for governed proposals (compile, answer, resume, enable, approve). A failed compiler step records sanitized attempt evidence (code, stage/pass, attempt, checkpoint, accounting) without dropping answers or stage records.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_runtime/prompt_proposals.py",
+      "symbol": "enable_prompt_proposal_software_development",
+      "sha256": "61c8311445ad7bb945ca6f59430ddb4ca913e2590b2bdb19a12ad565b583fcca"
+    },
+    {
+      "id": "SRC-PROPOSALS-ROOT",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Early canonical target-root refusal for software-development proposals.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_runtime/prompt_proposals.py",
+      "symbol": "require_canonical_target_root",
+      "sha256": "61c8311445ad7bb945ca6f59430ddb4ca913e2590b2bdb19a12ad565b583fcca"
+    },
+    {
+      "id": "SRC-PROPOSALS-BIND",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "SDR digest binding checked at execution time.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_runtime/prompt_proposals.py",
+      "symbol": "authoritative_proposal_binding_for_execution",
+      "sha256": "61c8311445ad7bb945ca6f59430ddb4ca913e2590b2bdb19a12ad565b583fcca"
+    },
+    {
+      "id": "SRC-PROPOSALS-HUMAN",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Human-only actor requirement on proposal commands.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_runtime/prompt_proposals.py",
+      "symbol": "_require_human",
+      "sha256": "61c8311445ad7bb945ca6f59430ddb4ca913e2590b2bdb19a12ad565b583fcca"
+    },
+    {
+      "id": "SRC-REPO-ROOT",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Repository root enforcement used by FORGE/SIGMA scans.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_runtime/prompt_compiler/repository_intelligence.py",
+      "symbol": "_validate_root",
+      "sha256": "e4906840d607d02de335605c5260b204864e5097d2819a12fb4d85b7b39d2536"
+    },
+    {
+      "id": "SRC-SERVICE",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Runtime daemon operation registry, including the read-only feature map query.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "desktop/capt_runtime_service.py",
+      "symbol": "prompt_proposal_feature_map",
+      "sha256": "3bb354d9209e5a9f0729036139cf6246ab15524cd0a9dc58fc4eecbc24283af0"
+    },
+    {
+      "id": "SRC-TUI-CONTROLS",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Shared operator pass controls (TUI): question ids, answers, toggle availability.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_ui/operator/pass_controls.py",
+      "symbol": "toggle_availability",
+      "sha256": "c4a6426b35413bc19ef5cb09d0411f7d4eaa4b88672e34abc10d0feec80bd0c3"
+    },
+    {
+      "id": "SRC-TUI-APP",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Textual TUI action wiring for the software-development toggle.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_ui/surfaces/tui/app.py",
+      "symbol": "action_enable_software",
+      "sha256": "cec739d5d1319c88041464eeb2bf71bef069551cb17b52989dc05db1c94a4d1e"
+    },
+    {
+      "id": "SRC-SWIFT-CONTROLS",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Native Swift pass controls model (toggle state, question ids).",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_ui/surfaces/desktop_swift/Sources/CAPTCoreDesktop/CAPTPassControls.swift",
+      "symbol": "CAPTSoftwareToggleState",
+      "sha256": "edcdc6ee4e1dfe296c02a6f9b1c215581ebee9663a5720adb4f5342bce967128"
+    },
+    {
+      "id": "SRC-SWIFT-CLIENT",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Native Swift runtime error taxonomy (runtime refusal vs malformed response).",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_ui/surfaces/desktop_swift/Sources/CAPTCoreDesktop/CAPTRuntimeClient.swift",
+      "symbol": "runtimeRejected",
+      "sha256": "11f5968c1d4b348b50f8030af566c60ede2b3f6a870052e7cf4cdc91d34ab3ce"
+    },
+    {
+      "id": "SRC-ONTOLOGY",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "capt.evidence/1 ontology and deterministic validator.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_runtime/prompt_compiler/evidence_ontology.py",
+      "symbol": "validate_feature_map",
+      "sha256": "0b6eb363879490b1ee35b7f1cc5d8d333f5372098f355a0cbc1d3e6269c3ada1"
+    },
+    {
+      "id": "SRC-PROJECTION",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Per-proposal read-only feature map projection.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_runtime/prompt_compiler/feature_map.py",
+      "symbol": "build_proposal_feature_map",
+      "sha256": "8c3c4d4c6be34938519f19eaac0d1bba0110aa468f81d416ed318a0ce1d8ba95"
+    },
+    {
+      "id": "GOAL-GOVERNED-SDR",
+      "kind": "goal",
+      "stage": "OMNI",
+      "statement": "An ordinary operator's raw engineering request becomes an implementation-ready SDR through governed, auditable passes, and the executor receives exactly the SDR the human approved.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-ASSIGN-QUAD"
+      ]
+    },
+    {
+      "id": "GOAL-NO-PIVOT",
+      "kind": "goal",
+      "stage": "OMNI",
+      "statement": "A normal proposal never turns into an engineering run.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-CAPTAIN-NO-PIVOT"
+      ]
+    },
+    {
+      "id": "GOAL-EVIDENCE",
+      "kind": "goal",
+      "stage": "OMNI",
+      "statement": "Every claim about the feature says whether it is observed, inferred or verified, and nothing is called verified without a passing receipt.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-ASSIGN-FMAP"
+      ]
+    },
+    {
+      "id": "ACT-OPERATOR",
+      "kind": "actor",
+      "stage": "OMNI",
+      "statement": "Human operator: writes the request, answers questions about intent, explicitly enables software development, approves.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-PROPOSALS-HUMAN",
+        "SRC-ASSIGN-QUAD"
+      ]
+    },
+    {
+      "id": "ACT-RUNTIME",
+      "kind": "actor",
+      "stage": "OMNI",
+      "statement": "CAPT RuntimeService: the only authority for state, eligibility, readiness and approval binding.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-PROPOSALS",
+        "SRC-SERVICE"
+      ]
+    },
+    {
+      "id": "ACT-STAGES",
+      "kind": "actor",
+      "stage": "OMNI",
+      "statement": "OMNI, META, FORGE and SIGMA model stages: advisory producers of drafts, critiques and repairs; never authoritative.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-PASSES"
+      ]
+    },
+    {
+      "id": "JRN-SOFTWARE",
+      "kind": "journey",
+      "stage": "OMNI",
+      "statement": "Software-development proposal: compile, three intent passes with operator answers, explicit toggle, three FORGE and three SIGMA passes, SDR, approval bound to the SDR digest, executor handoff checked against it.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-ASSIGN-QUAD",
+        "SRC-PROPOSALS"
+      ],
+      "links": [
+        "GOAL-GOVERNED-SDR",
+        "ACT-OPERATOR",
+        "ACT-RUNTIME"
+      ]
+    },
+    {
+      "id": "JRN-NORMAL",
+      "kind": "journey",
+      "stage": "OMNI",
+      "statement": "Normal proposal: three intent passes only; the engineering transition is not offered and is refused by the runtime.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-CAPTAIN-NO-PIVOT"
+      ],
+      "links": [
+        "GOAL-NO-PIVOT"
+      ]
+    },
+    {
+      "id": "JRN-RESTART",
+      "kind": "journey",
+      "stage": "OMNI",
+      "statement": "Restart or reconnect: pending questions are restored by id from the stored stream and the same pass resumes without re-asking or double counting.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-ASSIGN-QUAD"
+      ],
+      "links": [
+        "GOAL-GOVERNED-SDR"
+      ]
+    },
+    {
+      "id": "JRN-ALIAS-ROOT",
+      "kind": "journey",
+      "stage": "OMNI",
+      "statement": "An operator picks a target folder through an alias or symlink path in software-development mode.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-ASSIGN-FMAP"
+      ],
+      "links": [
+        "JRN-SOFTWARE"
+      ]
+    },
+    {
+      "id": "COV-JRN-SOFTWARE",
+      "kind": "coverage",
+      "stage": "META",
+      "statement": "Journey JRN-SOFTWARE is exercised by VER-ACCEPTANCE.",
+      "epistemic": "inferred",
+      "sources": [],
+      "links": [
+        "JRN-SOFTWARE",
+        "VER-ACCEPTANCE"
+      ]
+    },
+    {
+      "id": "COV-JRN-NORMAL",
+      "kind": "coverage",
+      "stage": "META",
+      "statement": "Journey JRN-NORMAL is exercised by VER-NO-PIVOT-RUNTIME and VER-HARNESS-DAEMON.",
+      "epistemic": "inferred",
+      "sources": [],
+      "links": [
+        "JRN-NORMAL",
+        "VER-NO-PIVOT-RUNTIME",
+        "VER-HARNESS-DAEMON"
+      ]
+    },
+    {
+      "id": "COV-JRN-RESTART",
+      "kind": "coverage",
+      "stage": "META",
+      "statement": "Journey JRN-RESTART is exercised by VER-CLIENT-RECONNECT.",
+      "epistemic": "inferred",
+      "sources": [],
+      "links": [
+        "JRN-RESTART",
+        "VER-CLIENT-RECONNECT"
+      ]
+    },
+    {
+      "id": "COV-JRN-ALIAS-ROOT",
+      "kind": "coverage",
+      "stage": "META",
+      "statement": "Journey JRN-ALIAS-ROOT is exercised by VER-ALIAS-COMPILE.",
+      "epistemic": "inferred",
+      "sources": [],
+      "links": [
+        "JRN-ALIAS-ROOT",
+        "VER-ALIAS-COMPILE"
+      ]
+    },
+    {
+      "id": "GAP-REAL-MODEL",
+      "kind": "gap",
+      "stage": "META",
+      "statement": "No output-quality evidence from an approved real model route; every SDR so far is scripted and unqualified.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-ASSIGN-FMAP"
+      ]
+    },
+    {
+      "id": "GAP-NATIVE-UI",
+      "kind": "gap",
+      "stage": "META",
+      "statement": "The SwiftUI app target (CAPTNativeMac) is not compiled or driven in the Linux container. It builds on macOS and its client logic is exercised by the Swift-client probe against a real daemon and an independent recorder. A native approved-execution witness (approve in the app, then swift_pass_probe --witness on the --serve recorder) is provided as a procedure but has not been performed; Dot's first-hand qualification is outstanding.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-WALKTHROUGH-MAC"
+      ]
+    },
+    {
+      "id": "GAP-NEWCHAT-TARGET-ROOT",
+      "kind": "gap",
+      "stage": "META",
+      "statement": "Native first send used to take the default target root (~/CAPT_core) and drop a root typed beforehand. Patch 0010 binds the visible selection and labels the default; the SwiftUI path itself is verified only on macOS.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-NATIVE-NEWCHAT",
+        "SRC-WALKTHROUGH-MAC",
+        "SRC-NATIVE-FIRST-SEND"
+      ]
+    },
+    {
+      "id": "GAP-SNAPSHOT-TRUNCATION",
+      "kind": "gap",
+      "stage": "META",
+      "statement": "PR #270 snapshot truncation reasons and clock were not ported; a truncated snapshot is flagged but not explained.",
+      "epistemic": "inferred",
+      "sources": []
+    },
+    {
+      "id": "CON-ALIAS-ROOT",
+      "kind": "contradiction",
+      "stage": "META",
+      "statement": "The native app accepted an alias target root and ran three intent passes, but FORGE requires a canonical root and refused late as an internal failure. Resolved by refusing the same path before any compiler call with PROMPT_PROPOSAL_TARGET_ROOT_NOT_CANONICAL; root enforcement unchanged.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-ASSIGN-FMAP",
+        "SRC-PROPOSALS-ROOT",
+        "SRC-REPO-ROOT"
+      ],
+      "status": "resolved",
+      "links": [
+        "JRN-ALIAS-ROOT"
+      ]
+    },
+    {
+      "id": "UNK-MODEL-ROUTE",
+      "kind": "operator_unknown",
+      "stage": "META",
+      "statement": "Which approved real model route qualifies the SDR output?",
+      "epistemic": "inferred",
+      "sources": [],
+      "questionId": "CAPT-OPQ-MODEL-ROUTE",
+      "owner": "Capt"
+    },
+    {
+      "id": "UNK-EVAL-TARGET",
+      "kind": "operator_unknown",
+      "stage": "META",
+      "statement": "Which evaluation target and frozen SDR the comparative experiment uses.",
+      "epistemic": "inferred",
+      "sources": [],
+      "questionId": "CAPT-OPQ-EVAL-TARGET",
+      "owner": "Capt"
+    },
+    {
+      "id": "SURF-RUNTIME-COMMANDS",
+      "kind": "surface",
+      "stage": "FORGE",
+      "statement": "RuntimeService commands compile_prompt_proposal, answer_prompt_proposal_questions, resume_prompt_proposal_compilation, enable_prompt_proposal_software_development, request_prompt_proposal_approval.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-PROPOSALS",
+        "SRC-SERVICE"
+      ],
+      "path": "capt_runtime/prompt_proposals.py"
+    },
+    {
+      "id": "SURF-FEATURE-MAP-QUERY",
+      "kind": "surface",
+      "stage": "FORGE",
+      "statement": "Read-only query prompt_proposal_feature_map: projection of a stored proposal; no event, no model call.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-SERVICE",
+        "SRC-PROJECTION"
+      ],
+      "path": "desktop/capt_runtime_service.py"
+    },
+    {
+      "id": "SURF-TUI",
+      "kind": "surface",
+      "stage": "FORGE",
+      "statement": "Textual TUI pass card: question ids, answer entry, toggle shown only for software proposals.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-TUI-CONTROLS",
+        "SRC-TUI-APP"
+      ],
+      "path": "capt_ui/surfaces/tui/app.py"
+    },
+    {
+      "id": "SURF-MAC",
+      "kind": "surface",
+      "stage": "FORGE",
+      "statement": "Native macOS pass card and store: question ids, answers, toggle state, runtime refusal text.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-SWIFT-CONTROLS",
+        "SRC-SWIFT-CLIENT"
+      ],
+      "path": "capt_ui/surfaces/desktop_swift/Sources/CAPTCoreDesktop/CAPTPassControls.swift"
+    },
+    {
+      "id": "TRG-COMPILE",
+      "kind": "trigger",
+      "stage": "FORGE",
+      "statement": "Operator submits a request (normal or software-development mode).",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-PROPOSALS"
+      ]
+    },
+    {
+      "id": "TRG-ANSWER",
+      "kind": "trigger",
+      "stage": "FORGE",
+      "statement": "Operator answers open UQ-<pass>-<n> questions at the current revision.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-PASSES"
+      ]
+    },
+    {
+      "id": "TRG-TOGGLE",
+      "kind": "trigger",
+      "stage": "FORGE",
+      "statement": "Operator explicitly enables software development.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-PROPOSALS"
+      ]
+    },
+    {
+      "id": "PRE-TOGGLE-ELIGIBLE",
+      "kind": "precondition",
+      "stage": "FORGE",
+      "statement": "Toggle is accepted only for a software-development proposal after intent pass 3 with no open material question.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-PASSES-TOGGLE",
+        "SRC-CAPTAIN-NO-PIVOT"
+      ]
+    },
+    {
+      "id": "PRE-CANONICAL-ROOT",
+      "kind": "precondition",
+      "stage": "FORGE",
+      "statement": "A software-development target root must be absolute and canonical: no symlink, alias or traversal.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-REPO-ROOT",
+        "SRC-PROPOSALS-ROOT"
+      ]
+    },
+    {
+      "id": "PRE-HUMAN-ACTOR",
+      "kind": "precondition",
+      "stage": "FORGE",
+      "statement": "Answers, toggle and approval come from a human operator identity.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-PROPOSALS-HUMAN"
+      ]
+    },
+    {
+      "id": "FAIL-ALIAS-ROOT",
+      "kind": "failure",
+      "stage": "FORGE",
+      "statement": "Alias or symlink target root in software-development mode.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-PROPOSALS-ROOT"
+      ],
+      "recovery": "Refused before any compiler call with PROMPT_PROPOSAL_TARGET_ROOT_NOT_CANONICAL and the canonical path; operator resubmits with that path. No state is written."
+    },
+    {
+      "id": "FAIL-EARLY-TOGGLE",
+      "kind": "failure",
+      "stage": "FORGE",
+      "statement": "Toggle before pass 3, with an open question, or on a normal proposal.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-PASSES-TOGGLE"
+      ],
+      "recovery": "Typed refusal; state unchanged; zero engineering calls."
+    },
+    {
+      "id": "FAIL-DIGEST-SUBSTITUTION",
+      "kind": "failure",
+      "stage": "FORGE",
+      "statement": "Executor handoff names a different or missing SDR digest than the approval.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-PROPOSALS-BIND"
+      ],
+      "recovery": "none: execution fails closed; a new approval is required."
+    },
+    {
+      "id": "FAIL-CRASH-MID-ENGINEERING",
+      "kind": "failure",
+      "stage": "FORGE",
+      "statement": "Runtime crashes while an engineering pass is dispatched.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-PROPOSALS"
+      ],
+      "recovery": "Resume only with explicit acknowledgement; the interrupted dispatch is never silently re-sent."
+    },
+    {
+      "id": "VER-ACCEPTANCE",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Full acceptance flow with restart, answers, toggle, SDR and bound handoff.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-PROPOSALS"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_quad_final_passes.py::test_acceptance_flow_raw_request_restart_answers_toggle_sdr_and_bound_handoff"
+    },
+    {
+      "id": "VER-DIGEST",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Executor digest substitution and omission fail closed.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-PROPOSALS-BIND"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_quad_final_passes.py::test_executor_sdr_digest_substitution_and_omission_fail_closed"
+    },
+    {
+      "id": "VER-FAKE-REPAIR",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "A no-op repair is refused and not counted as a pass.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-PASSES"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_quad_final_passes.py::test_fake_repair_is_refused_not_counted"
+    },
+    {
+      "id": "VER-NO-PIVOT-RUNTIME",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Normal proposal toggle refused at the runtime with zero engineering calls.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-PROPOSALS"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_quad_final_passes.py::test_normal_proposal_cannot_pivot_to_engineering_and_makes_zero_engineering_calls"
+    },
+    {
+      "id": "VER-SOFTWARE-EARLY-THEN-OK",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Software proposal: early toggle refused, then deliberate success after pass 3.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-PASSES-TOGGLE"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_quad_final_passes.py::test_software_proposal_early_refusal_then_deliberate_success_after_pass_3"
+    },
+    {
+      "id": "VER-CRASH-RESUME",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Crash during engineering resumes only with acknowledgement.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-PROPOSALS"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_quad_final_passes.py::test_crash_during_engineering_is_resumable_only_with_acknowledgement"
+    },
+    {
+      "id": "VER-CLIENT-RECONNECT",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Client: wrong id, stale revision, early toggle, reconnect restore.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-TUI-CONTROLS"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/test_pass_operator_controls.py::test_client_wrong_id_stale_revision_early_toggle_and_reconnect_restore"
+    },
+    {
+      "id": "VER-TUI-NO-PIVOT",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "TUI offers no engineering transition for a normal proposal.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-TUI-APP"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/test_pass_operator_controls.py::test_tui_normal_proposal_offers_no_engineering_transition"
+    },
+    {
+      "id": "VER-ALIAS-COMPILE",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Alias root is refused before any compiler call.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-PROPOSALS-ROOT"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_feature_map_evidence.py::test_alias_root_compile_refused_before_any_compiler_call"
+    },
+    {
+      "id": "VER-ALIAS-TOGGLE",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Alias root on toggle is refused and state is unchanged.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-PROPOSALS-ROOT"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_feature_map_evidence.py::test_alias_root_toggle_refused_and_state_unchanged"
+    },
+    {
+      "id": "VER-MAP-QUERY",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Feature map query over a real daemon is read-only and non-authoritative.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-SERVICE"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_feature_map_evidence.py::test_feature_map_query_over_real_daemon_is_read_only"
+    },
+    {
+      "id": "VER-ONTOLOGY",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "The ontology rejects false claims (verified without receipt, plan as pass, unsourced observed).",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-ONTOLOGY"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_feature_map_evidence.py::test_ontology_rejects_each_false_claim"
+    },
+    {
+      "id": "VER-HARNESS-DAEMON",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Real daemon, plain-shell buffering, ephemeral key: Normal clarification flow (3 passes, zero FORGE/SIGMA), software flow (3+3 passes, SDR digest bound to approval and executor), restarts, refusals, alias root.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-SERVICE",
+        "SRC-PROPOSALS"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_quad_harness_end_to_end.py::test_daemon_acceptance_normal_then_software_with_restarts"
+    },
+    {
+      "id": "VER-HARNESS-STAGES",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Each stage alone, then OMNI->META and FORGE->SIGMA jointly, with exact pass counts and an orphan-AC refusal.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-PASSES"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_quad_harness_end_to_end.py::test_each_stage_alone_and_paired_handoffs"
+    },
+    {
+      "id": "VER-SERVE-LAUNCHERS",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "The --serve scratch runtime writes the runtime-venv/bin operator launchers the native app resolves, pinned to the scratch HOME and key; capt-ui reaches the daemon through them.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-PROBE-SERVE"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_swift_pass_probe_serve.py"
+    },
+    {
+      "id": "TRC-THREE-PASSES",
+      "kind": "trace",
+      "stage": "SIGMA",
+      "statement": "Requirement traced to goals, journeys and checks.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-ASSIGN-QUAD",
+        "SRC-PASSES"
+      ],
+      "subject": "Each governed block runs exactly three critique, repair and validate passes; a no-defect pass makes no repair call.",
+      "links": [
+        "GOAL-GOVERNED-SDR",
+        "JRN-SOFTWARE",
+        "OBL-THREE-PASSES"
+      ]
+    },
+    {
+      "id": "OBL-THREE-PASSES",
+      "kind": "obligation",
+      "stage": "SIGMA",
+      "statement": "Evidence required: a passing receipt for every listed verification.",
+      "epistemic": "inferred",
+      "sources": [],
+      "subject": "Each governed block runs exactly three passes.",
+      "state": "unmet",
+      "satisfiedBy": [
+        "VER-ACCEPTANCE",
+        "VER-FAKE-REPAIR",
+        "VER-HARNESS-STAGES"
+      ]
+    },
+    {
+      "id": "TRC-NO-PIVOT",
+      "kind": "trace",
+      "stage": "SIGMA",
+      "statement": "Requirement traced to goals, journeys and checks.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-CAPTAIN-NO-PIVOT"
+      ],
+      "subject": "A normal proposal is refused the engineering transition at RuntimeService and is not offered it in TUI or Mac.",
+      "links": [
+        "GOAL-NO-PIVOT",
+        "JRN-NORMAL",
+        "OBL-NO-PIVOT"
+      ]
+    },
+    {
+      "id": "OBL-NO-PIVOT",
+      "kind": "obligation",
+      "stage": "SIGMA",
+      "statement": "Evidence required: a passing receipt for every listed verification.",
+      "epistemic": "inferred",
+      "sources": [],
+      "subject": "Normal proposals never pivot.",
+      "state": "unmet",
+      "satisfiedBy": [
+        "VER-NO-PIVOT-RUNTIME",
+        "VER-TUI-NO-PIVOT",
+        "VER-SOFTWARE-EARLY-THEN-OK",
+        "VER-HARNESS-DAEMON"
+      ]
+    },
+    {
+      "id": "TRC-DIGEST-BINDING",
+      "kind": "trace",
+      "stage": "SIGMA",
+      "statement": "Requirement traced to goals, journeys and checks.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-ASSIGN-QUAD",
+        "SRC-PROPOSALS-BIND"
+      ],
+      "subject": "The canonical SDR digest is bound to approval and to the executor handoff; mismatch or omission fails closed.",
+      "links": [
+        "GOAL-GOVERNED-SDR",
+        "OBL-DIGEST-BINDING"
+      ]
+    },
+    {
+      "id": "OBL-DIGEST-BINDING",
+      "kind": "obligation",
+      "stage": "SIGMA",
+      "statement": "Evidence required: a passing receipt for every listed verification.",
+      "epistemic": "inferred",
+      "sources": [],
+      "subject": "SDR digest bound to approval and execution.",
+      "state": "unmet",
+      "satisfiedBy": [
+        "VER-DIGEST",
+        "VER-ACCEPTANCE",
+        "VER-HARNESS-DAEMON"
+      ]
+    },
+    {
+      "id": "TRC-RESUME",
+      "kind": "trace",
+      "stage": "SIGMA",
+      "statement": "Requirement traced to goals, journeys and checks.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-ASSIGN-QUAD"
+      ],
+      "subject": "Pending questions and interrupted passes resume after restart without guessing, re-asking or double counting.",
+      "links": [
+        "JRN-RESTART",
+        "OBL-RESUME"
+      ]
+    },
+    {
+      "id": "OBL-RESUME",
+      "kind": "obligation",
+      "stage": "SIGMA",
+      "statement": "Evidence required: a passing receipt for every listed verification.",
+      "epistemic": "inferred",
+      "sources": [],
+      "subject": "Resume after restart.",
+      "state": "unmet",
+      "satisfiedBy": [
+        "VER-CLIENT-RECONNECT",
+        "VER-CRASH-RESUME",
+        "VER-HARNESS-DAEMON"
+      ]
+    },
+    {
+      "id": "TRC-CANONICAL-ROOT",
+      "kind": "trace",
+      "stage": "SIGMA",
+      "statement": "Requirement traced to goals, journeys and checks.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-ASSIGN-FMAP",
+        "SRC-PROPOSALS-ROOT"
+      ],
+      "subject": "A software-development proposal with a non-canonical target root is refused before any compiler call, with a typed code.",
+      "links": [
+        "JRN-ALIAS-ROOT",
+        "CON-ALIAS-ROOT",
+        "OBL-CANONICAL-ROOT"
+      ]
+    },
+    {
+      "id": "OBL-CANONICAL-ROOT",
+      "kind": "obligation",
+      "stage": "SIGMA",
+      "statement": "Evidence required: a passing receipt for every listed verification.",
+      "epistemic": "inferred",
+      "sources": [],
+      "subject": "Early typed alias-root refusal.",
+      "state": "unmet",
+      "satisfiedBy": [
+        "VER-ALIAS-COMPILE",
+        "VER-ALIAS-TOGGLE"
+      ]
+    },
+    {
+      "id": "TRC-EVIDENCE",
+      "kind": "trace",
+      "stage": "SIGMA",
+      "statement": "Requirement traced to goals, journeys and checks.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-ASSIGN-FMAP",
+        "SRC-ONTOLOGY"
+      ],
+      "subject": "Feature maps are non-authoritative and nothing is verified without a passing receipt.",
+      "links": [
+        "GOAL-EVIDENCE",
+        "OBL-EVIDENCE"
+      ]
+    },
+    {
+      "id": "OBL-EVIDENCE",
+      "kind": "obligation",
+      "stage": "SIGMA",
+      "statement": "Evidence required: a passing receipt for every listed verification.",
+      "epistemic": "inferred",
+      "sources": [],
+      "subject": "Evidence ontology enforced.",
+      "state": "unmet",
+      "satisfiedBy": [
+        "VER-ONTOLOGY",
+        "VER-MAP-QUERY"
+      ]
+    },
+    {
+      "id": "SRC-TARGET-BIND",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Canonical target identity (path + device/inode) bound before the first compile and revalidated at approval and execution.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_runtime/prompt_proposals.py",
+      "symbol": "bind_target_identity",
+      "sha256": "61c8311445ad7bb945ca6f59430ddb4ca913e2590b2bdb19a12ad565b583fcca"
+    },
+    {
+      "id": "SRC-NATIVE-FIRST-SEND",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "First send of a new native chat uses the visible Inspector selection; an empty coordinate is refused, never defaulted.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_ui/surfaces/desktop_swift/Sources/CAPTCoreDesktop/CAPTOperatorCLI.swift",
+      "symbol": "CAPTFirstSendSelectionResolver",
+      "sha256": "fb359d498f9533abae2df9586a1bdbd6871dd79fbf1852a3e9added6310c2f0d"
+    },
+    {
+      "id": "SRC-NATIVE-READINESS",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Native proposal readiness from authoritative state for the current proposal, revision and connection generation only.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_ui/surfaces/desktop_swift/Sources/CAPTCoreDesktop/CAPTProposalReadiness.swift",
+      "symbol": "CAPTProposalReadinessResolver",
+      "sha256": "a453457443307ca901ecdb7fa8792ccf8536384bbb776cd9d4422a1aa66926fa"
+    },
+    {
+      "id": "SRC-EXEC-RECORDER",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Independent recorder process that stores exact received request bytes and its own hash before forwarding.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "tests/capt_runtime/exec_recorder.py",
+      "symbol": "main",
+      "sha256": "fcebddd2593acd7d5841ad4361c201a30f66b18b64d0279d2c23bdd9f38e2b8a"
+    },
+    {
+      "id": "SRC-WITNESS-VERIFY",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Independent verifier (stdlib only) comparing recorded bytes against ledger approval and proposal state.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "tests/capt_runtime/exec_witness_verify.py",
+      "symbol": "verify",
+      "sha256": "46be628431505a27996e6e056c2445d3b3b4b0d5d7bbd14b4f61afbd01c9b9c9"
+    },
+    {
+      "id": "SRC-LEDGER-READERS",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Durable reader requirements: a reader refuses a ledger needing features it lacks; pre-rollback gate for older trees.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_runtime/ledger_readers.py",
+      "symbol": "enforce_and_record",
+      "sha256": "3c3fb279c1c83d6ca5adc83e742fe7d95b4d62f3b4e4b29c452ea699417620d9"
+    },
+    {
+      "id": "SRC-REPAIR-TARGET",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "A claimed repair whose checkable target is unchanged is not counted; a material one becomes a blocker.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_runtime/prompt_compiler/passes.py",
+      "symbol": "_target_changed",
+      "sha256": "23eedaf11900a051e377232d7f2adef5a1faa26bc305900313d99cea168fe8a3"
+    },
+    {
+      "id": "SRC-SDR-MANDATORY",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "An upstream constraint carried only as an exclusion blocks readiness.",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_runtime/prompt_compiler/sdr.py",
+      "symbol": "validate_sdr",
+      "sha256": "ccb41b18fde23f32a1df7935617f5e247602722d63372069dac3b0c1c46d5b1a"
+    },
+    {
+      "id": "SRC-OPERATOR-SCOPE",
+      "kind": "source",
+      "stage": "OMNI",
+      "statement": "Closed-vocabulary operator scope: SDR requirements or criteria that add cloud sync, accounts, telemetry or sharing the operator never affirmed are blocked, prohibited ones refused, and an operator prohibition is checked before an operator permission; expressly delegated reversible choices (including a clause-anchored \"choose <topic> yourself\") are recorded as delegated defaults instead of blocking questions; affirmative deletion of existing/local user data is detected clause by clause (a comma before its trigger stays with the clause) and needs an operator answer whose normalized deletion set AND trigger equal the clause's; any other wording, a missing trigger or a paraphrase fails closed as wider than the binding (retention fence; an equality witness, not entailment).",
+      "epistemic": "observed",
+      "sources": [],
+      "origin": "repository_file",
+      "path": "capt_runtime/prompt_compiler/operator_scope.py",
+      "symbol": "OperatorScope",
+      "sha256": "34d1439abb4b470b7aafa3f12b699effa6fa708b68f538acfbac15fab7361b7d"
+    },
+    {
+      "id": "VER-TARGET-BINDING",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Every mode binds the canonical target before compiling; unavailable/non-canonical roots refused with zero compiler calls; retarget or removal refused at approval and execution; legacy identity-missing refused.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-TARGET-BIND"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_target_binding.py"
+    },
+    {
+      "id": "VER-EXEC-WITNESS",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Real daemon + independent recorder: positive reaches the executor exactly once; changed target, revision, prompt and SDR record zero; normal intent-only control; refresh/reconnect read-only; verifier detects tampering.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-EXEC-RECORDER",
+        "SRC-WITNESS-VERIFY",
+        "SRC-PROPOSALS-BIND"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_exec_witness.py"
+    },
+    {
+      "id": "VER-SEMANTIC-MATRIX",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Predeclared semantic-conservation cases with paired controls; false acceptances and false rejections recorded separately.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-REPAIR-TARGET",
+        "SRC-SDR-MANDATORY"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_semantic_conservation.py"
+    },
+    {
+      "id": "VER-DOGFOOD-R2",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Unsupported scope blocked or refused, prohibitions win over permissions; unbound permanent deletion never reaches Ready (compile, SDR and operator edits); operator edits and answers survive restart and resume; delegated reversible defaults recorded, consequential ones still asked; toggle only after intent pass 3; Normal path usable with zero FORGE/SIGMA calls.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-OPERATOR-SCOPE",
+        "SRC-PASSES",
+        "SRC-PROPOSALS"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_dogfood_r2.py tests/capt_runtime/test_quad_0015.py tests/capt_runtime/test_quad_0016.py"
+    },
+    {
+      "id": "VER-ROLLBACK",
+      "kind": "verification",
+      "stage": "FORGE",
+      "statement": "Reader refuses a ledger with an unsupported feature before READY and writes nothing; pre-rollback gate refuses older trees; execution, authority and provenance preserved.",
+      "epistemic": "inferred",
+      "sources": [
+        "SRC-LEDGER-READERS"
+      ],
+      "state": "runnable",
+      "command": "python3 -m pytest -q -p no:cacheprovider tests/capt_runtime/test_rollback_safety.py"
+    },
+    {
+      "id": "GAP-QUOTE-SUPPORT",
+      "kind": "gap",
+      "stage": "META",
+      "statement": "Measured false acceptance (P1-4 B-oov): a requirement attributed to the operator with an exact quote that does not support it is admitted when the capability it adds is outside the closed operator-scope vocabulary. Dogfood R2 closed the observed cloud-sync case (B-neg now blocked); structural and lexical checks still do not judge entailment.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-SDR-MANDATORY",
+        "SRC-OPERATOR-SCOPE"
+      ]
+    },
+    {
+      "id": "GAP-REPAIR-TARGET-HEURISTIC",
+      "kind": "gap",
+      "stage": "META",
+      "statement": "Measured false rejection (P1-4 A-alt): when the critic names a different field than the one a legitimate repair changed, the proposal is blocked (fail closed) unless the operator answered the finding.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-REPAIR-TARGET"
+      ]
+    },
+    {
+      "id": "GAP-OLD-READER",
+      "kind": "gap",
+      "stage": "META",
+      "statement": "Tree b7f0ac4e and earlier ignore targetIdentity: in rehearsal it approved and ran a proposal after its target directory was replaced. It cannot be retrofitted; only the pre-rollback gate refuses it.",
+      "epistemic": "observed",
+      "sources": [
+        "SRC-LEDGER-READERS"
+      ]
+    }
+  ]
+}

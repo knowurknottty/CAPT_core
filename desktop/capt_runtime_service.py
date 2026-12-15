@@ -1135,8 +1135,8 @@ class RuntimeQueryService:
             if op == "capabilities":
                 return {"ok": True, "result": {
                     "schemaVersion": CONTRACT_SCHEMA_VERSION,
-                    "queryOperations": ["mission_disposition_preview", "council_receipt", "provider_failure_diagnostic", "identity", "capabilities", "list_aggregates", "bots", "approvals", "missions", "tasks", "checkpoints", "security_rejections", "get_state", "get_stream_events", "event_timeline", "replay_state_at", "claimguard", "verification", "get_memory_policy", "get_memory_state", "mcp_servers", "managed_skills", "operator_control_snapshot", "operator_session_get", "operator_proposal_get", "operator_execution_state", "pi_request_status", "media_route_catalog", "media_job_status"],
-                    "commandOperations": ["create_mission", "prepare_media_approval", "submit_approved_media", "poll_media_job", "fetch_media_artifact", "register_bot", "operator_chat_new", "operator_execution_config_set", "operator_prompt_submit", "operator_proposal_select", "compile_prompt_proposal", "revise_prompt_proposal", "cancel_prompt_proposal", "request_prompt_proposal_approval", "request_model_prompt_approval", "submit_approval_decision", "mission_disposition", "activate_approved_capability", "submit_provider_result_review", "cancel_task", "cancel_driver_run", "steer_deliberation", "revoke_capability", "create_replay_fork", "update_memory_trigger_policy", "run_fixed_openharness_inspection", "run_approved_hermes_inspection", "run_approved_council_inspection", "checkpoint_runtime", "shutdown", "resume_runtime", "run_tool", "install_managed_skill", "create_managed_skill"],
+                    "queryOperations": ["mission_disposition_preview", "council_receipt", "provider_failure_diagnostic", "identity", "capabilities", "list_aggregates", "bots", "approvals", "missions", "tasks", "checkpoints", "security_rejections", "get_state", "get_stream_events", "event_timeline", "replay_state_at", "claimguard", "verification", "get_memory_policy", "get_memory_state", "mcp_servers", "managed_skills", "operator_control_snapshot", "operator_session_get", "operator_proposal_get", "operator_execution_state", "pi_request_status", "prompt_proposal_feature_map", "media_route_catalog", "media_job_status"],
+                    "commandOperations": ["create_mission", "prepare_media_approval", "submit_approved_media", "poll_media_job", "fetch_media_artifact", "register_bot", "operator_chat_new", "operator_execution_config_set", "operator_prompt_submit", "operator_proposal_select", "compile_prompt_proposal", "revise_prompt_proposal", "cancel_prompt_proposal", "answer_prompt_proposal_questions", "resume_prompt_proposal_compilation", "enable_prompt_proposal_software_development", "request_prompt_proposal_approval", "request_model_prompt_approval", "submit_approval_decision", "mission_disposition", "activate_approved_capability", "submit_provider_result_review", "cancel_task", "cancel_driver_run", "steer_deliberation", "revoke_capability", "create_replay_fork", "update_memory_trigger_policy", "run_fixed_openharness_inspection", "run_approved_hermes_inspection", "run_approved_council_inspection", "checkpoint_runtime", "shutdown", "resume_runtime", "run_tool", "install_managed_skill", "create_managed_skill"],
                     "runtimeComponents": {"composition": True, "eventStore": True, "runtimeService": True, "driverRegistry": True, "driverHost": True, "memory": self.memory_engine is not None, "checkpointReplay": True, "khsb": True, "ctp": True, "toolRegistry": True, "toolBroker": True, "mcpClient": self.mcp_manager is not None, "promptCompiler": True, "botFoundation": True},
                     "lifecycleOperations": {"checkpoint": True, "shutdown": True, "resume": True},
                 }}
@@ -1164,6 +1164,9 @@ class RuntimeQueryService:
                 return {"ok": True, "result": pi_attempt_status(
                     self.store, str(request["proposalId"]), self.pi_active_attempts
                 )}
+            if op == "prompt_proposal_feature_map":
+                from capt_runtime.prompt_proposals import proposal_feature_map
+                return {"ok": True, "result": proposal_feature_map(self.store, str(request["proposalId"]))}
             if op == "managed_skills":
                 return {"ok": True, "result": self.managed_skills()}
             if op == "list_aggregates":
@@ -1542,7 +1545,10 @@ def serve(
     shutdown_requested = threading.Event()
     fixed_work_receipts: Dict[str, Dict[str, Any]] = {}
     checkpoint_receipts: Dict[str, Dict[str, Any]] = {}
-    print("CAPT_RUNTIME_SERVICE_READY sock=%s ledger=%s pid=%d" % (sock_path, ledger_path, os.getpid()))
+    # Supervisors read this line from a pipe or file, where stdout is block
+    # buffered unless PYTHONUNBUFFERED is set: flush it, or readiness is never seen.
+    print("CAPT_RUNTIME_SERVICE_READY sock=%s ledger=%s pid=%d" % (sock_path, ledger_path, os.getpid()),
+          flush=True)
 
     def handle_conn(conn: socket.socket) -> None:
         try:
