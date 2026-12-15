@@ -12,6 +12,11 @@ permissions:
 jobs:
   python:
     runs-on: ubuntu-latest
+    outputs:
+      # One key per leg. A leg sets only its own key; an empty output is not
+      # set, so legs cannot overwrite each other. A missing key fails closed.
+      classification_py310: ${{ matrix.python-version == '3.10' && steps.classification_record.outputs.record || '' }}
+      classification_py312: ${{ matrix.python-version == '3.12' && steps.classification_record.outputs.record || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -48,6 +53,7 @@ jobs:
         run: |
           python -m pip install git+https://github.com/knowurknottty/anti-token-extraction.git@b68adac7311b2315d992592b479e6761aa9dc856
       - name: Verify pinned provenance (if install succeeded)
+        id: anti_token_provenance
         if: steps.anti_token.outcome == 'success'
         run: |
           python - <<'PY'
@@ -77,6 +83,22 @@ jobs:
             echo "::error::Security gate classification missing; cannot assume FULL_SECURITY_GATE."
             exit 1
           fi
+      - name: Record exact-head security classification for the checklist gate
+        id: classification_record
+        if: always()
+        env:
+          LEG: ${{ matrix.python-version }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          INSTALL_OUTCOME: ${{ steps.anti_token.outcome }}
+          PROVENANCE_OUTCOME: ${{ steps.anti_token_provenance.outcome }}
+        run: |
+          record=$(python -m capt_runtime.security_classification record \
+            --leg "$LEG" --source-sha "$SOURCE_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+            --install-outcome "$INSTALL_OUTCOME" --provenance-outcome "$PROVENANCE_OUTCOME")
+          echo "$record"
+          echo "record=$record" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -235,6 +257,41 @@ jobs:
             --evidence security-evidence.json \
             --source-sha "$SOURCE_SHA" \
             --output security-gate-result.json
+      - name: Qualify release security (FULL vs DEGRADED vs BLOCKED)
+        id: qualification
+        if: always()
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          LEG_310: ${{ needs.python.outputs.classification_py310 }}
+          LEG_312: ${{ needs.python.outputs.classification_py312 }}
+        run: |
+          set +e
+          python -m capt_runtime.security_classification qualify \
+            --gate-result security-gate-result.json \
+            --expect-leg 3.10 --expect-leg 3.12 \
+            --leg "3.10=$LEG_310" --leg "3.12=$LEG_312" \
+            --source-sha "$SOURCE_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+            --output security-qualification.json
+          rc=$?
+          q=$(python -c 'import json;print(json.load(open("security-qualification.json"))["qualification"])')
+          echo "qualification=$q" >> "$GITHUB_OUTPUT"
+          {
+            echo "## CAPT release security qualification: $q"
+            echo
+            echo "Source $SOURCE_SHA, run $RUN_ID attempt $RUN_ATTEMPT."
+            if [ "$q" = "DEGRADED_OPTIONAL_DEPENDENCY" ]; then
+              echo
+              echo "**This green run is NOT a FULL_SECURITY_GATE.** The pinned anti-token-extraction dependency was not installed and verified on every Python leg."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          case "$q" in
+            FULL_SECURITY_GATE) echo "::notice::Release security qualification: FULL_SECURITY_GATE" ;;
+            DEGRADED_OPTIONAL_DEPENDENCY) echo "::warning::Release security qualification: DEGRADED_OPTIONAL_DEPENDENCY. This is NOT a FULL_SECURITY_GATE." ;;
+            *) echo "::error::Release security qualification: $q" ;;
+          esac
+          exit $rc
       - name: Upload security evidence and gate result
         if: always()
         continue-on-error: true
@@ -244,8 +301,14 @@ jobs:
           path: |
             security-evidence.json
             security-gate-result.json
+            security-qualification.json
             billing-assurance/
           retention-days: 7
+      - name: Enforce fail-closed qualification
+        if: steps.qualification.outcome != 'success' || steps.qualification.outputs.qualification == 'BLOCKED' || steps.qualification.outputs.qualification == ''
+        run: |
+          echo "::error::CAPT release security qualification is BLOCKED or missing (see security-qualification.json reasons)."
+          exit 1
       - name: Enforce fail-closed checklist gate
         if: steps.checklist.outcome != 'success'
         run: |
