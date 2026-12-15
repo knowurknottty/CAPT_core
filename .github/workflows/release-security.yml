@@ -107,7 +107,7 @@ jobs:
         run: python -m compileall -q capt_solo capt_runtime tests
       - name: Security invariants
         run: |
-          ! grep -R -n -E 'aws_access_key|github_token|slack_token|stripe_key|rtk_cache_lookup|classify_auth\(api_key' capt_solo capt_runtime
+          python scripts/check_security_invariants.py capt_solo capt_runtime
           python - <<'PY'
           import json
           from pathlib import Path
