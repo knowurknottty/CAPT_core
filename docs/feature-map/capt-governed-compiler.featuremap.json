@@ -1105,7 +1105,7 @@
       "id": "SRC-OPERATOR-SCOPE",
       "kind": "source",
       "stage": "OMNI",
-      "statement": "Closed-vocabulary operator scope: SDR requirements or criteria that add cloud sync, accounts, telemetry or sharing the operator never affirmed are blocked, prohibited ones refused, and an operator prohibition is checked before an operator permission; expressly delegated reversible choices (including a clause-anchored \"choose <topic> yourself\") are recorded as delegated defaults instead of blocking questions; affirmative deletion of existing/local user data is detected clause by clause and needs an operator answer naming the deletion set and trigger (retention fence).",
+      "statement": "Closed-vocabulary operator scope: SDR requirements or criteria that add cloud sync, accounts, telemetry or sharing the operator never affirmed are blocked, prohibited ones refused, and an operator prohibition is checked before an operator permission; expressly delegated reversible choices (including a clause-anchored \"choose <topic> yourself\") are recorded as delegated defaults instead of blocking questions; affirmative deletion of existing/local user data is detected clause by clause (a comma before its trigger stays with the clause) and needs an operator answer whose normalized deletion set AND trigger equal the clause's; any other wording, a missing trigger or a paraphrase fails closed as wider than the binding (retention fence; an equality witness, not entailment).",
       "epistemic": "observed",
       "sources": [],
       "origin": "repository_file",
