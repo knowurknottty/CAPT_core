@@ -47,11 +47,37 @@ jobs:
           print("components import: PASS")
           print("distribution:", md.version("capt-solo"))
           PY
+      - name: Detect anti-token-extraction deploy credential (presence only)
+        id: ate_credential
+        if: always()
+        env:
+          # Same-repository events only. GitHub already withholds secrets from
+          # fork pull requests; this guard also keeps the flag false there.
+          HAS_KEY: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.ANTI_TOKEN_EXTRACTION_DEPLOY_KEY != '' }}
+        run: |
+          if [ "$HAS_KEY" = "true" ]; then echo "available=true" >> "$GITHUB_OUTPUT"; else echo "available=false" >> "$GITHUB_OUTPUT"; fi
+          echo "anti-token-extraction deploy credential available: $HAS_KEY"
       - name: Install pinned Anti-Token-Extraction
         continue-on-error: true
         id: anti_token
+        env:
+          ATE_DEPLOY_KEY: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.ANTI_TOKEN_EXTRACTION_DEPLOY_KEY || '' }}
+          ATE_CREDENTIAL: ${{ steps.ate_credential.outputs.available }}
         run: |
-          python -m pip install git+https://github.com/knowurknottty/anti-token-extraction.git@b68adac7311b2315d992592b479e6761aa9dc856
+          set -euo pipefail
+          if [ "$ATE_CREDENTIAL" != "true" ] || [ -z "$ATE_DEPLOY_KEY" ]; then
+            echo "::warning::anti-token-extraction deploy credential unavailable in this context; leg will be DEGRADED_OPTIONAL_DEPENDENCY (CREDENTIAL_UNAVAILABLE)."
+            exit 1
+          fi
+          ate_dir="$RUNNER_TEMP/ate"
+          install -d -m 700 "$ate_dir"
+          trap 'rm -rf "$ate_dir"' EXIT
+          ( umask 077
+            printf '%s\n' "$ATE_DEPLOY_KEY" > "$ate_dir/id"
+            cp security/ci/github_known_hosts "$ate_dir/known_hosts" )
+          unset ATE_DEPLOY_KEY
+          export GIT_SSH_COMMAND="ssh -i $ate_dir/id -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ate_dir/known_hosts -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes"
+          python -m pip install --no-cache-dir "git+ssh://git@github.com/knowurknottty/anti-token-extraction.git@b68adac7311b2315d992592b479e6761aa9dc856"
       - name: Verify pinned provenance (if install succeeded)
         id: anti_token_provenance
         if: steps.anti_token.outcome == 'success'
@@ -67,7 +93,7 @@ jobs:
         id: security_gate
         if: always()
         run: |
-          if [ "${{ steps.anti_token.outcome }}" = "success" ]; then
+          if [ "${{ steps.anti_token.outcome }}" = "success" ] && [ "${{ steps.anti_token_provenance.outcome }}" = "success" ]; then
             echo "SECURITY_GATE=FULL_SECURITY_GATE" >> "$GITHUB_OUTPUT"
             echo "::notice::Security gate: FULL_SECURITY_GATE (anti-token-extraction installed and verified)"
           else
@@ -93,10 +119,12 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
           INSTALL_OUTCOME: ${{ steps.anti_token.outcome }}
           PROVENANCE_OUTCOME: ${{ steps.anti_token_provenance.outcome }}
+          CREDENTIAL_AVAILABLE: ${{ steps.ate_credential.outputs.available || 'false' }}
         run: |
           record=$(python -m capt_runtime.security_classification record \
             --leg "$LEG" --source-sha "$SOURCE_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
-            --install-outcome "$INSTALL_OUTCOME" --provenance-outcome "$PROVENANCE_OUTCOME")
+            --install-outcome "$INSTALL_OUTCOME" --provenance-outcome "$PROVENANCE_OUTCOME" \
+            --credential-available "$CREDENTIAL_AVAILABLE")
           echo "$record"
           echo "record=$record" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
@@ -223,6 +251,8 @@ jobs:
           SECRETS_JOB: ${{ needs.secrets.result }}
           BILLING_JOB: ${{ needs.billing-assurance.result }}
         run: |
+          # Never evaluate against a result left over from anywhere else.
+          rm -f security-gate-result.json security-evidence.json security-qualification.json
           args=()
           if [ "$SECRETS_JOB" = "success" ]; then
             args+=(--pass "VIBE1-02=gitleaks:full-history")
@@ -256,6 +286,7 @@ jobs:
             --profile security/profiles/capt-core.json \
             --evidence security-evidence.json \
             --source-sha "$SOURCE_SHA" \
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
             --output security-gate-result.json
       - name: Qualify release security (FULL vs DEGRADED vs BLOCKED)
         id: qualification

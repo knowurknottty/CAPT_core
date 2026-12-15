@@ -21,6 +21,35 @@ plus the control-level gate result and produces the release qualification:
 
 The qualification is fail-closed: there is no input under which a missing or
 inconsistent record yields FULL or DEGRADED.
+
+Leg outcome table (``OUTCOME_TABLE``). The workflow runs the provenance step
+only ``if: steps.anti_token.outcome == 'success'``, so of the 16
+install x provenance outcomes exactly two are legitimate:
+
+* (success, success) -> FULL      installed and pinned provenance verified
+* (failure, skipped) -> DEGRADED  install failed; provenance correctly not run
+* every other pair   -> BLOCKED   provenance failed (wrong pinned artifact),
+                                  interrupted (cancelled), never ran (skipped
+                                  install), or unreachable under the workflow
+
+The credential flag refines this. FULL also requires the leg to report that
+the deploy-key credential was available (``credentialAvailable == "true"``).
+DEGRADED is legitimate only when the credential was *not* available
+(``CREDENTIAL_UNAVAILABLE``); an install that fails while the credential was
+present is BLOCKED (``INSTALL_FAILED_WITH_CREDENTIAL``), so once the key is
+installed a broken dependency can no longer fall back to a quiet DEGRADED.
+
+A control-level PASS is only accepted from the gate result produced in this
+same run and attempt (``sourceSha``, ``runId``, ``runAttempt`` written by
+``security_gate evaluate --run-id --run-attempt``) and only when it is
+internally consistent (every row pass or not_applicable, at least one pass, no
+blocking control). A PASS copied from another attempt of the same commit, or a
+hand-written ``{"decision": "PASS"}``, is BLOCKED. Control-level PASS and
+release-level FULL stay distinct fields. The bindings (SHA, run id, run
+attempt, leg) are *contextual*: they detect stale, replayed or misrouted records
+inside the workflow. They are not signatures; anyone able to change the workflow
+or its job outputs could fabricate them. Authenticity rests on GitHub Actions
+and branch protection, not on this module.
 """
 from __future__ import annotations
 
@@ -36,11 +65,45 @@ QUAL_SCHEMA = "capt.security-qualification/1"
 FULL = "FULL_SECURITY_GATE"
 DEGRADED = "DEGRADED_OPTIONAL_DEPENDENCY"
 BLOCKED = "BLOCKED"
-LEG_CLASSES = (FULL, DEGRADED)
+LEG_CLASSES = (FULL, DEGRADED, BLOCKED)
+_CREDENTIAL = ("true", "false")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _NUM = re.compile(r"^[1-9][0-9]*$")
 _LEG = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 _STEP_OUTCOMES = ("success", "failure", "cancelled", "skipped")
+
+# (install, provenance) -> (leg classification, reason). Exhaustive over
+# _STEP_OUTCOMES x _STEP_OUTCOMES; anything not FULL/DEGRADED is BLOCKED.
+OUTCOME_TABLE: Dict[tuple, tuple] = {}
+for _i in _STEP_OUTCOMES:
+    for _p in _STEP_OUTCOMES:
+        if (_i, _p) == ("success", "success"):
+            OUTCOME_TABLE[(_i, _p)] = (FULL, "INSTALLED_AND_PROVENANCE_VERIFIED")
+        elif (_i, _p) == ("failure", "skipped"):
+            OUTCOME_TABLE[(_i, _p)] = (DEGRADED, "INSTALL_FAILED_PROVENANCE_NOT_RUN")
+        elif (_i, _p) == ("success", "failure"):
+            OUTCOME_TABLE[(_i, _p)] = (BLOCKED, "PINNED_PROVENANCE_FAILED")
+        elif "cancelled" in (_i, _p):
+            OUTCOME_TABLE[(_i, _p)] = (BLOCKED, "INTERRUPTED")
+        elif _i == "skipped":
+            OUTCOME_TABLE[(_i, _p)] = (BLOCKED, "INSTALL_NEVER_RAN")
+        else:
+            OUTCOME_TABLE[(_i, _p)] = (BLOCKED, "UNREACHABLE_UNDER_WORKFLOW")
+
+
+def classify_outcomes(install: str, provenance: str, credential_available: str) -> tuple:
+    """Return (classification, reason) for one leg's observed outcomes."""
+    cls, reason = OUTCOME_TABLE[(install, provenance)]
+    if cls == FULL and credential_available != "true":
+        return BLOCKED, "FULL_WITHOUT_CREDENTIAL"
+    if cls == DEGRADED and credential_available != "false":
+        # With the deploy credential present a failed install is an unexplained
+        # failure (bad key, revoked key, network, tampered pin), not the
+        # documented "dependency unavailable" degradation.
+        return BLOCKED, "INSTALL_FAILED_WITH_CREDENTIAL"
+    if cls == DEGRADED:
+        reason = "CREDENTIAL_UNAVAILABLE"
+    return cls, reason
 
 
 def _require(cond: bool, code: str) -> None:
@@ -56,6 +119,7 @@ def build_record(
     run_attempt: str,
     install_outcome: str,
     provenance_outcome: str,
+    credential_available: str,
 ) -> Dict[str, object]:
     """Classify one leg from its own step outcomes (never from a claimed label)."""
     _require(bool(_LEG.match(leg)), "CLASSIFICATION_LEG_INVALID")
@@ -64,11 +128,14 @@ def build_record(
     _require(bool(_NUM.match(run_attempt)), "CLASSIFICATION_RUN_ATTEMPT_INVALID")
     _require(install_outcome in _STEP_OUTCOMES, "CLASSIFICATION_INSTALL_OUTCOME_INVALID")
     _require(provenance_outcome in _STEP_OUTCOMES, "CLASSIFICATION_PROVENANCE_OUTCOME_INVALID")
-    full = install_outcome == "success" and provenance_outcome == "success"
+    _require(credential_available in _CREDENTIAL, "CLASSIFICATION_CREDENTIAL_FLAG_INVALID")
+    cls, reason = classify_outcomes(install_outcome, provenance_outcome, credential_available)
     return {
         "schema": SCHEMA,
         "leg": leg,
-        "classification": FULL if full else DEGRADED,
+        "classification": cls,
+        "reason": reason,
+        "credentialAvailable": credential_available,
         "sourceSha": source_sha,
         "runId": run_id,
         "runAttempt": run_attempt,
@@ -97,12 +164,43 @@ def _check_record(
         problems.append("CLASSIFICATION_STALE_ATTEMPT:%s" % leg)
     install = rec.get("antiTokenInstall")
     prov = rec.get("antiTokenProvenance")
-    if install not in _STEP_OUTCOMES or prov not in _STEP_OUTCOMES:
+    cred = rec.get("credentialAvailable")
+    if install not in _STEP_OUTCOMES or prov not in _STEP_OUTCOMES or cred not in _CREDENTIAL:
         problems.append("CLASSIFICATION_OUTCOME_INVALID:%s" % leg)
     else:
-        derived = FULL if (install == "success" and prov == "success") else DEGRADED
-        if cls in LEG_CLASSES and cls != derived:
+        derived, reason = classify_outcomes(install, prov, cred)
+        if cls in LEG_CLASSES and (cls != derived or rec.get("reason") != reason):
             problems.append("CLASSIFICATION_CONTRADICTS_OUTCOMES:%s" % leg)
+        elif derived == BLOCKED:
+            problems.append("CLASSIFICATION_LEG_BLOCKED:%s:%s" % (leg, reason))
+    return problems
+
+
+def _check_control_gate(gate: object, *, source_sha: str, run_id: str, run_attempt: str) -> List[str]:
+    """The control-level result must belong to this SHA, run and attempt, and a
+    PASS must be internally consistent (no blocking, failed or unverified row)."""
+    if not isinstance(gate, Mapping):
+        return ["CONTROL_GATE_NOT_OBJECT"]
+    problems: List[str] = []
+    if gate.get("sourceSha") != source_sha:
+        problems.append("CONTROL_GATE_STALE_SHA")
+    if gate.get("runId") != run_id:
+        problems.append("CONTROL_GATE_STALE_RUN")
+    if gate.get("runAttempt") != run_attempt:
+        problems.append("CONTROL_GATE_STALE_ATTEMPT")
+    if gate.get("decision") == "PASS":
+        results = gate.get("results")
+        counts = gate.get("counts") if isinstance(gate.get("counts"), Mapping) else {}
+        if not isinstance(results, list) or not results:
+            problems.append("CONTROL_GATE_PASS_WITHOUT_RESULTS")
+        else:
+            statuses = [r.get("status") if isinstance(r, Mapping) else None for r in results]
+            if any(s not in ("pass", "not_applicable") for s in statuses):
+                problems.append("CONTROL_GATE_PASS_INCONSISTENT_RESULTS")
+            if statuses.count("pass") == 0:
+                problems.append("CONTROL_GATE_PASS_WITHOUT_ANY_PASSING_CONTROL")
+        if gate.get("blockingControls") or counts.get("fail") or counts.get("not_verified"):
+            problems.append("CONTROL_GATE_PASS_WITH_BLOCKING")
     return problems
 
 
@@ -127,8 +225,7 @@ def qualify(
     control_decision = gate_result.get("decision") if isinstance(gate_result, Mapping) else None
     if control_decision != "PASS":
         reasons.append("CONTROL_GATE_NOT_PASS:%s" % control_decision)
-    if not isinstance(gate_result, Mapping) or gate_result.get("sourceSha") != source_sha:
-        reasons.append("CONTROL_GATE_STALE_SHA")
+    reasons.extend(_check_control_gate(gate_result, source_sha=source_sha, run_id=run_id, run_attempt=run_attempt))
 
     legs: Dict[str, Optional[str]] = {}
     for leg in expected:
@@ -142,6 +239,8 @@ def qualify(
             problems.append("CLASSIFICATION_LEG_MISMATCH:%s" % leg)
         reasons.extend(problems)
         legs[leg] = None if problems else str(rec["classification"])  # type: ignore[index]
+        if problems and isinstance(rec, Mapping) and rec.get("classification") in LEG_CLASSES:
+            legs[leg] = BLOCKED
     for leg in records:
         if leg not in expected:
             reasons.append("CLASSIFICATION_UNEXPECTED_LEG:%s" % leg)
@@ -184,7 +283,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m capt_runtime.security_classification")
     sub = parser.add_subparsers(dest="command", required=True)
     r = sub.add_parser("record")
-    for name in ("leg", "source-sha", "run-id", "run-attempt", "install-outcome", "provenance-outcome"):
+    for name in ("leg", "source-sha", "run-id", "run-attempt", "install-outcome", "provenance-outcome", "credential-available"):
         r.add_argument("--" + name, required=True)
     q = sub.add_parser("qualify")
     q.add_argument("--gate-result", type=Path, required=True)
@@ -204,6 +303,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             run_attempt=args.run_attempt,
             install_outcome=args.install_outcome,
             provenance_outcome=args.provenance_outcome,
+            credential_available=args.credential_available,
         )
         print(json.dumps(rec, sort_keys=True, separators=(",", ":")))
         return 0
@@ -233,7 +333,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         result["fullSecurityGate"] = False
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    if isinstance(gate, dict) and "results" in gate:
+    if isinstance(gate, dict) and "results" in gate and gate.get("sourceSha") == args.source_sha:
         # The control-level "decision" stays as evaluated; the release
         # qualification travels in the same file so no reader of the gate
         # result can see PASS without also seeing FULL vs DEGRADED vs BLOCKED.
