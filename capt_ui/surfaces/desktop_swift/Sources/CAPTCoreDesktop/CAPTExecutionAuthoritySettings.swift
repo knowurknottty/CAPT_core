@@ -52,6 +52,14 @@ public struct CAPTExecutionAuthoritySettings: Codable, Equatable, Sendable {
             ? .remoteAllowed : providerNetwork
     }
 
+    /// Remote Prompt Intelligence requires a deliberate operator opt-in AND
+    /// a network policy appropriate for the selected provider. The effective
+    /// OpenRouter transport cannot be treated as local by a stale raw field.
+    public func permitsRemotePromptCompilation(for provider: String) -> Bool {
+        remotePromptCompilationAllowed &&
+            effectiveProviderNetwork(for: provider) == .remoteAllowed
+    }
+
     public func effectiveFilesystemRoot(projectRoot: String) -> String? {
         switch filesystemScope {
         case .project:

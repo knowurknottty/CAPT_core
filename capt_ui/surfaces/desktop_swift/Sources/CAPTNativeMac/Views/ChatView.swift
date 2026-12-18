@@ -221,7 +221,7 @@ struct ChatView: View {
                     }
                 ),
                 remotePromptCompilationAvailable:
-                    store.authoritySettings.providerNetwork == .remoteAllowed,
+                    store.authoritySettings.effectiveProviderNetwork(for: store.provider) == .remoteAllowed,
                 showRemotePromptCompilationControl: store.selectedProviderRequiresRemoteNetwork,
                 enabled: store.canComposeInActiveChat,
                 skillMode: store.skillSelectionMode,

@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 from typing import Callable, Any
 from uuid import uuid4
 
@@ -44,6 +45,49 @@ def _validate_candidate(candidate: Path, source_sha: str) -> None:
     cli = candidate / "bin" / "capt"
     if not cli.is_file() or cli.is_symlink():
         raise ReleaseBlocked("CANDIDATE_CLI_MISSING")
+
+def _relocate_entrypoint_shebangs(venv: Path, original_root: Path, destination_root: Path) -> int:
+    """Repair console script interpreters when moving a virtualenv.
+
+    setuptools console entrypoints encode the absolute staging venv path. After
+    os.replace(candidate, active), that path no longer exists. Rewrite ONLY
+    Python shebangs rooted in the exact prior venv, with atomic file replacement
+    and original mode preservation. Do not touch package modules or binaries.
+    """
+    scripts = venv / "bin"
+    if scripts.is_symlink() or not scripts.is_dir():
+        raise ReleaseBlocked("VENV_BIN_DIRECTORY_INVALID")
+    from_prefix = ("#!" + str(original_root / "bin" / "python")).encode()
+    to_prefix = ("#!" + str(destination_root / "bin" / "python")).encode()
+    updated = 0
+    for script in sorted(scripts.iterdir()):
+        if script.is_symlink() or not script.is_file() or script.stat().st_size > 262_144:
+            continue
+        raw = script.read_bytes()
+        if b"\n" not in raw:
+            continue
+        line, rest = raw.split(b"\n", 1)
+        if not line.startswith(from_prefix):
+            continue
+        suffix = line[len(from_prefix):]
+        if re.fullmatch(rb"(?:3(?:\.\d+)?)?", suffix) is None:
+            continue
+        revised = to_prefix + suffix + b"\n" + rest
+        tmp = script.with_name(script.name + "." + uuid4().hex + ".reloc")
+        mode = stat.S_IMODE(script.stat().st_mode)
+        try:
+            with tmp.open("xb") as stream:
+                stream.write(revised)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(tmp, mode)
+            os.replace(tmp, script)
+            updated += 1
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+    return updated
+
 
 def switch_runtime(
     active: Path,
@@ -112,6 +156,7 @@ def switch_runtime(
             _durable_json(journal, record)
             os.replace(candidate, active)
             new_moved = True
+            _relocate_entrypoint_shebangs(active, candidate, active)
             record["phase"] = "candidate_activated"
             _durable_json(journal, record)
             proof = authenticated_postcheck()
@@ -131,6 +176,7 @@ def switch_runtime(
                     _durable_json(journal, record)
                     raise ReleaseBlocked("FAILED_RELEASE_NOT_QUIESCENT")
                 if new_moved:
+                    _relocate_entrypoint_shebangs(active, active, candidate)
                     os.replace(active, candidate)
                 if old_moved:
                     os.replace(retained, active)
@@ -216,6 +262,7 @@ def recover_interrupted_switch(
             raise ReleaseBlocked("RECOVERY_CANDIDATE_IDENTITY_MISMATCH")
         if old is not None:
             if a == expected_new and n is None:
+                _relocate_entrypoint_shebangs(active, active, candidate)
                 os.replace(active, candidate)
             elif a is not None:
                 raise ReleaseBlocked("RECOVERY_AMBIGUOUS_ACTIVE_AND_BACKUP")

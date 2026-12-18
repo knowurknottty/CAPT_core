@@ -27,6 +27,23 @@ public enum CAPTRuntimeClientError: Error, LocalizedError {
 public final class CAPTRuntimeClient: CAPTRuntimeCommanding {
     public static let maximumFrameBytes = 4 * 1024 * 1024
     public static let socketIODeadlineSeconds: TimeInterval = 8
+    // Ordinary control queries retain their short failure deadline.
+    // A durable, separately admitted PI compilation can involve multiple
+    // sequential remote stages; eight seconds is demonstrably insufficient.
+    // These longer waits remain bounded and never trigger automatic retries.
+    public static let piCommandResponseDeadlineSeconds: TimeInterval = 300
+    public static let approvedRunResponseDeadlineSeconds: TimeInterval = 900
+
+    static func responseDeadlineSeconds(forCommand operation: String) -> TimeInterval {
+        switch operation {
+        case "compile_prompt_proposal":
+            return piCommandResponseDeadlineSeconds
+        case "run_approved_hermes_inspection":
+            return approvedRunResponseDeadlineSeconds
+        default:
+            return socketIODeadlineSeconds
+        }
+    }
 
     public let socketPath: String
     public let tokenPath: String
@@ -144,7 +161,10 @@ public final class CAPTRuntimeClient: CAPTRuntimeCommanding {
             correlationID: "corr-" + UUID().uuidString.lowercased(),
             timestamp: Self.currentTimestamp()
         )
-        return try transact(["op": "command", "command": envelope])
+        return try transact(
+            ["op": "command", "command": envelope],
+            responseDeadlineSeconds: Self.responseDeadlineSeconds(forCommand: op)
+        )
     }
 
     public static func makeCommandEnvelope(
@@ -205,7 +225,10 @@ public final class CAPTRuntimeClient: CAPTRuntimeCommanding {
         return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
     }
 
-    private func transact(_ payload: [String: Any]) throws -> [String: Any] {
+    private func transact(
+        _ payload: [String: Any],
+        responseDeadlineSeconds: TimeInterval = CAPTRuntimeClient.socketIODeadlineSeconds
+    ) throws -> [String: Any] {
         lock.lock()
         defer { lock.unlock() }
         guard socketFD >= 0 else {
@@ -213,7 +236,7 @@ public final class CAPTRuntimeClient: CAPTRuntimeCommanding {
         }
         do {
             try sendUnlocked(payload: payload)
-            return try receiveUnlocked()
+            return try receiveUnlocked(timeoutSeconds: responseDeadlineSeconds)
         } catch {
             disconnectUnlocked()
             throw error
@@ -257,8 +280,10 @@ public final class CAPTRuntimeClient: CAPTRuntimeCommanding {
         }
     }
 
-    private func receiveUnlocked() throws -> [String: Any] {
-        let deadline = ProcessInfo.processInfo.systemUptime + Self.socketIODeadlineSeconds
+    private func receiveUnlocked(
+        timeoutSeconds: TimeInterval = CAPTRuntimeClient.socketIODeadlineSeconds
+    ) throws -> [String: Any] {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeoutSeconds
         let header = try Self.readExactFromSocket(fd: socketFD, count: 4, deadline: deadline)
         let length = header.withUnsafeBytes { raw -> UInt32 in
             raw.load(as: UInt32.self).bigEndian

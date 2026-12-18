@@ -20,9 +20,23 @@ class PromptRoute(tuple):
 
 def _underspecified(prompt: str) -> bool:
     words = prompt.split()
+    lower = prompt.lower()
+    # Creation requests can be substantive even when phrased conversationally.
+    # Recognize a deliverable and a creation action, rather than a vague
+    # mention of the file type or software terminology.
+    document = re.search(
+        r"\b(?:pdf|document|whitepaper|report|paper|manual|slides|presentation|deck)\b",
+        lower,
+    )
+    document_action = re.search(
+        r"\b(?:make|prepare|create|draft|write|assemble|compose|generate|build)\b"
+        r"|\bset\s+up\b|\bput\s+together\b",
+        lower,
+    )
+    if document and document_action:
+        return False
     if len(words) < 4:
         return True
-    lower = prompt.lower()
     signals = (
         "answer", "analyze", "audit", "build", "check", "code", "compare",
         "evaluate", "explain", "file", "find", "fix", "identify", "implement",
