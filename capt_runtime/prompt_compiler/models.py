@@ -94,6 +94,9 @@ class PromptStageRecord:
     model: str = ""
     endpoint_class: str = ""
     resource_usage: Optional[Mapping[str, Any]] = None
+    # FORGE/SIGMA only: digest of the pinned repository snapshot the stage
+    # observed (repository_intelligence.RepositorySnapshot). Empty otherwise.
+    evidence_digest: str = ""
 
 
 @dataclass(frozen=True)
