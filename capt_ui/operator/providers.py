@@ -86,6 +86,14 @@ class Provider:
         )
 
 
+# Prewarm sends an 8-token request to a local model. Measured 2026-12-18 on a 9B (llama.cpp,
+# M5 Max): 0.13 s warm, 0.19 s just after load, 13.9 s queued behind a running answer on a
+# --parallel 1 server. 120 s leaves about 8x headroom for that case. A 27B cold load is not
+# measured; mlx_lm.server can hold a request open indefinitely when a model fails to load,
+# so this stays bounded rather than open-ended.
+PREWARM_TIMEOUT_S = 120
+
+
 # Default provider templates (user may Add/Edit/Remove).
 DEFAULT_PROVIDERS: List[Dict[str, Any]] = [
     {"id": "openrouter", "name": "OpenRouter", "kind": "cloud",
@@ -101,7 +109,9 @@ DEFAULT_PROVIDERS: List[Dict[str, Any]] = [
      "transport": "openai_compatible", "base_url": "http://localhost:8000/v1",
      "context_limit": 32768, "capabilities": ["chat"]},
     {"id": "llamacpp", "name": "llama.cpp-server", "kind": "local",
-     "transport": "openai_compatible", "base_url": "http://localhost:8080/v1",
+     # CAPT's own llama.cpp service (~/.capt/bin/capt-llamacpp-server) listens on 18084;
+     # llama-server's upstream default (8080) is not what CAPT runs.
+     "transport": "openai_compatible", "base_url": "http://localhost:18084/v1",
      "context_limit": 8192, "capabilities": ["chat"]},
     {"id": "hermes", "name": "Hermes", "kind": "local",
      "transport": "subprocess", "base_url": "", "context_limit": 0,
@@ -318,7 +328,7 @@ class ProviderManager:
             data=body, headers=headers, method="POST",
         )
         started = time.monotonic()
-        with http_client.open_url(req, timeout=120) as response:
+        with http_client.open_url(req, timeout=PREWARM_TIMEOUT_S) as response:
             http_client.read_bounded(response)
         return {
             "status": "warm",

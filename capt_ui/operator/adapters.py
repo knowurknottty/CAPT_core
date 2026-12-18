@@ -31,6 +31,11 @@ from capt_runtime import http_client
 
 from .contract import ProviderHealth
 
+# GET /models (or /api/tags) is a user-triggered probe and must answer fast or report the
+# endpoint down. Measured 2026-12-18: local llama.cpp 0-9 ms warm, 1 ms while generating;
+# OpenRouter's public list (about 1 MB) 0.22-0.51 s. 4 s is about 8x the worst case.
+MODEL_LIST_TIMEOUT_S = 4
+
 
 class AdapterNotSupported(NotImplementedError):
     """Raised when an adapter/operation is not implemented for a transport."""
@@ -93,7 +98,7 @@ class OpenAICompatibleAdapter:
             headers["Authorization"] = "Bearer " + key
         url = provider.base_url.rstrip("/") + "/models"
         req = urllib.request.Request(url, headers=headers, method="GET")
-        with http_client.open_url(req, timeout=4) as resp:
+        with http_client.open_url(req, timeout=MODEL_LIST_TIMEOUT_S) as resp:
             data = json.loads(http_client.read_bounded(resp).decode())
         return [m.get("id", "") for m in data.get("data", []) if m.get("id")]
 
@@ -153,7 +158,7 @@ class OllamaAdapter:
         base = provider.base_url.replace("/v1", "").rstrip("/")
         url = base + "/api/tags"
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
-        with http_client.open_url(req, timeout=4) as resp:
+        with http_client.open_url(req, timeout=MODEL_LIST_TIMEOUT_S) as resp:
             data = json.loads(http_client.read_bounded(resp).decode())
         return [m.get("name", "") for m in data.get("models", []) if m.get("name")]
 
