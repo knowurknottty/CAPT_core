@@ -202,6 +202,21 @@ import selectors
 import subprocess
 
 
+# Environment variables a spawned stdio MCP server may inherit from the
+# parent process. Everything else must be declared per-server in the
+# registry `environment`. Never copy the full parent environment: a server
+# binary must not see operator credentials held in ambient variables.
+STDIO_CHILD_ENV_ALLOWLIST = frozenset({
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "PYTHONNOUSERSITE",
+})
+
+
 class MCPStdioClient:
     def __init__(
         self,
@@ -223,7 +238,11 @@ class MCPStdioClient:
         process = self._process
         if process is not None and process.poll() is None:
             return process
-        env = os.environ.copy()
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key in STDIO_CHILD_ENV_ALLOWLIST
+        }
         env.update(self.environment)
         try:
             process = subprocess.Popen(

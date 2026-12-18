@@ -5,7 +5,7 @@ transition governed state but exposed almost no way to read it back — an
 operator could command a mission or a checkpoint and then not inspect it, and
 confirming a checkpoint persisted meant opening the ledger file directly.
 
-Two properties are asserted throughout:
+Three properties are asserted throughout:
 
 1. The stored ``state`` is reported VERBATIM. A projection may derive extra
    fields but may never rewrite or launder state.
@@ -13,6 +13,13 @@ Two properties are asserted throughout:
    reads ``approved`` because CAPT never drives the ``expired`` transition
    (``HumanApprovalAggregate.mark_expired`` has no caller), so the projection
    reports the stored state and adds ``derivedStale`` beside it.
+3. ``awaitingDecision``/``awaitingConsumption`` are ACTIONABILITY flags, not
+   pending-queue counts: true only when the window is PROVEN open
+   (``expired is False``). An expired row is stale, not awaiting; a row whose
+   expiry is unknown (no/unparseable ``expiresAt``) is neither actionable nor
+   stale, and stays visible in the full listing (``actionableOnly`` excludes
+   it, never hides it). (BM-C003 approved semantics, 2026-11-27; Syn BLOCK
+   MERGE fix 3cd4c565.)
 """
 
 from __future__ import annotations
@@ -235,7 +242,9 @@ def test_approved_then_window_passed_reads_approved_but_is_derived_stale():
         # derived against the current clock
         assert entry["expired"] is True
         assert entry["derivedStale"] is True
-        assert entry["awaitingConsumption"] is True
+        # Approved BM-C003 semantics (2026-11-27): an expired row is stale,
+        # not awaiting — actionability requires the window PROVEN open.
+        assert entry["awaitingConsumption"] is False
         assert body["derivedStale"] == 1
         assert "NOT state" in body["note"]
     finally:
@@ -266,7 +275,9 @@ def test_lazy_expiry_refuses_to_approve_a_past_due_request():
         # never `expired` — still `requested`, and past due
         assert entry["state"] == "requested"
         assert entry["expired"] is True
-        assert entry["awaitingDecision"] is True
+        # Approved BM-C003 semantics: past due means stale, not awaiting.
+        assert entry["awaitingDecision"] is False
+        assert entry["derivedStale"] is True
     finally:
         store.close()
 
@@ -298,12 +309,15 @@ def test_future_dated_approval_is_not_stale_and_filters_work():
         # r-past2 is still `requested` (never decided) and past due
         pending = by_id["r-past2"]
         assert pending["state"] == "requested"
-        assert pending["awaitingDecision"] is True
+        assert pending["awaitingDecision"] is False
         assert pending["expired"] is True
+        assert pending["derivedStale"] is True
 
         # awaiting-decision and awaiting-consumption are distinguished
-        assert body["awaitingDecision"] == 1
+        # (only the proven-unexpired approved row counts as awaiting).
+        assert body["awaitingDecision"] == 0
         assert body["awaitingConsumption"] == 1
+        assert body["derivedStale"] == 1
         assert body["countsByStoredState"] == {"requested": 1, "approved": 1}
 
         # filters
@@ -339,6 +353,58 @@ def test_malformed_expiry_cannot_be_stored_and_is_never_read_as_expired():
     assert derived["expiryUnparseable"] is True
     assert RuntimeQueryService._derive_expiry(None)["expired"] is None
     assert RuntimeQueryService._derive_expiry(None)["expiresInSeconds"] is None
+
+
+def test_unknown_expiry_rows_are_neither_actionable_nor_stale_but_stay_visible():
+    """Pins the Syn BLOCK MERGE fix (3cd4c565).
+
+    A legacy/hand-edited row with no (or unparseable) ``expiresAt`` has
+    UNKNOWN expiry: it must not read as awaiting anything (actionability
+    requires the window PROVEN open, ``expired is False``), must not read
+    as stale (staleness requires the window PROVEN passed), and must stay
+    visible in the full listing — ``actionableOnly`` excludes it, never
+    hides it. The write-time contract refuses malformed ``expiresAt``, so
+    such a row can only arrive from legacy/hand-edited state; it is tested
+    directly over a fake store holding exactly that shape (same pattern as
+    the BM-C003 applied verify).
+    """
+    rows = [
+        {"state": "requested", "requestId": "u-nodate-0"},
+        {"state": "requested", "requestId": "u-nodate-1"},
+        {"state": "approved", "expiresAt": "not-a-date", "requestId": "u-bad-0"},
+        {"state": "consumed", "requestId": "u-nodate-c0"},
+    ]
+
+    class FakeStore:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def all_aggregates(self):
+            return [(f"human_approval-{i}", "human_approval", 1)
+                    for i in range(len(self._rows))]
+
+        def load_state(self, stream_id):
+            return dict(self._rows[int(stream_id.rsplit("-", 1)[1])])
+
+    svc = RuntimeQueryService(FakeStore(rows))
+    body = svc.approvals({})
+    assert body["count"] == 4
+    assert body["awaitingDecision"] == 0
+    assert body["awaitingConsumption"] == 0
+    assert body["derivedStale"] == 0
+    for entry in body["approvals"]:
+        assert entry["expired"] is None
+        assert entry["expiresInSeconds"] is None
+        assert entry["awaitingDecision"] is False
+        assert entry["awaitingConsumption"] is False
+        assert entry["derivedStale"] is False
+    bad = [e for e in body["approvals"] if e["requestId"] == "u-bad-0"][0]
+    assert bad.get("expiryUnparseable") is True
+
+    # Visible in the full listing, excluded from the actionable queue.
+    actionable = svc.approvals({"actionableOnly": True})
+    assert actionable["count"] == 0
+    assert body["count"] == 4
 
 
 # --------------------------------------------------------------------------

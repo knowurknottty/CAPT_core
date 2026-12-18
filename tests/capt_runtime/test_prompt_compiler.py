@@ -34,6 +34,22 @@ def test_auto_routes_substantive_work_through_omni_then_meta():
     assert "substantive" in route.rationale.lower()
 
 
+def test_document_requests_are_actionable_without_dev_mode():
+    requests = (
+        "Hey sweetheart, do me a favor and set up a PDF for Jenn describing "
+        "CAPT architecture, different governance methods, and how the system works.",
+        "Make a PDF for Jenn.",
+        "Prepare a document about memory and governance.",
+    )
+    for prompt in requests:
+        route = route_stages(_request(original_prompt=prompt, mode="normal"))
+        assert route.stage_chain == (PromptStageName.OMNI, PromptStageName.META)
+        route_with_dev = route_stages(_request(
+            original_prompt=prompt, mode="software-development"
+        ))
+        assert route_with_dev.stage_chain == (PromptStageName.OMNI, PromptStageName.META)
+
+
 def test_auto_runs_prompt_intelligence_for_list_and_match_research_request():
     seen = []
 

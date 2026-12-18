@@ -98,6 +98,7 @@ from capt_runtime.authored_skills import (
     parse_authored_skill_request, prepare_approved_runtime_skill_context, summarize_skill_context,
 )
 from capt_runtime.managed_skills import default_managed_skill_root, verify_managed_skill_pack
+from capt_runtime.timestamps import datetime_to_nanos, parse_rfc3339_nanos
 from desktop.prompt_compiler_provider import build_prompt_compiler
 from desktop.operator_control import OperatorControlStore
 
@@ -850,15 +851,20 @@ class RuntimeQueryService:
         """
         if not expires_at:
             return {"expiresAt": None, "expired": None, "expiresInSeconds": None}
-        try:
-            when = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
-        except ValueError:
+        when_ns = parse_rfc3339_nanos(expires_at)
+        if when_ns is None:
             return {"expiresAt": expires_at, "expired": None,
                     "expiresInSeconds": None, "expiryUnparseable": True}
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=timezone.utc)
-        delta = int((when - datetime.now(timezone.utc)).total_seconds())
-        return {"expiresAt": expires_at, "expired": delta <= 0,
+        # Compare the RAW delta first: int() truncation turns a future
+        # expiry <1s (0 < delta < 1) into 0, and 0 <= 0 reads as expired.
+        # expiresInSeconds stays int-truncated for display; the boolean
+        # is decided by the untruncated delta. The delta is computed
+        # from nanosecond-exact integers, so a sub-microsecond future
+        # deadline does not read as expired (the authority orders at
+        # the same precision; see capt_runtime.timestamps).
+        raw_delta = (when_ns - datetime_to_nanos(datetime.now(timezone.utc))) / 1e9
+        delta = int(raw_delta)
+        return {"expiresAt": expires_at, "expired": raw_delta <= 0,
                 "expiresInSeconds": delta}
 
     def bots(self, request: Dict[str, Any]) -> Dict[str, Any]:
@@ -924,8 +930,14 @@ class RuntimeQueryService:
             if mission_id and agg.get("missionId") != mission_id:
                 continue
             expiration = self._derive_expiry(agg.get("expiresAt"))
-            awaiting_decision = state == "requested"
-            awaiting_consumption = state == "approved"
+            # Tri-state: True (window passed) / False (window open) /
+            # None (unknown: no or unparseable expiresAt). NEVER collapse
+            # None to False: unknown expiry is NOT actionable, and must
+            # stay visible in the full listing (actionableOnly excludes
+            # it, never hides it).
+            expired = expiration["expired"]
+            awaiting_decision = state == "requested" and expired is False
+            awaiting_consumption = state == "approved" and expired is False
             entries.append({
                 "requestId": agg.get("requestId"),
                 "missionId": agg.get("missionId"),
@@ -946,8 +958,9 @@ class RuntimeQueryService:
                 **expiration,
                 "awaitingDecision": awaiting_decision,        # derived
                 "awaitingConsumption": awaiting_consumption,  # derived
-                # Stale: the runtime still says approved but the window passed.
-                "derivedStale": bool(awaiting_consumption and expiration["expired"]),
+                # Stale: the window passed (proven), whatever the stored
+                # state says. Unknown expiry is NOT stale: unproven.
+                "derivedStale": expired is True and state in ("requested", "approved"),
             })
             if actionable_only and not (awaiting_decision or awaiting_consumption):
                 entries.pop()

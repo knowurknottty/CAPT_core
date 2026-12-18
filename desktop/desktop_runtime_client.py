@@ -13,6 +13,8 @@ acceptance harness and by the Tk GUI view.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
+from capt_runtime.timestamps import datetime_to_nanos, parse_rfc3339_nanos
 import socket
 import time
 import uuid
@@ -249,16 +251,86 @@ def _extract_evidence(mission_events: List[Dict[str, Any]]) -> List[Dict[str, An
 # M1 projections (governed operator actions read models)
 # --------------------------------------------------------------------------
 
+def _derive_approval_expiry(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Derive the expiry view of one approval row, tri-state.
+
+    Mirrors RuntimeService._derive_expiry: ``expired`` is True only when
+    the window is PROVEN past, False only when PROVEN still open, and None
+    when the expiry is unknown (no expiresAt, or unparseable). Unknown is
+    never collapsed to False — a missing timestamp must not read as
+    "still awaiting". The raw (untruncated) delta decides the boolean, so
+    a future expiry <1s does not read as expired. Deltas are
+    nanosecond-exact integers (see ``capt_runtime.timestamps``), so a
+    sub-microsecond future deadline does not read as expired.
+    """
+    expires_at = state.get("expiresAt")
+    if not expires_at:
+        return {"expiresAt": None, "expired": None, "expiresInSeconds": None}
+    when_ns = parse_rfc3339_nanos(expires_at)
+    if when_ns is None:
+        return {"expiresAt": expires_at, "expired": None,
+                "expiresInSeconds": None, "expiryUnparseable": True}
+    # Nanosecond-exact delta (see _derive_expiry): a sub-microsecond
+    # future deadline does not read as expired.
+    raw_delta = (when_ns - datetime_to_nanos(datetime.now(timezone.utc))) / 1e9
+    return {"expiresAt": expires_at, "expired": raw_delta <= 0,
+            "expiresInSeconds": int(raw_delta)}
+
+
+def _annotate_approval(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy one approval row and add the derived actionability fields.
+
+    Stored fields are preserved verbatim; the derivation adds ``expired``
+    (tri-state), ``expiresInSeconds``, ``awaitingDecision``,
+    ``awaitingConsumption``, ``derivedStale``, and ``actionable``.
+    Actionable requires PROVEN unexpired (``expired is False``) on a
+    requested/approved row; derivedStale requires PROVEN expired on a
+    requested/approved row. Unknown-expiry rows are not actionable, not
+    stale, and stay visible in the full listing.
+    """
+    out = dict(state)
+    expiry = _derive_approval_expiry(state)
+    out.update(expiry)
+    expired = expiry["expired"]
+    stored = state.get("state")
+    out["awaitingDecision"] = stored == "requested" and expired is False
+    out["awaitingConsumption"] = stored == "approved" and expired is False
+    out["derivedStale"] = expired is True and stored in ("requested", "approved")
+    out["actionable"] = bool(out["awaitingDecision"] or out["awaitingConsumption"])
+    return out
+
+
 def project_approval_queue(client: RuntimeClient) -> List[Dict[str, Any]]:
-    """Return all HumanApprovalRequest states from authoritative runtime data."""
+    """Return the annotated approval listing from authoritative runtime data.
+
+    The queue is the FULL annotated listing (history preserved): every
+    human_approval row is returned with its derived fields, EXCEPT rows
+    that are expired-awaiting (derivedStale) — those are stale, not
+    pending, and are excluded from the operator's queue. Actionability is
+    a derived flag on each row, not a membership filter: terminal rows
+    (consumed/denied) and unknown-expiry rows stay visible but read
+    ``actionable`` False. Use project_actionable_approvals() for the
+    actionable subset only.
+    """
     out = []
     for agg in client.list_aggregates():
         if agg["kind"] != "human_approval":
             continue
         st = client.get_state(agg["streamId"])
-        if st:
-            out.append(st)
+        if not st:
+            continue
+        annotated = _annotate_approval(st)
+        if annotated["derivedStale"]:
+            continue
+        out.append(annotated)
     return out
+
+
+def project_actionable_approvals(client: RuntimeClient) -> List[Dict[str, Any]]:
+    """Return only the actionable approvals: requested/approved rows whose
+    window is PROVEN still open (expired is False). Unknown-expiry and
+    terminal rows are never actionable."""
+    return [a for a in project_approval_queue(client) if a.get("actionable")]
 
 
 def project_cancellation_state(client: RuntimeClient, target_id: str, kind: str) -> Optional[Dict[str, Any]]:

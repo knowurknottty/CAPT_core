@@ -364,8 +364,8 @@ final class CAPTOperatorStore: ObservableObject {
         let intelligence = promptIntelligence
         let selectedDevelopmentMode = developmentMode
         let selectedReasoningEffort = reasoningEffort
-        let remoteCompilationAuthorized = authoritySettings.remotePromptCompilationAllowed &&
-            authoritySettings.providerNetwork == .remoteAllowed
+        let remoteCompilationAuthorized =
+            authoritySettings.permitsRemotePromptCompilation(for: selectedProvider)
 
         // Each submitted PI request has its own authenticated actor and socket.
         // Abandoning one wait must not queue every future chat behind it.

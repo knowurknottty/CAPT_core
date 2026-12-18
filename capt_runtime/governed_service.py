@@ -16,7 +16,7 @@ from .aggregates.cognitive_candidate import CognitiveCandidateAggregate
 from .aggregates.cohort_state import CohortAggregate
 from .aggregates.council_state import CouncilAggregate
 from .aggregates.delegate_assignment import DelegateAssignmentAggregate
-from .aggregates.human_approval import HumanApprovalAggregate
+from .aggregates.human_approval import HumanApprovalAggregate, approval_expired
 from .aggregates.lab_board import LabBoardAggregate
 from .aggregates.mission_task import MissionAggregate, TaskAggregate
 from .aggregates.skill_candidate import SkillCandidateAggregate
@@ -86,7 +86,7 @@ class GovernedRuntimeService(RuntimeService):
             raise AuthorityViolation("CLOUDFLARE_RESOURCE_ADOPTION_TASK_MISMATCH")
         if current.get("resource") != proposal.resource_uri():
             raise AuthorityViolation("CLOUDFLARE_RESOURCE_ADOPTION_RESOURCE_MISMATCH")
-        if now > str(current.get("expiresAt") or ""):
+        if approval_expired(now, current.get("expiresAt")):
             raise AuthorityViolation("CLOUDFLARE_RESOURCE_ADOPTION_APPROVAL_EXPIRED")
         if current.get("remainingUses") != 1:
             raise AuthorityViolation("CLOUDFLARE_RESOURCE_ADOPTION_ONE_USE_REQUIRED")

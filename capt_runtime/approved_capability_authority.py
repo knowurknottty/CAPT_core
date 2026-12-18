@@ -13,6 +13,7 @@ from typing import Any
 
 from . import commands, contracts
 from .aggregates import CapabilityAggregate, HumanApprovalAggregate
+from .aggregates.human_approval import approval_expired
 from .errors import AuthorityViolation
 
 
@@ -57,7 +58,7 @@ def issue_approved_capability_authority(
         raise AuthorityViolation("APPROVED_CAPABILITY_REQUEST_NOT_APPROVED")
     if approval.get("state") == "consumed" and approval.get("consumedBy") != use_id:
         raise AuthorityViolation("APPROVED_CAPABILITY_REQUEST_ALREADY_CONSUMED")
-    if issued_at > str(approval.get("expiresAt") or ""):
+    if approval_expired(issued_at, approval.get("expiresAt")):
         raise AuthorityViolation("APPROVED_CAPABILITY_REQUEST_EXPIRED")
 
     operations = list(approval.get("operations") or [])
