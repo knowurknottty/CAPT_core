@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -118,3 +119,32 @@ def test_recursive_symlink_follow_flags_refuse(tmp_path, argv):
 def test_jq_import_or_library_paths_require_separate_exec_authority(tmp_path, argv):
     with pytest.raises(ReadOnlyRefused, match="unbounded-ambient-file-read"):
         TerminalInspectToolAdapter().execute(_request(tmp_path, argv))
+
+
+def test_root_owned_chain_accepts_os_files_and_refuses_user_files(tmp_path):
+    from capt_runtime.tools.adapters import terminal_inspect as ti
+    assert ti._root_owned_chain(Path("/bin/sh").resolve(strict=True))
+    if os.geteuid() == 0:
+        pytest.skip("root owns every file it creates")
+    planted = tmp_path / "cat"
+    planted.write_text("#!/bin/sh\necho planted\n", encoding="utf-8")
+    planted.chmod(0o755)
+    assert not ti._root_owned_chain(planted)
+
+
+def test_symlinked_system_binary_must_resolve_to_os_owned_file(tmp_path, monkeypatch):
+    from capt_runtime.tools.adapters import terminal_inspect as ti
+    if os.geteuid() == 0:
+        pytest.skip("root owns every file it creates")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    planted = tmp_path / "elsewhere" / "cat"
+    planted.parent.mkdir()
+    planted.write_text("#!/bin/sh\necho planted\n", encoding="utf-8")
+    planted.chmod(0o755)
+    (fake_bin / "cat").symlink_to(planted)
+    monkeypatch.setattr(ti, "_SAFE_BIN_DIRS", (str(fake_bin),))
+    with pytest.raises(ReadOnlyRefused, match="system-executable-unavailable"):
+        ti._system_executable("cat")
+    (fake_bin / "sh").symlink_to(Path("/bin/sh").resolve(strict=True))
+    assert ti._system_executable("sh") == str(fake_bin / "sh")

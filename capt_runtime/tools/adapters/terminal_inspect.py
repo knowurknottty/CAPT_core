@@ -36,8 +36,29 @@ _MAX_CAPTURE = 512 * 1024
 _MAX_TIMEOUT_MS = 30000
 
 
+def _root_owned_chain(path: Path) -> bool:
+    """True only if ``path`` and every parent are root-owned and not writable
+    by group or others, so no unprivileged account could have placed or
+    swapped the file. ``path`` must already be canonical (symlinks resolved).
+    """
+    try:
+        for part in (path, *path.parents):
+            meta = os.lstat(part)
+            if meta.st_uid != 0 or meta.st_mode & 0o022:
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def _system_executable(name: str) -> str:
-    """Do not execute a caller-installed same-name executable from PATH."""
+    """Do not execute a caller-installed same-name executable from PATH.
+
+    The entry must sit in a system bin directory. Its canonical target must
+    either stay inside those directories or be an OS-owned file: some
+    distributions (for example Ubuntu 26.04 with Rust coreutils) ship
+    ``/usr/bin/cat`` as a symlink into a root-owned tree elsewhere.
+    """
     if "/" in name or name in {".", ".."}:
         raise ReadOnlyRefused("READONLY_REFUSED:untrusted-executable")
     for directory in _SAFE_BIN_DIRS:
@@ -46,6 +67,8 @@ def _system_executable(name: str) -> str:
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 canonical = candidate.resolve(strict=True)
                 if any(canonical.is_relative_to(Path(root)) for root in _SAFE_BIN_DIRS):
+                    return str(candidate)
+                if _root_owned_chain(canonical):
                     return str(candidate)
         except OSError:
             pass
