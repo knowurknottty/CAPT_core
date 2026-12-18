@@ -127,7 +127,12 @@ class Operator:
         )
         dash.status.head_sequence = st.get("identity", {}).get("headSequence", 0) or 0
         dash.status.integrity = st.get("identity", {}).get("integrity", "")
-        dash.status.approvals_pending = len(dash.approvals)
+        # Pending = ACTIONABLE approvals only (BM-C014 coupled fix): the
+        # listing (dash.approvals) keeps the full history, but the count
+        # must not include terminal/expired/unknown rows.
+        dash.status.approvals_pending = sum(
+            1 for a in dash.approvals if getattr(a, "actionable", False) is True
+        )
         dash.evidence = EvidenceView(verification=dash.verification)
         return dash
 
@@ -464,6 +469,8 @@ def _to_approval(a: Dict[str, Any]) -> ApproxRequest:
         risk=a.get("riskClassification", ""),
         state=a.get("state", ""),
         policy_reason=a.get("policyReason", ""),
+        actionable=a.get("actionable", False),
+        expired=a.get("expired"),
     )
 
 
