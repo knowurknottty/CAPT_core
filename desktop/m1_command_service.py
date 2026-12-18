@@ -62,6 +62,9 @@ _VALID_OPS = (
     "submit_approved_media",
     "poll_media_job",
     "fetch_media_artifact",
+    "request_standup_grant",
+    "reserve_standup_turn",
+    "finalize_standup_turn",
     "register_bot",
     "operator_chat_new",
     "operator_execution_config_set",
@@ -334,6 +337,22 @@ class RuntimeCommandService:
                         transport=http, credential_resolver=resolver)
                 return self._receipt(cmd, status="accepted", classification="accepted",
                     result=result, stream_id="driverrun-" + result["driverRunId"])
+            if op in ("request_standup_grant", "reserve_standup_turn",
+                      "finalize_standup_turn"):
+                from capt_runtime.standup_grant import (
+                    finalize_standup_turn, request_standup_grant, reserve_standup_turn,
+                )
+                if op == "request_standup_grant":
+                    result = request_standup_grant(self.svc, cmd["payload"], meta)
+                    stream = "human_approval-" + result["requestId"]
+                elif op == "reserve_standup_turn":
+                    result = reserve_standup_turn(self.svc, cmd["payload"], meta)
+                    stream = "capability-" + result["grantId"]
+                else:
+                    result = finalize_standup_turn(self.svc, cmd["payload"], meta)
+                    stream = "capability-" + result["grantId"]
+                return self._receipt(cmd, status="accepted", classification="accepted",
+                    result=result, stream_id=stream)
             if op == "operator_chat_new":
                 payload = cmd["payload"]
                 result = self._control().new_chat(
