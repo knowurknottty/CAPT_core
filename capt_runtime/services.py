@@ -1147,6 +1147,40 @@ class RuntimeService(object):
             metadata,
         )
 
+    def reconcile_reservation(
+        self, grant_id: str, reconciliation: Dict[str, Any], metadata: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Human-only: close one unresolved reservation on a recorded finding.
+
+        The recorded actor is the authenticated command actor, never a
+        caller-supplied name, so the ledger shows who made the finding.
+        """
+        require("CommandMetadata", metadata)
+        require_authority("reconcile_reservation", metadata["actor"]["kind"])
+        if reconciliation.get("reconciledBy") != metadata["actor"]:
+            raise AuthorityViolation("RECONCILIATION_ACTOR_MISMATCH")
+        require("CapabilityReservationReconciliation", reconciliation)
+        if self.store.find_idempotent(metadata["idempotencyKey"]) is not None:
+            return self._commit([], metadata)
+
+        stream = CapabilityAggregate.stream_id(grant_id)
+        expected = self.store.aggregate_version(stream)
+        state = CapabilityAggregate.reconcile(self.store.require_state(stream), reconciliation)
+
+        event = commands.envelope(
+            event_id=metadata["commandId"] + "-ev1",
+            stream_id=stream,
+            event_type="CapabilityReservationReconciled",
+            payload={"eventType": "CapabilityReservationReconciled",
+                     "reconciliation": reconciliation},
+            metadata=metadata,
+            occurred_at=metadata["issuedAt"],
+        )
+        return self._commit(
+            [AppendRequest(stream, CapabilityAggregate.KIND, expected, event, state)],
+            metadata,
+        )
+
     def revoke(
         self, grant_id: str, revocation: Dict[str, Any], metadata: Dict[str, Any]
     ) -> Dict[str, Any]:

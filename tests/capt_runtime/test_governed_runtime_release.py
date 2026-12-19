@@ -207,3 +207,166 @@ def test_failed_postcheck_rolls_back_and_proves_previous_runtime(state):
     assert out["restored"]["sourceSha"] == OLD
     assert (state / "runtime-venv/CAPT_SOURCE_HEAD").read_text().strip() == OLD
     assert (state / "runtime-releases/cand/CAPT_SOURCE_HEAD").read_text().strip() == NEW
+
+
+# -- releases that carry unresolved reservations over under a human plan ------
+
+IDS = ["res-a", "res-b", "res-c"]
+EV = "sha256:" + "e" * 64
+
+
+class ReconClient(FakeClient):
+    def command(self, op, payload, key):
+        ops = self.ops
+        if op == "reconcile_reservation":
+            ops.calls.append(op)
+            ops.recon_keys.append(key)
+            if payload["reservationId"] in ops.refuse:
+                return {"status": "rejected", "detail": "reservation moved"}
+            ops.unresolved.discard(payload["reservationId"])
+            return {"status": "accepted", "result": {}}
+        if op == "checkpoint_runtime":
+            ops.calls.append(op)
+            rec = ({"kind": "clean"} if not ops.unresolved else
+                   {"kind": "awaiting_reconciliation", "openReservationIds": sorted(ops.unresolved)})
+            return {"status": "accepted", "result": {
+                "checkpointId": "cp-%d" % ops.calls.count(op), "ledgerPosition": {"globalSequence": 5},
+                "ledgerDigest": DIGEST, "recoveryState": rec}}
+        return super().command(op, payload, key)
+
+    def _query(self, req):
+        kind = "clean" if not self.ops.unresolved else "awaiting_reconciliation"
+        return {"result": {"checkpoints": [{"integrityVerified": True, "recoveryState": kind,
+                                            "openReservations": sorted(self.ops.unresolved),
+                                            "globalSequence": 5}]}}
+
+
+class ReconOps(FakeOps):
+    def __init__(self, state, *, extra_blockers=(), refuse=(), **kw):
+        super().__init__(state, **kw)
+        self.unresolved = set(IDS)
+        self.extra_blockers = list(extra_blockers)
+        self.refuse = set(refuse)
+        self.recon_keys = []
+
+    def client(self):
+        if not self.is_up:
+            raise ControllerError("NOT_RUNNING")
+        return ReconClient(self), {"integrity": "ok", "headSequence": 5, "ledgerChainDigest": DIGEST}
+
+    def readiness(self, sha):
+        blockers = self.extra_blockers + (
+            ["CHECKPOINT_RECOVERY_NOT_CLEAN", "UNRESOLVED_RESERVATIONS"] if self.unresolved else [])
+        return {"eligibleForQuiescence": not blockers, "blockers": blockers,
+                "checkpointId": "cp-1", "headSequence": 5,
+                "unresolvedReservationIds": sorted(self.unresolved)}
+
+
+def recon_plan(ids=IDS):
+    return {"reservations": [{"grantId": "g-" + i, "reservationId": i,
+                              "priorState": "awaiting_reconciliation",
+                              "disposition": "no_external_effect",
+                              "reason": "Reviewed by Capt.", "evidenceDigest": EV} for i in ids]}
+
+
+def test_plan_covering_exactly_releases_then_reconciles(state):
+    ops = ReconOps(state)
+    out = MOD["release"](state, state / "runtime-releases/cand", NEW, ops=ops,
+                         log=lambda s: None, reconcile_plan=recon_plan())
+    assert out["status"] == "released", out
+    assert ops.calls == ["checkpoint_runtime", "shutdown"] + ["reconcile_reservation"] * 3 + [
+        "checkpoint_runtime"]
+    assert ops.started_from == [NEW]
+    assert out["reconciliation"]["applied"] == 3 and out["reconciliation"]["clean"]
+    # Keys come from the plan, so a rerun replays instead of acting twice.
+    assert len(set(ops.recon_keys)) == 3 and all(k.startswith("release-recon-" + NEW[:12]) for k in ops.recon_keys)
+
+
+@pytest.mark.parametrize("ids", [IDS[:2], IDS + ["res-z"]])
+def test_plan_that_does_not_match_stops_nothing(state, ids):
+    ops = ReconOps(state)
+    out = MOD["release"](state, state / "runtime-releases/cand", NEW, ops=ops,
+                         log=lambda s: None, reconcile_plan=recon_plan(ids))
+    assert out["status"] == "blocked" and out["reason"] in (
+        "RECONCILIATION_PLAN_MISMATCH", "CHECKPOINT_RECOVERY_NOT_CLEAN"), out
+    assert "shutdown" not in ops.calls and ops.is_up
+    assert (state / "runtime-venv/CAPT_SOURCE_HEAD").read_text().strip() == OLD
+
+
+def test_plan_does_not_answer_other_blockers(state):
+    ops = ReconOps(state, extra_blockers=["ACTIVE_EXECUTION"])
+    out = MOD["release"](state, state / "runtime-releases/cand", NEW, ops=ops,
+                         log=lambda s: None, reconcile_plan=recon_plan())
+    assert out["status"] == "blocked" and out["reason"] == "NOT_ELIGIBLE_FOR_QUIESCENCE"
+    assert "ACTIVE_EXECUTION" in out["detail"] and "shutdown" not in ops.calls
+
+
+def test_no_plan_still_blocks_on_unresolved(state):
+    ops = ReconOps(state)
+    out = MOD["release"](state, state / "runtime-releases/cand", NEW, ops=ops, log=lambda s: None)
+    assert out["status"] == "blocked" and out["reason"] == "CHECKPOINT_RECOVERY_NOT_CLEAN"
+    assert "shutdown" not in ops.calls
+
+
+def test_failed_postcheck_rolls_back_before_any_reconcile(state):
+    ops = ReconOps(state, stale_process=True)
+    out = MOD["release"](state, state / "runtime-releases/cand", NEW, ops=ops,
+                         log=lambda s: None, reconcile_plan=recon_plan())
+    assert out["status"] == "rolled_back"
+    assert "reconcile_reservation" not in ops.calls and ops.unresolved == set(IDS)
+    assert (state / "runtime-venv/CAPT_SOURCE_HEAD").read_text().strip() == OLD
+
+
+def test_refused_finding_reports_incomplete_without_rollback(state):
+    ops = ReconOps(state, refuse={"res-b"})
+    out = MOD["release"](state, state / "runtime-releases/cand", NEW, ops=ops,
+                         log=lambda s: None, reconcile_plan=recon_plan())
+    assert out["status"] == "released_reconcile_incomplete"
+    rec = out["reconciliation"]
+    assert rec["applied"] == 2 and rec["refused"][0]["reservationId"] == "res-b" and not rec["clean"]
+    assert (state / "runtime-venv/CAPT_SOURCE_HEAD").read_text().strip() == NEW
+
+
+def test_gate_accepts_awaiting_state_only_when_plan_matches():
+    cp = {"checkpointId": "cp-1", "ledgerPosition": {"globalSequence": 5}, "ledgerDigest": DIGEST,
+          "recoveryState": {"kind": "awaiting_reconciliation", "openReservationIds": IDS}}
+    ident = {"headSequence": 5, "ledgerChainDigest": DIGEST}
+    ready = {"eligibleForQuiescence": False, "checkpointId": "cp-1", "headSequence": 5,
+             "blockers": ["CHECKPOINT_RECOVERY_NOT_CLEAN", "UNRESOLVED_RESERVATIONS"],
+             "unresolvedReservationIds": IDS}
+    good = {"headSequence": 5, "pinnedDigest": DIGEST}
+    assert MOD["assert_gate"](cp, ident, ready, good, frozenset(IDS))["checkpointHeadSequence"] == 5
+    with pytest.raises(ControllerError, match="CHECKPOINT_RECOVERY_NOT_CLEAN"):
+        MOD["assert_gate"](cp, ident, ready, good)
+    with pytest.raises(ControllerError, match="CHECKPOINT_RECOVERY_NOT_CLEAN"):
+        MOD["assert_gate"](cp, ident, ready, good, frozenset(IDS[:2]))
+    with pytest.raises(ControllerError, match="CHECKPOINT_RECOVERY_NOT_CLEAN"):
+        MOD["assert_gate"]({**cp, "recoveryState": {"kind": "degraded"}}, ident, ready, good,
+                           frozenset(IDS))
+
+
+@pytest.mark.parametrize("mutate,code", [
+    (lambda p: p["reservations"].append(dict(p["reservations"][0])), "duplicate"),
+    (lambda p: p["reservations"][0].update(disposition="retry"), "res-a"),
+    (lambda p: p["reservations"][0].update(priorState="finalized"), "res-a"),
+    (lambda p: p["reservations"][0].update(evidenceDigest="nope"), "res-a"),
+    (lambda p: p["reservations"][0].update(extra=1), "entry fields"),
+    (lambda p: p.update(reservations=[]), "reservations list missing"),
+])
+def test_plan_file_is_validated(tmp_path, mutate, code):
+    import json
+    p = recon_plan()
+    mutate(p)
+    f = tmp_path / "plan.json"
+    f.write_text(json.dumps(p))
+    with pytest.raises(ControllerError, match="RECONCILIATION_PLAN_INVALID") as err:
+        MOD["load_reconcile_plan"](f)
+    assert code in str(err.value)
+
+
+def test_plan_file_digest_is_recorded(tmp_path):
+    import json
+    f = tmp_path / "plan.json"
+    f.write_text(json.dumps(recon_plan()))
+    plan = MOD["load_reconcile_plan"](f)
+    assert plan["planDigest"] == "sha256:" + hashlib.sha256(f.read_bytes()).hexdigest()

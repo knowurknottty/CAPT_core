@@ -176,6 +176,8 @@ def _apply(state: ReplayState, envelope: Dict[str, Any]) -> None:
         )
     elif event_type == "CapabilityUseFinalized":
         nxt = CapabilityAggregate.finalize(existing(), payload["consumption"])
+    elif event_type == "CapabilityReservationReconciled":
+        nxt = CapabilityAggregate.reconcile(existing(), payload["reconciliation"])
     elif event_type in ("CapabilityGrantRevoked", "CapabilityLeaseRevoked"):
         nxt = CapabilityAggregate.revoke(existing(), payload["revocation"])
     elif event_type == "DriverRunCreated":

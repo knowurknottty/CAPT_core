@@ -21,6 +21,7 @@
         "CapabilityLeaseActivated",
         "CapabilityUseReserved",
         "CapabilityUseFinalized",
+        "CapabilityReservationReconciled",
         "CapabilityGrantRevoked",
         "CapabilityLeaseRevoked",
         "DriverRunCreated",
@@ -332,6 +333,24 @@
             },
             "consumption": {
               "$ref": "capability.schema.json#/$defs/CapabilityConsumptionRecord"
+            }
+          }
+        },
+        {
+          "title": "CapabilityReservationReconciledPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "reconciliation"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "CapabilityReservationReconciled"
+            },
+            "reconciliation": {
+              "$ref": "capability.schema.json#/$defs/CapabilityReservationReconciliation"
             }
           }
         },
