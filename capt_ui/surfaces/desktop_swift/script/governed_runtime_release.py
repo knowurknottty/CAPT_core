@@ -21,6 +21,17 @@ upgrades ``<state>/runtime-venv`` to a candidate staged by
   matching the wheel's RECORD hashes.
 * On any failure the switch module rolls the directories back, and this
   controller restarts the previous runtime and verifies it the same way.
+* ``--reconcile-plan`` is the one, narrow exception to "eligible for
+  quiescence": when the only blockers are reservations that need a human
+  finding, and the plan names exactly those reservations (checked against
+  the authenticated readiness witness and the checkpoint), the release goes
+  ahead. Right after the new runtime passes its postcheck, each finding is
+  applied through the human-only ``reconcile_reservation`` command and a
+  fresh checkpoint must come back clean. The plan grants nothing: the
+  RuntimeService applies each finding under the human operator's token and
+  refuses any reservation that moved since it was reviewed. A failure before
+  the first finding rolls back as usual; once findings are written, no
+  switch back is offered and the result says what is still unresolved.
 
 It never edits the ledger, rotates credentials, kills a process by signal or
 touches anything outside the state directory. Run it with the CANDIDATE's
@@ -143,13 +154,34 @@ def stopped_ledger_head(ledger: Path, pinned_seq: int) -> Dict[str, Any]:
     return {"headSequence": head, "pinnedDigest": row[0] if row else None}
 
 
+# The only readiness blockers a human reconciliation plan can answer.
+PLAN_COVERED_BLOCKERS = frozenset({"UNRESOLVED_RESERVATIONS", "CHECKPOINT_RECOVERY_NOT_CLEAN"})
+
+
 def assert_gate(checkpoint: Dict[str, Any], identity_after: Dict[str, Any],
-                readiness: Dict[str, Any], stopped: Dict[str, Any]) -> Dict[str, Any]:
-    """Combine the authenticated facts into the switch's preflight gate."""
+                readiness: Dict[str, Any], stopped: Dict[str, Any],
+                plan_ids: Optional[frozenset] = None) -> Dict[str, Any]:
+    """Combine the authenticated facts into the switch's preflight gate.
+
+    With a reconciliation plan, an awaiting_reconciliation checkpoint passes
+    only when the plan names exactly its open reservations, and the only
+    readiness blockers are the ones those reservations cause.
+    """
     rec = checkpoint.get("recoveryState") or {}
     kind = rec.get("kind") if isinstance(rec, dict) else rec
     if kind != "clean":
-        raise ControllerError("CHECKPOINT_RECOVERY_NOT_CLEAN", str(kind))
+        open_ids = rec.get("openReservationIds") if isinstance(rec, dict) else None
+        if not (plan_ids and kind == "awaiting_reconciliation"
+                and isinstance(open_ids, list) and frozenset(open_ids) == plan_ids
+                and len(open_ids) == len(plan_ids)):
+            raise ControllerError("CHECKPOINT_RECOVERY_NOT_CLEAN", str(kind))
+    blockers = list(readiness.get("blockers") or [])
+    if plan_ids:
+        if frozenset(readiness.get("unresolvedReservationIds") or []) != plan_ids:
+            raise ControllerError("RECONCILIATION_PLAN_MISMATCH",
+                                  "plan does not name exactly the unresolved reservations")
+        blockers = [b for b in blockers if b not in PLAN_COVERED_BLOCKERS]
+        readiness = dict(readiness, blockers=blockers, eligibleForQuiescence=not blockers)
     seq = (checkpoint.get("ledgerPosition") or {}).get("globalSequence")
     digest = checkpoint.get("ledgerDigest")
     if not isinstance(seq, int) or seq < 1 or not str(digest or "").startswith("sha256:"):
@@ -311,7 +343,7 @@ class RuntimeOps:
 # --------------------------------------------------------------------------
 
 def postcheck_for(ops: RuntimeOps, venv: Path, expected_sha: str, seq: int, digest: str,
-                  not_before: float) -> Dict[str, Any]:
+                  not_before: float, plan_ids: Optional[frozenset] = None) -> Dict[str, Any]:
     if not ops.running():
         ops.start(venv)
     pid = ops.pid()
@@ -325,7 +357,10 @@ def postcheck_for(ops: RuntimeOps, venv: Path, expected_sha: str, seq: int, dige
         newest = client._query({"op": "checkpoints"})["result"]["checkpoints"][0]
     finally:
         client.disconnect()
-    if newest.get("integrityVerified") is not True or newest.get("recoveryState") != "clean":
+    carried = (plan_ids and newest.get("recoveryState") == "awaiting_reconciliation"
+               and frozenset(newest.get("openReservations") or []) == plan_ids)
+    if newest.get("integrityVerified") is not True or not (
+            newest.get("recoveryState") == "clean" or carried):
         raise ControllerError("POSTCHECK_CHECKPOINT_NOT_CLEAN")
     if newest.get("globalSequence", seq) < seq:
         raise ControllerError("POSTCHECK_CHECKPOINT_REGRESSED")
@@ -342,9 +377,73 @@ def postcheck_for(ops: RuntimeOps, venv: Path, expected_sha: str, seq: int, dige
     }
 
 
+RECON_DISPOSITIONS = ("no_external_effect", "not_executed", "effect_accepted")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def load_reconcile_plan(path: Path) -> Dict[str, Any]:
+    """A human's findings, one per unresolved reservation. Data, not authority:
+    the runtime applies each one only for the human operator's token."""
+    raw = Path(path).read_text(encoding="utf-8")
+    plan = json.loads(raw)
+    entries = plan.get("reservations") if isinstance(plan, dict) else None
+    if not isinstance(entries, list) or not entries or len(entries) > 4096:
+        raise ControllerError("RECONCILIATION_PLAN_INVALID", "reservations list missing")
+    seen = set()
+    for e in entries:
+        if not isinstance(e, dict) or set(e) != {"grantId", "reservationId", "priorState",
+                                                  "disposition", "reason", "evidenceDigest"}:
+            raise ControllerError("RECONCILIATION_PLAN_INVALID", "entry fields")
+        if (not isinstance(e["grantId"], str) or not e["grantId"]
+                or not isinstance(e["reservationId"], str) or not e["reservationId"]
+                or e["priorState"] not in ("open", "awaiting_reconciliation")
+                or e["disposition"] not in RECON_DISPOSITIONS
+                or not isinstance(e["reason"], str) or not e["reason"].strip()
+                or len(e["reason"]) > 2048
+                or not DIGEST_RE.fullmatch(str(e["evidenceDigest"]))):
+            raise ControllerError("RECONCILIATION_PLAN_INVALID", e.get("reservationId", "?"))
+        if e["reservationId"] in seen:
+            raise ControllerError("RECONCILIATION_PLAN_INVALID", "duplicate " + e["reservationId"])
+        seen.add(e["reservationId"])
+    plan["planDigest"] = "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return plan
+
+
+def apply_reconcile_plan(ops: RuntimeOps, plan: Dict[str, Any], tag: str,
+                         log: Callable[[str], None]) -> Dict[str, Any]:
+    """Apply each finding through the human-only reconcile_reservation command,
+    then checkpoint. Keys are derived from the plan, so a rerun replays rather
+    than acting twice. Nothing here is retried or rolled back."""
+    applied, refused = 0, []
+    client, _ = ops.client()
+    try:
+        for e in plan["reservations"]:
+            key = "release-recon-" + tag + "-" + hashlib.sha256(
+                e["reservationId"].encode("utf-8")).hexdigest()[:24]
+            receipt = client.command("reconcile_reservation", dict(e), key)
+            if receipt.get("status") in ("accepted", "idempotent"):
+                applied += 1
+            else:
+                refused.append({"reservationId": e["reservationId"],
+                                "error": str(receipt.get("detail") or receipt.get("error"))[:200]})
+        log("reconciled %d of %d reservations" % (applied, len(plan["reservations"])))
+        cp = client.command("checkpoint_runtime", {}, "release-recon-cp-" + tag)
+    finally:
+        client.disconnect()
+    checkpoint = cp.get("result") or {}
+    rec = checkpoint.get("recoveryState") or {}
+    kind = rec.get("kind") if isinstance(rec, dict) else rec
+    return {"applied": applied, "refused": refused, "planDigest": plan.get("planDigest"),
+            "checkpointId": checkpoint.get("checkpointId"), "recoveryState": kind,
+            "clean": cp.get("status") == "accepted" and kind == "clean" and not refused}
+
+
 def release(state_dir: Path, candidate: Path, expected_sha: str, *,
             env: Optional[Dict[str, str]] = None, log: Callable[[str], None] = print,
-            ops: Optional[RuntimeOps] = None) -> Dict[str, Any]:
+            ops: Optional[RuntimeOps] = None,
+            reconcile_plan: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    plan_ids = (frozenset(e["reservationId"] for e in reconcile_plan["reservations"])
+                if reconcile_plan else None)
     state_dir = state_dir.resolve(strict=True)
     active = state_dir / "runtime-venv"
     backup_root = state_dir / "runtime-backups"
@@ -385,7 +484,8 @@ def release(state_dir: Path, candidate: Path, expected_sha: str, *,
             % (checkpoint.get("checkpointId"), seq, readiness.get("blockers")))
         # Fail before the stop when anything already disqualifies the release.
         assert_gate(checkpoint, identity_after, readiness,
-                    {"headSequence": seq, "pinnedDigest": checkpoint.get("ledgerDigest")})
+                    {"headSequence": seq, "pinnedDigest": checkpoint.get("ledgerDigest")},
+                    plan_ids)
         old_pid = ops.pid()
         client, _ = ops.client()
         try:
@@ -397,7 +497,7 @@ def release(state_dir: Path, candidate: Path, expected_sha: str, *,
         stopped_by_us["value"] = True
         ops.wait_stopped(old_pid)
         stopped = stopped_ledger_head(ops.ledger, seq)
-        gate = assert_gate(checkpoint, identity_after, readiness, stopped)
+        gate = assert_gate(checkpoint, identity_after, readiness, stopped, plan_ids)
         pinned.update(gate)
         log("runtime stopped at sequence %s" % stopped["headSequence"])
         return {"authenticatedRuntimeService": True, "quiescent": True,
@@ -409,7 +509,7 @@ def release(state_dir: Path, candidate: Path, expected_sha: str, *,
     def postcheck() -> Dict[str, Any]:
         activated_at["t"] = time.time()
         proof = postcheck_for(ops, active, expected_sha, pinned["checkpointHeadSequence"],
-                              pinned["checkpointChainDigest"], activated_at["t"])
+                              pinned["checkpointChainDigest"], activated_at["t"], plan_ids)
         pinned["proof"] = proof
         return proof
 
@@ -446,7 +546,7 @@ def release(state_dir: Path, candidate: Path, expected_sha: str, *,
                 elif pinned:
                     restored = postcheck_for(ops, active, previous_sha,
                                              pinned["checkpointHeadSequence"],
-                                             pinned["checkpointChainDigest"], started)
+                                             pinned["checkpointChainDigest"], started, plan_ids)
                     log("previous runtime %s is serving again" % previous_sha[:12])
                 else:
                     if not ops.running():
@@ -461,13 +561,22 @@ def release(state_dir: Path, candidate: Path, expected_sha: str, *,
         return {"status": status,
                 "reason": code, "detail": str(exc)[:400], "previousSourceSha": previous_sha,
                 "restored": restored}
-    return {"status": "released", "sourceSha": expected_sha, "previousSourceSha": previous_sha,
-            "retainedPrevious": str(retained), "proof": pinned.get("proof"),
-            "checkpointHeadSequence": pinned.get("checkpointHeadSequence"),
-            "seconds": round(time.time() - started, 1)}
+    out = {"status": "released", "sourceSha": expected_sha, "previousSourceSha": previous_sha,
+           "retainedPrevious": str(retained), "proof": pinned.get("proof"),
+           "checkpointHeadSequence": pinned.get("checkpointHeadSequence")}
+    if reconcile_plan:
+        # Past this point the switch back is not offered: the close records are
+        # written by the new runtime.
+        recon = apply_reconcile_plan(ops, reconcile_plan, expected_sha[:12], log)
+        out["reconciliation"] = recon
+        if not recon["clean"]:
+            out["status"] = "released_reconcile_incomplete"
+    out["seconds"] = round(time.time() - started, 1)
+    return out
 
 
-def plan(state_dir: Path, candidate: Path, expected_sha: str) -> Dict[str, Any]:
+def plan(state_dir: Path, candidate: Path, expected_sha: str,
+         reconcile_plan: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Read-only: everything the release would check before it stops anything."""
     state_dir = state_dir.resolve(strict=True)
     active = state_dir / "runtime-venv"
@@ -480,9 +589,20 @@ def plan(state_dir: Path, candidate: Path, expected_sha: str) -> Dict[str, Any]:
     }
     if out["running"]:
         out["readiness"] = ops.readiness(expected_sha)
+    eligible = bool(out.get("readiness", {}).get("eligibleForQuiescence"))
+    if reconcile_plan and out["running"]:
+        r = out["readiness"]
+        ids = frozenset(e["reservationId"] for e in reconcile_plan["reservations"])
+        unresolved = frozenset(r.get("unresolvedReservationIds") or [])
+        rest = [b for b in r.get("blockers") or [] if b not in PLAN_COVERED_BLOCKERS]
+        out["reconcilePlan"] = {"planDigest": reconcile_plan.get("planDigest"),
+                                "entries": len(ids), "coversExactly": ids == unresolved,
+                                "missing": sorted(unresolved - ids)[:20],
+                                "extra": sorted(ids - unresolved)[:20],
+                                "otherBlockers": rest}
+        eligible = ids == unresolved and not rest
     out["ok"] = (out["candidateSourceSha"] == expected_sha
-                 and out["activeSourceSha"] != expected_sha and out["running"]
-                 and bool(out.get("readiness", {}).get("eligibleForQuiescence")))
+                 and out["activeSourceSha"] != expected_sha and out["running"] and eligible)
     return out
 
 
@@ -531,22 +651,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--state-dir", default=os.environ.get("CAPT_STATE_DIR", str(Path.home() / ".capt")))
     ap.add_argument("--candidate", required=True)
     ap.add_argument("--source-sha", required=True)
+    ap.add_argument("--reconcile-plan", help="JSON findings that close exactly the unresolved reservations")
     args = ap.parse_args(argv)
     state, cand = Path(args.state_dir), Path(args.candidate)
     try:
+        recon = load_reconcile_plan(Path(args.reconcile_plan)) if args.reconcile_plan else None
         if args.mode == "plan":
-            out = plan(state, cand, args.source_sha)
+            out = plan(state, cand, args.source_sha, recon)
             print(json.dumps(out, indent=1, sort_keys=True, default=str))
             return 0 if out["ok"] else 3
         if args.mode == "isolated-proof":
             out = isolated_proof(state, cand, args.source_sha)
         else:
-            out = release(state, cand, args.source_sha)
+            out = release(state, cand, args.source_sha, reconcile_plan=recon)
     except ControllerError as exc:
         print(json.dumps({"status": "blocked", "reason": exc.code, "detail": str(exc)[:400]}))
         return 3
     print(json.dumps(out, indent=1, sort_keys=True, default=str))
-    return {"released": 0, "blocked": 3, "rolled_back": 4}.get(out["status"], 5)
+    return {"released": 0, "blocked": 3, "rolled_back": 4,
+            "released_reconcile_incomplete": 6}.get(out["status"], 5)
 
 
 if __name__ == "__main__":

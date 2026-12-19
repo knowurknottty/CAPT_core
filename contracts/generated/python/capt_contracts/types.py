@@ -4,7 +4,7 @@
 # regenerate:     python3 contracts/tools/generate.py
 # drift check:    python3 contracts/tools/check_drift.py
 # schema version: 1.0.0
-# source digest:  sha256:dfdbacd16120e6283ca9354d6240bcf4c9fc334713f09355f5b847dc1531f21b
+# source digest:  sha256:a5ad1c4c74b65188944bfbed63394c5b9459ada5f3d5eed8bfec79eb65393d31
 #
 # The JSON Schema source is normative (ADR-0101). Edits made here are
 # erased on the next generation and will fail the CI drift check.
@@ -322,6 +322,21 @@ class CapabilityReservation(object):
 
 
 @dataclass(frozen=True)
+class CapabilityReservationReconciliation(object):
+    """Human-only closure of an open or awaiting_reconciliation reservation. Terminal: the reservation can never be finalized or retried afterwards."""
+
+    disposition: ReconciliationDisposition
+    evidenceDigest: Digest
+    priorState: str
+    reason: str
+    reconciledAt: Timestamp
+    reconciledBy: ActorRef
+    reconciliationId: Identifier
+    reservationId: Identifier
+    schemaVersion: SchemaVersion
+
+
+@dataclass(frozen=True)
 class CapabilityRevocation(object):
     """Revocation is terminal and irreversible. Re-authorization requires a new grant with a new PolicyDecision."""
 
@@ -411,6 +426,14 @@ class NoneScope(object):
     kind: Literal["none"]
 
 
+class ReconciliationDisposition(str, Enum):
+    """A human's recorded finding about an unresolved reservation. None of them permits a retry of the original operation (invariant 12, ADR-0108)."""
+
+    NO_EXTERNAL_EFFECT = "no_external_effect"
+    NOT_EXECUTED = "not_executed"
+    EFFECT_ACCEPTED = "effect_accepted"
+
+
 @dataclass(frozen=True)
 class RepositoryScope(object):
     """RepositoryScope"""
@@ -426,6 +449,7 @@ class ReservationState(str, Enum):
     OPEN = "open"
     FINALIZED = "finalized"
     AWAITING_RECONCILIATION = "awaiting_reconciliation"
+    RECONCILED = "reconciled"
 
 
 @dataclass(frozen=True)
@@ -1810,6 +1834,14 @@ class CapabilityLeaseRevokedPayload(object):
 
 
 @dataclass(frozen=True)
+class CapabilityReservationReconciledPayload(object):
+    """CapabilityReservationReconciledPayload"""
+
+    eventType: Literal["CapabilityReservationReconciled"]
+    reconciliation: CapabilityReservationReconciliation
+
+
+@dataclass(frozen=True)
 class CapabilityUseFinalizedPayload(object):
     """CapabilityUseFinalizedPayload"""
 
@@ -2333,7 +2365,7 @@ class ToolExecutionTerminatedPayload(object):
 
 
 # discriminated on 'eventType'
-EventPayload = Union[MissionCreatedPayload, PolicyEvaluatedPayload, MissionStateChangedPayload, CheckpointCreatedPayload, MissionResumedPayload, TaskCreatedPayload, TaskTransitionedPayload, TaskResultSubmittedPayload, CapabilityGrantedPayload, CapabilityLeaseActivatedPayload, CapabilityUseReservedPayload, CapabilityUseFinalizedPayload, CapabilityGrantRevokedPayload, CapabilityLeaseRevokedPayload, DriverRunCreatedPayload, DriverRunStateChangedPayload, DriverRunDispatchBoundaryRecordedPayload, ClaimCreatedPayload, EvidenceRecordedPayload, ClaimVerifiedPayload, ClaimGuardDecidedPayload, HumanApprovalRequestedPayload, HumanApprovalDecidedPayload, HumanApprovalRevokedPayload, HumanApprovalConsumedPayload, HumanApprovalConsumedForCapabilityPayload, ArtifactPromotionPreparedPayload, ArtifactPromotionAuthorizedPayload, ArtifactPromotionAdoptedPayload, ArtifactPromotionDiscardedPayload, CohortCreatedPayload, CohortSnapshotPersistedPayload, CohortSteeredPayload, CouncilAdmittedPayload, CouncilAnalysisRecordedPayload, ReplayForkCreatedPayload, ToolExecutionPreparedPayload, ToolExecutionAdmittedPayload, ToolExecutionDispatchingPayload, ToolExecutionEffectObservedPayload, ToolExecutionSettlingPayload, ToolExecutionTerminatedPayload, PromptProposalCreatedPayload, PromptProposalRevisedPayload, PromptProposalCancelledPayload, BotRegisteredPayload, CognitiveCandidateProposedPayload, CognitiveCandidateDecidedPayload, SkillCandidateCreatedPayload, SkillCandidateTransitionedPayload, LabBoardItemCreatedPayload, LabBoardItemTransitionedPayload, DelegateAssignedPayload, DelegateAssignmentTransitionedPayload, CloudflareResourceAdoptionApprovalConsumedPayload, CloudflareResourceBindingCreatedPayload, SandboxLeaseReservedPayload, SandboxLeaseTransitionedPayload, MeetingLedgerBoundPayload, MeetingConvenedPayload, MeetingJoinedPayload, MeetingContributionRecordedPayload, MeetingEndedPayload]
+EventPayload = Union[MissionCreatedPayload, PolicyEvaluatedPayload, MissionStateChangedPayload, CheckpointCreatedPayload, MissionResumedPayload, TaskCreatedPayload, TaskTransitionedPayload, TaskResultSubmittedPayload, CapabilityGrantedPayload, CapabilityLeaseActivatedPayload, CapabilityUseReservedPayload, CapabilityUseFinalizedPayload, CapabilityReservationReconciledPayload, CapabilityGrantRevokedPayload, CapabilityLeaseRevokedPayload, DriverRunCreatedPayload, DriverRunStateChangedPayload, DriverRunDispatchBoundaryRecordedPayload, ClaimCreatedPayload, EvidenceRecordedPayload, ClaimVerifiedPayload, ClaimGuardDecidedPayload, HumanApprovalRequestedPayload, HumanApprovalDecidedPayload, HumanApprovalRevokedPayload, HumanApprovalConsumedPayload, HumanApprovalConsumedForCapabilityPayload, ArtifactPromotionPreparedPayload, ArtifactPromotionAuthorizedPayload, ArtifactPromotionAdoptedPayload, ArtifactPromotionDiscardedPayload, CohortCreatedPayload, CohortSnapshotPersistedPayload, CohortSteeredPayload, CouncilAdmittedPayload, CouncilAnalysisRecordedPayload, ReplayForkCreatedPayload, ToolExecutionPreparedPayload, ToolExecutionAdmittedPayload, ToolExecutionDispatchingPayload, ToolExecutionEffectObservedPayload, ToolExecutionSettlingPayload, ToolExecutionTerminatedPayload, PromptProposalCreatedPayload, PromptProposalRevisedPayload, PromptProposalCancelledPayload, BotRegisteredPayload, CognitiveCandidateProposedPayload, CognitiveCandidateDecidedPayload, SkillCandidateCreatedPayload, SkillCandidateTransitionedPayload, LabBoardItemCreatedPayload, LabBoardItemTransitionedPayload, DelegateAssignedPayload, DelegateAssignmentTransitionedPayload, CloudflareResourceAdoptionApprovalConsumedPayload, CloudflareResourceBindingCreatedPayload, SandboxLeaseReservedPayload, SandboxLeaseTransitionedPayload, MeetingLedgerBoundPayload, MeetingConvenedPayload, MeetingJoinedPayload, MeetingContributionRecordedPayload, MeetingEndedPayload]
 
 
 class EventType(str, Enum):
@@ -2351,6 +2383,7 @@ class EventType(str, Enum):
     CAPABILITYLEASEACTIVATED = "CapabilityLeaseActivated"
     CAPABILITYUSERESERVED = "CapabilityUseReserved"
     CAPABILITYUSEFINALIZED = "CapabilityUseFinalized"
+    CAPABILITYRESERVATIONRECONCILED = "CapabilityReservationReconciled"
     CAPABILITYGRANTREVOKED = "CapabilityGrantRevoked"
     CAPABILITYLEASEREVOKED = "CapabilityLeaseRevoked"
     DRIVERRUNCREATED = "DriverRunCreated"

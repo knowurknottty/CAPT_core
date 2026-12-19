@@ -4,7 +4,7 @@
 // regenerate:     python3 contracts/tools/generate.py
 // drift check:    python3 contracts/tools/check_drift.py
 // schema version: 1.0.0
-// source digest:  sha256:dfdbacd16120e6283ca9354d6240bcf4c9fc334713f09355f5b847dc1531f21b
+// source digest:  sha256:a5ad1c4c74b65188944bfbed63394c5b9459ada5f3d5eed8bfec79eb65393d31
 //
 // The JSON Schema source is normative (ADR-0101). Edits made here are
 // erased on the next generation and will fail the CI drift check.
@@ -279,6 +279,19 @@ export interface CapabilityReservation {
   readonly state: ReservationState;
 }
 
+/** Human-only closure of an open or awaiting_reconciliation reservation. Terminal: the reservation can never be finalized or retried afterwards. */
+export interface CapabilityReservationReconciliation {
+  readonly disposition: ReconciliationDisposition;
+  readonly evidenceDigest: Digest;
+  readonly priorState: string;
+  readonly reason: string;
+  readonly reconciledAt: Timestamp;
+  readonly reconciledBy: ActorRef;
+  readonly reconciliationId: Identifier;
+  readonly reservationId: Identifier;
+  readonly schemaVersion: SchemaVersion;
+}
+
 /** Revocation is terminal and irreversible. Re-authorization requires a new grant with a new PolicyDecision. */
 export interface CapabilityRevocation {
   readonly reason: string;
@@ -346,6 +359,14 @@ export interface NoneScope {
   readonly kind: "none";
 }
 
+/** A human's recorded finding about an unresolved reservation. None of them permits a retry of the original operation (invariant 12, ADR-0108). */
+export type ReconciliationDisposition = "no_external_effect" | "not_executed" | "effect_accepted";
+export const ReconciliationDispositionValues = [
+  "no_external_effect",
+  "not_executed",
+  "effect_accepted",
+] as const;
+
 /** RepositoryScope */
 export interface RepositoryScope {
   readonly kind: "repository";
@@ -365,11 +386,12 @@ export interface RequiresDryRunCondition {
 }
 
 /** ReservationState */
-export type ReservationState = "open" | "finalized" | "awaiting_reconciliation";
+export type ReservationState = "open" | "finalized" | "awaiting_reconciliation" | "reconciled";
 export const ReservationStateValues = [
   "open",
   "finalized",
   "awaiting_reconciliation",
+  "reconciled",
 ] as const;
 
 /** Discriminated union. Ledger Finding C: an unconstrained object here would allow scope forgery. */
@@ -1571,6 +1593,12 @@ export interface CapabilityLeaseRevokedPayload {
   readonly revocation: CapabilityRevocation;
 }
 
+/** CapabilityReservationReconciledPayload */
+export interface CapabilityReservationReconciledPayload {
+  readonly eventType: "CapabilityReservationReconciled";
+  readonly reconciliation: CapabilityReservationReconciliation;
+}
+
 /** CapabilityUseFinalizedPayload */
 export interface CapabilityUseFinalizedPayload {
   readonly consumption: CapabilityConsumptionRecord;
@@ -1742,6 +1770,7 @@ export type EventPayload =
   | CapabilityLeaseActivatedPayload
   | CapabilityUseReservedPayload
   | CapabilityUseFinalizedPayload
+  | CapabilityReservationReconciledPayload
   | CapabilityGrantRevokedPayload
   | CapabilityLeaseRevokedPayload
   | DriverRunCreatedPayload
@@ -1795,7 +1824,7 @@ export type EventPayload =
   | MeetingEndedPayload;
 
 /** Closed set of authoritative event types. A driver-supplied name is not a member and is rejected by the store (ADR-0110). */
-export type EventType = "MissionCreated" | "PolicyEvaluated" | "MissionStateChanged" | "CheckpointCreated" | "MissionResumed" | "TaskCreated" | "TaskTransitioned" | "TaskResultSubmitted" | "CapabilityGranted" | "CapabilityLeaseActivated" | "CapabilityUseReserved" | "CapabilityUseFinalized" | "CapabilityGrantRevoked" | "CapabilityLeaseRevoked" | "DriverRunCreated" | "DriverRunStateChanged" | "DriverRunDispatchBoundaryRecorded" | "ClaimCreated" | "EvidenceRecorded" | "ClaimVerified" | "ClaimGuardDecided" | "HumanApprovalRequested" | "HumanApprovalDecided" | "HumanApprovalRevoked" | "HumanApprovalConsumed" | "HumanApprovalConsumedForCapability" | "PromptProposalCreated" | "PromptProposalRevised" | "PromptProposalCancelled" | "ArtifactPromotionPrepared" | "ArtifactPromotionAuthorized" | "ArtifactPromotionAdopted" | "ArtifactPromotionDiscarded" | "CohortCreated" | "CohortSnapshotPersisted" | "CohortSteered" | "CouncilAdmitted" | "CouncilAnalysisRecorded" | "ReplayForkCreated" | "ToolExecutionPrepared" | "ToolExecutionAdmitted" | "ToolExecutionDispatching" | "ToolExecutionEffectObserved" | "ToolExecutionSettling" | "ToolExecutionTerminated" | "BotRegistered" | "CognitiveCandidateProposed" | "CognitiveCandidateDecided" | "SkillCandidateCreated" | "SkillCandidateTransitioned" | "LabBoardItemCreated" | "LabBoardItemTransitioned" | "DelegateAssigned" | "DelegateAssignmentTransitioned" | "CloudflareResourceAdoptionApprovalConsumed" | "CloudflareResourceBindingCreated" | "SandboxLeaseReserved" | "SandboxLeaseTransitioned" | "MeetingLedgerBound" | "MeetingConvened" | "MeetingJoined" | "MeetingContributionRecorded" | "MeetingEnded";
+export type EventType = "MissionCreated" | "PolicyEvaluated" | "MissionStateChanged" | "CheckpointCreated" | "MissionResumed" | "TaskCreated" | "TaskTransitioned" | "TaskResultSubmitted" | "CapabilityGranted" | "CapabilityLeaseActivated" | "CapabilityUseReserved" | "CapabilityUseFinalized" | "CapabilityReservationReconciled" | "CapabilityGrantRevoked" | "CapabilityLeaseRevoked" | "DriverRunCreated" | "DriverRunStateChanged" | "DriverRunDispatchBoundaryRecorded" | "ClaimCreated" | "EvidenceRecorded" | "ClaimVerified" | "ClaimGuardDecided" | "HumanApprovalRequested" | "HumanApprovalDecided" | "HumanApprovalRevoked" | "HumanApprovalConsumed" | "HumanApprovalConsumedForCapability" | "PromptProposalCreated" | "PromptProposalRevised" | "PromptProposalCancelled" | "ArtifactPromotionPrepared" | "ArtifactPromotionAuthorized" | "ArtifactPromotionAdopted" | "ArtifactPromotionDiscarded" | "CohortCreated" | "CohortSnapshotPersisted" | "CohortSteered" | "CouncilAdmitted" | "CouncilAnalysisRecorded" | "ReplayForkCreated" | "ToolExecutionPrepared" | "ToolExecutionAdmitted" | "ToolExecutionDispatching" | "ToolExecutionEffectObserved" | "ToolExecutionSettling" | "ToolExecutionTerminated" | "BotRegistered" | "CognitiveCandidateProposed" | "CognitiveCandidateDecided" | "SkillCandidateCreated" | "SkillCandidateTransitioned" | "LabBoardItemCreated" | "LabBoardItemTransitioned" | "DelegateAssigned" | "DelegateAssignmentTransitioned" | "CloudflareResourceAdoptionApprovalConsumed" | "CloudflareResourceBindingCreated" | "SandboxLeaseReserved" | "SandboxLeaseTransitioned" | "MeetingLedgerBound" | "MeetingConvened" | "MeetingJoined" | "MeetingContributionRecorded" | "MeetingEnded";
 export const EventTypeValues = [
   "MissionCreated",
   "PolicyEvaluated",
@@ -1809,6 +1838,7 @@ export const EventTypeValues = [
   "CapabilityLeaseActivated",
   "CapabilityUseReserved",
   "CapabilityUseFinalized",
+  "CapabilityReservationReconciled",
   "CapabilityGrantRevoked",
   "CapabilityLeaseRevoked",
   "DriverRunCreated",

@@ -328,6 +328,44 @@ class CapabilityAggregate(object):
 
         return nxt
 
+    # -- human reconciliation ---------------------------------------------
+
+    @staticmethod
+    def reconcile(state: Dict[str, Any], reconciliation: Dict[str, Any]) -> Dict[str, Any]:
+        """Close an unresolved reservation on a human's recorded finding.
+
+        Only `open` or `awaiting_reconciliation` reservations can be reconciled,
+        and only from the state the human saw (priorState), so a reservation
+        that moved since the finding was made is refused rather than overwritten.
+        Terminal: a reconciled reservation can never be finalized, reconciled
+        again or retried. Use accounting is unchanged: an indeterminate use
+        stays counted, and an open reservation never counted one.
+        """
+        reservation_id = reconciliation["reservationId"]
+        found = None
+        for existing in state["reservations"]:
+            if existing["reservationId"] == reservation_id:
+                found = existing
+                break
+        if found is None:
+            raise CapabilityDenied("no reservation %s" % reservation_id)
+        if found["state"] not in ("open", "awaiting_reconciliation"):
+            raise CapabilityDenied(
+                "reservation %s is %s; only unresolved reservations can be reconciled"
+                % (reservation_id, found["state"])
+            )
+        if found["state"] != reconciliation["priorState"]:
+            raise CapabilityDenied(
+                "reservation %s is %s, not %s as reviewed; review it again"
+                % (reservation_id, found["state"], reconciliation["priorState"])
+            )
+        nxt = dict(state)
+        nxt["reservations"] = [
+            dict(r, state="reconciled") if r["reservationId"] == reservation_id else r
+            for r in state["reservations"]
+        ]
+        return nxt
+
     # -- revocation --------------------------------------------------------
 
     @staticmethod

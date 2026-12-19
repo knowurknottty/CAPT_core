@@ -29,6 +29,9 @@ _PERMITTED: Dict[str, FrozenSet[str]] = {
     "activate_lease": frozenset({GOVERNANCE}),
     "reserve_use": frozenset({EXECUTION}),
     "finalize_use": frozenset({EXECUTION}),
+    # Closing an unresolved reservation records a finding about the outside
+    # world that no automated actor can make (invariant 12).
+    "reconcile_reservation": frozenset({HUMAN}),
     "prepare_tool_execution": frozenset({EXECUTION, SYSTEM}),
     "transition_tool_execution": frozenset({EXECUTION, SYSTEM}),
     "reserve_sandbox_lease": frozenset({EXECUTION, SYSTEM}),

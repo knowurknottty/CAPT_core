@@ -209,7 +209,7 @@
     "ReservationState": {
       "title": "ReservationState",
       "type": "string",
-      "enum": ["open", "finalized", "awaiting_reconciliation"]
+      "enum": ["open", "finalized", "awaiting_reconciliation", "reconciled"]
     },
     "ConsumptionOutcome": {
       "title": "ConsumptionOutcome",
@@ -230,6 +230,30 @@
         "outcome": { "$ref": "capability.schema.json#/$defs/ConsumptionOutcome" },
         "sideEffectIdentity": { "type": ["string", "null"], "maxLength": 1024 },
         "finalizedAt": { "$ref": "common.schema.json#/$defs/Timestamp" }
+      }
+    },
+    "ReconciliationDisposition": {
+      "title": "ReconciliationDisposition",
+      "description": "A human's recorded finding about an unresolved reservation. None of them permits a retry of the original operation (invariant 12, ADR-0108).",
+      "type": "string",
+      "enum": ["no_external_effect", "not_executed", "effect_accepted"]
+    },
+    "CapabilityReservationReconciliation": {
+      "title": "CapabilityReservationReconciliation",
+      "description": "Human-only closure of an open or awaiting_reconciliation reservation. Terminal: the reservation can never be finalized or retried afterwards.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "reconciliationId", "reservationId", "priorState", "disposition", "reason", "evidenceDigest", "reconciledAt", "reconciledBy"],
+      "properties": {
+        "schemaVersion": { "$ref": "common.schema.json#/$defs/SchemaVersion" },
+        "reconciliationId": { "$ref": "common.schema.json#/$defs/Identifier" },
+        "reservationId": { "$ref": "common.schema.json#/$defs/Identifier" },
+        "priorState": { "type": "string", "enum": ["open", "awaiting_reconciliation"] },
+        "disposition": { "$ref": "capability.schema.json#/$defs/ReconciliationDisposition" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 2048 },
+        "evidenceDigest": { "$ref": "common.schema.json#/$defs/Digest" },
+        "reconciledAt": { "$ref": "common.schema.json#/$defs/Timestamp" },
+        "reconciledBy": { "$ref": "common.schema.json#/$defs/ActorRef" }
       }
     },
     "RevocationTargetKind": {
