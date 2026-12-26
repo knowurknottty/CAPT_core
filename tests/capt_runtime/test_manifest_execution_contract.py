@@ -3,7 +3,6 @@
 These do not qualify runtime admission, approval, durability or transport.
 Fixtures are synthetic and deliberately contain no production material.
 """
-import copy
 import json
 import unittest
 
@@ -193,6 +192,128 @@ class TestLiability(unittest.TestCase):
         for value in (-1, True, float("nan"), 2**63):
             with self.subTest(value=value), self.assertRaises(ManifestDenied):
                 Liability(value, 0)
+
+
+
+
+from capt_runtime.manifest_execution_admission import Attempt, evaluate_admission
+
+
+class TestAdmissionPolicy(unittest.TestCase):
+    def setUp(self):
+        self.manifest = load()
+        self.now = 100000
+        self.done = Attempt("succeeded", self.now - 3, self.now - 2, H)
+        self.open = Attempt("started", self.now - 3)
+        self.failed = Attempt("failed", self.now - 3, self.now - 2, H)
+        self.zero = Attempt("refused_zero_proven", self.now - 3, self.now - 2, H)
+        self.unknown = Attempt("indeterminate", self.now - 3, self.now - 2, H)
+
+    def admit(self, i, **over):
+        args = dict(attempt_id=i, now_epoch=self.now, revoked=False, attempts={},
+                    omitted=frozenset(), stopped_rows=frozenset(), liability=Liability(0, 0))
+        args.update(over)
+        return evaluate_admission(self.manifest, **args)
+
+    def test_first_and_interleaved_tasks(self):
+        self.assertEqual(self.admit("c1").projected_liability, Liability(10, 100))
+        self.assertEqual(self.admit("c3", attempts={"c1": self.open},
+                                    liability=Liability(10, 100)).projected_liability,
+                         Liability(20, 200))
+        self.assertEqual(self.admit("c2", attempts={"c1": self.done, "c3": self.open},
+                                    liability=Liability(10, 100)).invocation.invocation_id, "c2")
+
+    def test_replay_expiry_revocation_and_unknown(self):
+        cases = [("c1", {"attempts": {"c1": self.done}}, "REPLAY"),
+                 ("c1", {"revoked": True}, "REVOKED"),
+                 ("c1", {"now_epoch": self.manifest.expires_at_epoch}, "EXPIRED"),
+                 ("other", {}, "UNKNOWN_ATTEMPT")]
+        for i,args,code in cases:
+            with self.subTest(code=code), self.assertRaisesRegex(ManifestDenied, code):
+                self.admit(i, **args)
+
+    def test_task_and_wave_order(self):
+        for i,args,code in [("c3", {}, "TASK_ORDER"), ("c2", {}, "WAVE_ORDER"),
+                            ("c2", {"attempts": {"c1": self.open},
+                                    "liability": Liability(10,100)}, "WAVE_ORDER")]:
+            with self.subTest(code=code), self.assertRaisesRegex(ManifestDenied, code):
+                self.admit(i, **args)
+
+    def test_failed_parent_permits_next_wave(self):
+        self.assertEqual(self.admit("c2", attempts={"c1": self.failed}).attempt_id, "c2")
+
+    def test_indeterminate_row_stops_other_row_continues(self):
+        with self.assertRaisesRegex(ManifestDenied, "ROW_INDETERMINATE"):
+            self.admit("c2", attempts={"c1": self.unknown}, liability=Liability(10,100))
+        self.assertEqual(self.admit("c3", attempts={"c1": self.unknown},
+                                   liability=Liability(10,100)).attempt_id, "c3")
+
+    def test_reissue_states_and_order(self):
+        self.assertEqual(self.admit("c1-R1", attempts={"c1": self.zero}).attempt_id, "c1-R1")
+        self.assertEqual(self.admit("c1-R2", attempts={"c1": self.zero, "c1-R1": Attempt("never_dispatched_proven", self.now-2, self.now-1, H)}).attempt_id,
+                         "c1-R2")
+        for history, code in [({"c1": self.done}, "REISSUE_STATE"),
+                              ({"c1": self.failed}, "REISSUE_STATE"),
+                              ({"c1": self.open}, "REISSUE_STATE"),
+                              ({}, "ATTEMPT_ORDER")]:
+            with self.subTest(code=code), self.assertRaisesRegex(ManifestDenied, code):
+                self.admit("c1-R1", attempts=history)
+        with self.assertRaisesRegex(ManifestDenied, "ATTEMPT_ORDER"):
+            self.admit("c1-R2", attempts={"c1": self.zero})
+
+    def test_reissue_window(self):
+        with self.assertRaisesRegex(ManifestDenied, "REISSUE_EXPIRED"):
+            self.admit("c1-R1", attempts={"c1": self.zero},
+                       now_epoch=self.zero.reserved_at_epoch + 86400)
+
+    def test_understated_holds(self):
+        for a in [self.open, self.unknown]:
+            with self.subTest(state=a.state), self.assertRaisesRegex(ManifestDenied, "LIABILITY_UNDERSTATED"):
+                self.admit("c3", attempts={"c1": a}, liability=Liability(0,0))
+
+    def test_two_independent_concurrency_caps(self):
+        for key, code in [("max_open_tasks", "TASK_CONCURRENCY"),
+                          ("max_open_calls", "CALL_CONCURRENCY")]:
+            obj = candidate()
+            obj[key] = 1
+            self.manifest = load(obj)
+            with self.subTest(code=code), self.assertRaisesRegex(ManifestDenied, code):
+                self.admit("c3", attempts={"c1": self.open}, liability=Liability(10,100))
+
+    def test_twelve_tasks_interleave_thirteenth_denied(self):
+        obj = candidate()
+        base_row, base_call = obj["rows"][0], obj["calls"][0]
+        obj["rows"] = [dict(base_row, row_id=f"r{i}", task_id=f"t{i}", task_sequence=i)
+                       for i in range(1,14)]
+        obj["calls"] = [dict(base_call, invocation_id=f"c{i}", row_id=f"r{i}",
+                             reissues=[f"c{i}-R1",f"c{i}-R2"]) for i in range(1,14)]
+        obj.update(logical_ceiling=13, attempt_ceiling=39, token_ceiling=130,
+                   cost_ceiling_nano_usd=1300, max_open_tasks=12,max_open_calls=13)
+        self.manifest = load(obj)
+        history = {}
+        liability = Liability(0,0)
+        for i in range(1,13):
+            result = self.admit(f"c{i}", attempts=history, liability=liability)
+            history[f"c{i}"] = self.open
+            liability = result.projected_liability
+        with self.assertRaisesRegex(ManifestDenied, "TASK_CONCURRENCY"):
+            self.admit("c13", attempts=history, liability=liability)
+        history["c1"] = self.done
+        result = self.admit("c13", attempts=history, liability=liability)
+        self.assertEqual(result.attempt_id, "c13")
+
+    def test_omission_and_explicit_stop(self):
+        with self.assertRaisesRegex(ManifestDenied, "OMITTED"):
+            self.admit("c1", omitted=frozenset({"c1"}))
+        with self.assertRaisesRegex(ManifestDenied, "ROW_STOPPED"):
+            self.admit("c1", stopped_rows=frozenset({"r1"}))
+
+    def test_projection_scope_and_future_time(self):
+        for i,history,code in [("c1", {"unknown": self.done}, "PROJECTION_SCOPE"),
+                               ("c1", {"c3": Attempt("started", self.now+1)}, "PROJECTION_TIME"),
+                               ("c3", {"c1-R1": self.done}, "ATTEMPT_GAP")]:
+            with self.subTest(code=code), self.assertRaisesRegex(ManifestDenied, code):
+                self.admit(i, attempts=history)
 
 
 if __name__ == "__main__":
