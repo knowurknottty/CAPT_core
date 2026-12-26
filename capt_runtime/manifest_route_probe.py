@@ -12,10 +12,10 @@ import json
 from dataclasses import dataclass
 from decimal import Decimal
 from types import MappingProxyType
-from typing import Mapping
+from typing import Mapping, AbstractSet
 
 from .manifest_execution_contract import (
-    _require, _integer, _string, _unique_object, _SHA, digest, ManifestDenied,
+    _require, _integer, _string, _unique_object, _SHA, digest, ManifestDenied, Liability,
 )
 
 _COLUMNS = ("call_sequence invocation_id phase model_key model_id provider precision "
@@ -169,25 +169,82 @@ def compile_probe_plan(*, call_bytes: bytes, prompt_bytes: bytes, settings_bytes
                      expected_prompt_hash, expected_settings_hash, MappingProxyType(calls))
 
 
-def probe_eligible(plan: ProbePlan, *, attempt_id: str, history: Mapping[str, str],
-                   now_epoch: int, expires_at_epoch: int, stopped: bool,
-                   max_open: int) -> ProbeCall:
-    """Pure R0 sequencing check; history must come from verified runtime receipts.
+@dataclass(frozen=True, slots=True)
+class ProbeAttempt:
+    """Projection of one authoritative R0 attempt, not provider evidence itself."""
+    state: str
+    reported_tokens: int | None = None
+    reported_cost_units: int | None = None
 
-    A 'passed' probe means all R0 evidence criteria were checked, not just HTTP
-    success. No retry is ever eligible. A stopped phase cannot be resumed here.
+    def __post_init__(self):
+        _require(self.state in {"reserved", "started", "passed", "failed", "indeterminate"},
+                 "PROBE_HISTORY")
+        for value in (self.reported_tokens, self.reported_cost_units):
+            if value is not None:
+                _integer(value)
+        if self.state in {"reserved", "started"}:
+            _require(self.reported_tokens is None and self.reported_cost_units is None,
+                     "PROBE_OPEN_USAGE")
+        if self.state == "passed":
+            _require(self.reported_tokens is not None and self.reported_cost_units is not None,
+                     "PROBE_PASS_UNKNOWN")
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeAdmission:
+    call: ProbeCall
+    phase_liability: Liability
+    account_liability: Liability
+
+
+def probe_eligible(plan: ProbePlan, *, attempt_id: str, history: Mapping[str, ProbeAttempt],
+                   now_epoch: int, expires_at_epoch: int, stopped: bool,
+                   max_open: int, phase_liability: Liability,
+                   account_liability: Liability, account_limit: Liability,
+                   prior_grant_attempt_ids: AbstractSet[str]) -> ProbeAdmission:
+    """Pure sequencing and conservative budget checks, not a dispatch permit.
+
+    All projections, time, stop state, prior IDs and account ceilings must be
+    obtained from authoritative RuntimeService state within the reservation
+    transaction. Account liability includes this phase and every other grant,
+    including settled and unresolved usage within the account budget epoch.
+    This function cannot attest to projection completeness or reserve durably.
+    A paused R0 is terminal for this grant; there are no retries.
     """
     _require(type(stopped) is bool and not stopped, "PROBE_STOPPED")
     _require(_integer(now_epoch, 1) < _integer(expires_at_epoch, 1), "PROBE_EXPIRED")
-    _require(attempt_id in plan.calls and attempt_id not in history, "PROBE_ATTEMPT")
+    _require(attempt_id in plan.calls and attempt_id not in history
+             and attempt_id not in prior_grant_attempt_ids, "PROBE_ATTEMPT")
     _require(set(history) <= plan.calls.keys() and
-             all(s in {"reserved", "started", "passed", "failed", "indeterminate"} for s in history.values()),
-             "PROBE_HISTORY")
+             all(isinstance(a, ProbeAttempt) for a in history.values()), "PROBE_HISTORY")
     call = plan.calls[attempt_id]
-    _require(all(history.get(c.invocation_id) == "passed" for c in plan.calls.values()
-                 if c.role == "probe" and c.sequence < call.sequence), "PROBE_GATE")
+    _require(all(c.invocation_id in history and history[c.invocation_id].state == "passed"
+                 for c in plan.calls.values() if c.role == "probe" and c.sequence < call.sequence),
+             "PROBE_GATE")
     _require(all(c.invocation_id in history for c in plan.calls.values()
                  if c.wave == call.wave and c.sequence < call.sequence), "PROBE_ORDER")
-    _require(sum(s in {"reserved", "started"} for s in history.values()) <
+    _require(sum(a.state in {"reserved", "started"} for a in history.values()) <
              _integer(max_open, 1, 96), "PROBE_CONCURRENCY")
-    return call
+    _require(all(isinstance(x, Liability) for x in (phase_liability, account_liability, account_limit)),
+             "PROBE_LIABILITY_TYPE")
+    tokens = cost = 0
+    for i, attempt in history.items():
+        c = plan.calls[i]
+        t = c.token_limit if attempt.reported_tokens is None else attempt.reported_tokens
+        u = c.max_cost_units if attempt.reported_cost_units is None else attempt.reported_cost_units
+        if attempt.state == "indeterminate":
+            t, u = max(t, c.token_limit), max(u, c.max_cost_units)
+        tokens += t
+        cost += u
+        # The affected R0 phase is fenced on any individual measured overrun.
+        _require(t <= c.token_limit and u <= c.max_cost_units, "PROBE_PRIOR_OVERRUN")
+    _require(phase_liability.tokens >= tokens and phase_liability.cost_units >= cost,
+             "PROBE_PHASE_LIABILITY_UNDERSTATED")
+    _require(account_liability.tokens >= phase_liability.tokens and
+             account_liability.cost_units >= phase_liability.cost_units,
+             "PROBE_ACCOUNT_LIABILITY_UNDERSTATED")
+    phase = phase_liability.reserve(call, token_ceiling=plan.token_ceiling,
+                                    cost_ceiling=plan.cost_ceiling_units)
+    account = account_liability.reserve(call, token_ceiling=account_limit.tokens,
+                                        cost_ceiling=account_limit.cost_units)
+    return ProbeAdmission(call, phase, account)
