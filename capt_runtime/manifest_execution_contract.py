@@ -74,8 +74,15 @@ class Call:
     input_tokens: int
     overhead_tokens: int
     generated_tokens: int
-    max_cost_nano_usd: int
+    max_cost_units: int
     execution_seconds: int
+    call_sequence: int
+    chain_index: int
+    step: int
+    call_role: str
+    role_id: str
+    artifact_order: tuple[str, ...]
+    max_visible_artifact: int
 
     @property
     def token_limit(self) -> int:
@@ -112,7 +119,7 @@ class Manifest:
     logical_ceiling: int
     attempt_ceiling: int
     token_ceiling: int
-    cost_ceiling_nano_usd: int
+    cost_ceiling_units: int
     max_open_tasks: int
     max_open_calls: int
     rows: Mapping[str, Row]
@@ -143,9 +150,9 @@ def load_manifest(raw: bytes, *, expected_digest: str, running_commit: str,
     root = _keys(obj, "version schedule_hash call_list_hash spec_hash compiler_hash "
                  "tokenizer_hash validator_hash build_hash credential_identity code_commit "
                  "phase model endpoint precision route_hash expires_at_epoch logical_ceiling "
-                 "attempt_ceiling token_ceiling cost_ceiling_nano_usd max_open_tasks "
+                 "attempt_ceiling token_ceiling cost_ceiling_units max_open_tasks "
                  "max_open_calls rows calls")
-    _require(type(root["version"]) is int and root["version"] == 1, "MANIFEST_VERSION")
+    _require(type(root["version"]) is int and root["version"] == 2, "MANIFEST_VERSION")
     hashes = {k: _string(root[k], _SHA) for k in (
         "schedule_hash", "call_list_hash", "spec_hash", "compiler_hash", "tokenizer_hash",
         "validator_hash", "build_hash", "credential_identity", "route_hash")}
@@ -157,7 +164,7 @@ def load_manifest(raw: bytes, *, expected_digest: str, running_commit: str,
     caps = {k: _integer(root[k], 1) for k in (
         "expires_at_epoch", "logical_ceiling", "attempt_ceiling", "token_ceiling",
         "max_open_tasks", "max_open_calls")}
-    caps["cost_ceiling_nano_usd"] = _integer(root["cost_ceiling_nano_usd"])
+    caps["cost_ceiling_units"] = _integer(root["cost_ceiling_units"])
     _require(type(root["rows"]) is list and type(root["calls"]) is list, "MANIFEST_LIST")
     rows: dict[str, Row] = {}
     positions: set[tuple[int, int]] = set()
@@ -187,14 +194,22 @@ def load_manifest(raw: bytes, *, expected_digest: str, running_commit: str,
     for item in root["calls"]:
         c = _keys(item, "invocation_id row_id wave parents fallbacks reissues "
                   "derivation_hash input_tokens overhead_tokens generated_tokens "
-                  "max_cost_nano_usd execution_seconds")
+                  "max_cost_units execution_seconds call_sequence chain_index step call_role role_id artifact_order max_visible_artifact")
         call = Call(_string(c["invocation_id"]), _string(c["row_id"]),
                     _integer(c["wave"], 1), _id_list(c["parents"]), _id_list(c["fallbacks"]),
                     _id_list(c["reissues"]), _string(c["derivation_hash"], _SHA),
                     _integer(c["input_tokens"]), _integer(c["overhead_tokens"]),
-                    _integer(c["generated_tokens"], 1), _integer(c["max_cost_nano_usd"]),
-                    _integer(c["execution_seconds"], 1))
+                    _integer(c["generated_tokens"], 1), _integer(c["max_cost_units"]),
+                    _integer(c["execution_seconds"], 1, 10800),
+                    _integer(c["call_sequence"], 1), _integer(c["chain_index"]),
+                    _integer(c["step"], 1), _string(c["call_role"]),
+                    _string(c["role_id"]), _id_list(c["artifact_order"]),
+                    _integer(c["max_visible_artifact"], 1))
         _require(call.row_id in rows, "MANIFEST_UNKNOWN_ROW")
+        _require((call.call_role == "work" and call.chain_index > 0 and not call.artifact_order)
+                 or (call.call_role == "finalizer" and call.chain_index == 0 and call.step == 1
+                     and bool(call.artifact_order)), "MANIFEST_CHAIN_ROLE")
+        _require(call.max_visible_artifact <= call.generated_tokens, "MANIFEST_ARTIFACT_LIMIT")
         _require(call.reissues == tuple(call.invocation_id + "-R" + str(i)
                                        for i in range(1, len(call.reissues) + 1))
                  and len(call.reissues) <= 2, "MANIFEST_REISSUE_IDS")
@@ -206,17 +221,46 @@ def load_manifest(raw: bytes, *, expected_digest: str, running_commit: str,
     for wave_set in waves.values():
         _require(bool(wave_set) and wave_set == set(range(1, len(wave_set) + 1)),
                  "MANIFEST_WAVE_GAP")
+    _require({c.call_sequence for c in calls.values()} == set(range(1, len(calls)+1)),
+             "MANIFEST_CALL_SEQUENCE")
+    _require(len({(c.row_id,c.chain_index,c.step) for c in calls.values()}) == len(calls),
+             "MANIFEST_CHAIN_DUPLICATE")
+    by_row = {}
+    by_chain = {}
+    for c in calls.values():
+        by_row.setdefault(c.row_id, []).append(c)
+        by_chain.setdefault((c.row_id,c.chain_index), []).append(c)
     for call in calls.values():
         _require(not (set(call.parents) & set(call.fallbacks)), "MANIFEST_PARENT_OVERLAP")
         for parent in (*call.parents, *call.fallbacks):
             source = calls.get(parent)
-            _require(source is not None and source.row_id == call.row_id and source.wave < call.wave,
+            _require(source is not None and source.row_id == call.row_id and source.wave < call.wave and source.call_sequence < call.call_sequence,
                      "MANIFEST_PARENT_BOUNDARY")
+            _require(source.call_role == "work" and (call.call_role == "finalizer" or
+                     (source.chain_index == call.chain_index and source.step < call.step)),
+                     "MANIFEST_CHAIN_BOUNDARY")
+        if call.call_role == "work":
+            predecessors = sorted((p for p in by_chain[(call.row_id,call.chain_index)] if p.step < call.step),
+                                  key=lambda p: p.step, reverse=True)
+            _require([p.step for p in predecessors] == list(range(call.step-1, 0, -1))
+                     and call.parents == tuple(p.invocation_id for p in predecessors[:1])
+                     and call.fallbacks == tuple(p.invocation_id for p in predecessors[1:]),
+                     "MANIFEST_CHAIN_ANCESTRY")
+        else:
+            workers = [p for p in by_row[call.row_id] if p.call_role == "work"]
+            groups = {}
+            for worker in workers:
+                groups.setdefault("C"+str(worker.chain_index), []).append(worker)
+            _require(set(call.artifact_order) == set(groups), "MANIFEST_ARTIFACT_ORDER")
+            ordered = [sorted(groups[k], key=lambda p: p.step, reverse=True) for k in call.artifact_order]
+            _require(call.parents == tuple(g[0].invocation_id for g in ordered)
+                     and call.fallbacks == tuple(p.invocation_id for g in ordered for p in g[1:]),
+                     "MANIFEST_FINALIZER_ANCESTRY")
     _require(len(calls) == caps["logical_ceiling"], "MANIFEST_LOGICAL_CEILING")
     _require(len(attempts) == caps["attempt_ceiling"], "MANIFEST_ATTEMPT_CEILING")
-    _require(sum(c.token_limit for c in calls.values()) <= caps["token_ceiling"],
+    _require(sum(c.token_limit for c in calls.values()) == caps["token_ceiling"],
              "MANIFEST_TOKEN_CEILING")
-    _require(sum(c.max_cost_nano_usd for c in calls.values()) <= caps["cost_ceiling_nano_usd"],
+    _require(sum(c.max_cost_units for c in calls.values()) <= caps["cost_ceiling_units"],
              "MANIFEST_COST_CEILING")
     _require(caps["max_open_tasks"] <= len(task_sequences)
              and caps["max_open_calls"] <= len(calls), "MANIFEST_CONCURRENCY_CEILING")
@@ -227,19 +271,19 @@ def load_manifest(raw: bytes, *, expected_digest: str, running_commit: str,
 
 @dataclass(frozen=True, slots=True)
 class Liability:
-    """Conservative token and money accounting in discrete integer units."""
+    """Conservative token accounting and money in units of $0.0000000001."""
     tokens: int
-    nano_usd: int
+    cost_units: int
 
     def __post_init__(self) -> None:
         _integer(self.tokens)
-        _integer(self.nano_usd)
+        _integer(self.cost_units)
 
     def reserve(self, call: Call, *, token_ceiling: int, cost_ceiling: int) -> Liability:
         _integer(token_ceiling)
         _integer(cost_ceiling)
         tokens = self.tokens + call.token_limit
-        cost = self.nano_usd + call.max_cost_nano_usd
+        cost = self.cost_units + call.max_cost_units
         _require(tokens <= token_ceiling, "MANIFEST_TOKEN_LIABILITY")
         _require(cost <= cost_ceiling, "MANIFEST_COST_LIABILITY")
         return Liability(tokens, cost)
@@ -253,13 +297,13 @@ class Liability:
         full, never clipped; caller must fence subsequent admission on overrun.
         """
         _require(type(indeterminate) is bool, "MANIFEST_SETTLEMENT_STATE")
-        _require(self.tokens >= call.token_limit and self.nano_usd >= call.max_cost_nano_usd,
+        _require(self.tokens >= call.token_limit and self.cost_units >= call.max_cost_units,
                  "MANIFEST_RESERVATION_MISSING")
         known_tokens = None if reported_tokens is None else _integer(reported_tokens)
         known_cost = None if reported_cost is None else _integer(reported_cost)
         tokens = max(call.token_limit, known_tokens or 0) if indeterminate else (
             call.token_limit if known_tokens is None else known_tokens)
-        cost = max(call.max_cost_nano_usd, known_cost or 0) if indeterminate else (
-            call.max_cost_nano_usd if known_cost is None else known_cost)
+        cost = max(call.max_cost_units, known_cost or 0) if indeterminate else (
+            call.max_cost_units if known_cost is None else known_cost)
         return Liability(self.tokens - call.token_limit + tokens,
-                         self.nano_usd - call.max_cost_nano_usd + cost)
+                         self.cost_units - call.max_cost_units + cost)
