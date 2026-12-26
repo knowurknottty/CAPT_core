@@ -25,15 +25,17 @@ def candidate():
         return dict(invocation_id=i, row_id=row_id, wave=wave, parents=list(parents),
                     fallbacks=[], reissues=[i + "-R1", i + "-R2"],
                     derivation_hash=H, input_tokens=2, overhead_tokens=1,
-                    generated_tokens=7, max_cost_nano_usd=100, execution_seconds=60)
+                    generated_tokens=7, max_cost_units=100, execution_seconds=60,
+                    call_sequence=int(i[1:]), chain_index=1, step=wave, call_role="work",
+                    role_id="generic", artifact_order=[], max_visible_artifact=2)
 
-    return dict(version=1, schedule_hash=digest(SCHEDULE), call_list_hash=digest(CALL_LIST),
+    return dict(version=2, schedule_hash=digest(SCHEDULE), call_list_hash=digest(CALL_LIST),
                 spec_hash=H, compiler_hash=H, tokenizer_hash=H, validator_hash=H,
                 build_hash=H, credential_identity=H, code_commit=COMMIT,
                 phase="fixture", model="synthetic/model", endpoint="fixture/fp8",
                 precision="fp8", route_hash=H, expires_at_epoch=2_000_000_000,
                 logical_ceiling=3, attempt_ceiling=9, token_ceiling=30,
-                cost_ceiling_nano_usd=300, max_open_tasks=2, max_open_calls=2,
+                cost_ceiling_units=300, max_open_tasks=2, max_open_calls=2,
                 rows=[row("r1", "t1", 1), row("r2", "t2", 2)],
                 calls=[call("c1", "r1", 1), call("c2", "r1", 2, ("c1",)),
                        call("c3", "r2", 1)])
@@ -84,8 +86,8 @@ class TestManifestContract(unittest.TestCase):
 
     def test_invalid_root(self):
         for key, value in [("version", True), ("logical_ceiling", False),
-                           ("token_ceiling", -1), ("cost_ceiling_nano_usd", 299),
-                           ("token_ceiling", 29), ("attempt_ceiling", 8),
+                           ("token_ceiling", -1), ("cost_ceiling_units", 299),
+                           ("token_ceiling", 29), ("token_ceiling", 31), ("attempt_ceiling", 8),
                            ("logical_ceiling", 4), ("max_open_tasks", 3),
                            ("max_open_calls", 4), ("compiler_hash", "UNSET"),
                            ("route_hash", "UNSET"), ("provider_key", "bad")]:
@@ -118,6 +120,12 @@ class TestManifestContract(unittest.TestCase):
                 obj = candidate()
                 obj["calls"][1][key] = val
                 load(obj)
+
+    def test_cross_chain_parent(self):
+        obj = candidate()
+        obj["calls"][1]["chain_index"] = 2
+        with self.assertRaisesRegex(ManifestDenied, "CHAIN_BOUNDARY"):
+            load(obj)
 
     def test_duplicate_attempt_id(self):
         obj = candidate()
@@ -203,9 +211,9 @@ class TestAdmissionPolicy(unittest.TestCase):
     def setUp(self):
         self.manifest = load()
         self.now = 100000
-        self.done = Attempt("succeeded", self.now - 3, self.now - 2, H)
+        self.done = Attempt("succeeded", self.now - 3, self.now - 2, H, 0, 0)
         self.open = Attempt("started", self.now - 3)
-        self.failed = Attempt("failed", self.now - 3, self.now - 2, H)
+        self.failed = Attempt("failed", self.now - 3, self.now - 2, H, 0, 0)
         self.zero = Attempt("refused_zero_proven", self.now - 3, self.now - 2, H)
         self.unknown = Attempt("indeterminate", self.now - 3, self.now - 2, H)
 
@@ -239,6 +247,28 @@ class TestAdmissionPolicy(unittest.TestCase):
             with self.subTest(code=code), self.assertRaisesRegex(ManifestDenied, code):
                 self.admit(i, **args)
 
+    def test_same_wave_first_attempt_order(self):
+        obj = candidate()
+        obj["calls"][1].update(wave=1, parents=[], chain_index=2, step=1)
+        self.manifest = load(obj)
+        with self.assertRaisesRegex(ManifestDenied, "CALL_ORDER"):
+            self.admit("c2")
+        self.assertEqual(self.admit("c2", attempts={"c1": self.open},
+                                    liability=Liability(10,100)).attempt_id, "c2")
+
+    def test_finalizer_required_only_if_valid_artifact_exists(self):
+        obj = candidate()
+        obj["calls"][1].update(chain_index=0, step=1, call_role="finalizer",
+                               role_id="finalizer", artifact_order=["C1"])
+        self.manifest = load(obj)
+        with self.assertRaisesRegex(ManifestDenied, "FINALIZER_NOT_REQUIRED"):
+            self.admit("c2", attempts={"c1": self.failed})
+        self.assertEqual(self.admit("c2", attempts={"c1": self.done}).attempt_id, "c2")
+        with self.assertRaisesRegex(ManifestDenied, "OMISSION_PREDICATE"):
+            self.admit("c3", attempts={"c1": self.done}, omitted=frozenset({"c2"}))
+        self.assertEqual(self.admit("c3", attempts={"c1": self.failed},
+                                    omitted=frozenset({"c2"})).attempt_id, "c3")
+
     def test_failed_parent_permits_next_wave(self):
         self.assertEqual(self.admit("c2", attempts={"c1": self.failed}).attempt_id, "c2")
 
@@ -266,6 +296,25 @@ class TestAdmissionPolicy(unittest.TestCase):
             self.admit("c1-R1", attempts={"c1": self.zero},
                        now_epoch=self.zero.reserved_at_epoch + 86400)
 
+    def test_settled_spending_cannot_disappear(self):
+        settled = Attempt("succeeded", self.now-3, self.now-2, H, 3, 20)
+        with self.assertRaisesRegex(ManifestDenied, "LIABILITY_UNDERSTATED"):
+            self.admit("c3", attempts={"c1": settled})
+        self.assertEqual(self.admit("c3", attempts={"c1": settled},
+                         liability=Liability(3,20)).projected_liability, Liability(13,120))
+
+    def test_immediate_exhaustion_fences_other_call(self):
+        obj = candidate()
+        obj["calls"][1].update(wave=1, parents=[], chain_index=2, step=1)
+        self.manifest = load(obj)
+        late = self.zero.reserved_at_epoch + 86400
+        with self.assertRaisesRegex(ManifestDenied, "ROW_REISSUE_EXHAUSTED"):
+            self.admit("c2", attempts={"c1": self.zero}, now_epoch=late)
+        a = Attempt("refused_zero_proven", self.now-2, self.now-1, H)
+        b = Attempt("refused_zero_proven", self.now-1, self.now, H)
+        with self.assertRaisesRegex(ManifestDenied, "ROW_REISSUE_EXHAUSTED"):
+            self.admit("c2", attempts={"c1": self.zero, "c1-R1": a, "c1-R2": b})
+
     def test_understated_holds(self):
         for a in [self.open, self.unknown]:
             with self.subTest(state=a.state), self.assertRaisesRegex(ManifestDenied, "LIABILITY_UNDERSTATED"):
@@ -285,10 +334,10 @@ class TestAdmissionPolicy(unittest.TestCase):
         base_row, base_call = obj["rows"][0], obj["calls"][0]
         obj["rows"] = [dict(base_row, row_id=f"r{i}", task_id=f"t{i}", task_sequence=i)
                        for i in range(1,14)]
-        obj["calls"] = [dict(base_call, invocation_id=f"c{i}", row_id=f"r{i}",
+        obj["calls"] = [dict(base_call, invocation_id=f"c{i}", row_id=f"r{i}", call_sequence=i,
                              reissues=[f"c{i}-R1",f"c{i}-R2"]) for i in range(1,14)]
         obj.update(logical_ceiling=13, attempt_ceiling=39, token_ceiling=130,
-                   cost_ceiling_nano_usd=1300, max_open_tasks=12,max_open_calls=13)
+                   cost_ceiling_units=1300, max_open_tasks=12,max_open_calls=13)
         self.manifest = load(obj)
         history = {}
         liability = Liability(0,0)
@@ -303,10 +352,28 @@ class TestAdmissionPolicy(unittest.TestCase):
         self.assertEqual(result.attempt_id, "c13")
 
     def test_omission_and_explicit_stop(self):
-        with self.assertRaisesRegex(ManifestDenied, "OMITTED"):
+        with self.assertRaisesRegex(ManifestDenied, "OMISSION_PREDICATE"):
             self.admit("c1", omitted=frozenset({"c1"}))
         with self.assertRaisesRegex(ManifestDenied, "ROW_STOPPED"):
             self.admit("c1", stopped_rows=frozenset({"r1"}))
+
+    def test_row_order_within_task(self):
+        obj = candidate()
+        obj["rows"][1].update(task_id="t1", task_sequence=1, row_sequence=2)
+        obj["max_open_tasks"] = 1
+        self.manifest = load(obj)
+        with self.assertRaisesRegex(ManifestDenied, "ROW_ORDER"):
+            self.admit("c3")
+        self.assertEqual(self.admit("c3", attempts={"c1": self.done, "c2": self.done}).attempt_id, "c3")
+
+    def test_impossible_reissue_history(self):
+        bad = Attempt("refused_zero_proven", self.now-4, self.now-2, H)
+        with self.assertRaisesRegex(ManifestDenied, "REISSUE_HISTORY"):
+            self.admit("c3", attempts={"c1": self.zero, "c1-R1": bad})
+
+    def test_omission_after_attempt_denied(self):
+        with self.assertRaisesRegex(ManifestDenied, "OMISSION_ALREADY_ATTEMPTED"):
+            self.admit("c3", attempts={"c1": self.done}, omitted=frozenset({"c1"}))
 
     def test_projection_scope_and_future_time(self):
         for i,history,code in [("c1", {"unknown": self.done}, "PROJECTION_SCOPE"),
