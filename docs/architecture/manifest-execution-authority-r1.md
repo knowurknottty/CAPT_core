@@ -87,3 +87,28 @@ OS-enforced network denial. No provider calls are needed for that qualification.
   from caller-provided projections would violate the authority architecture.
 - This first cut must not be installed or registered as an executable runtime
   operation. All production authority gates remain open.
+
+## R2 policy revision
+
+The normalized manifest is version 2 (a deliberately incompatible provisional
+schema). It carries call sequence, chain and step, role, artifact order and
+visible-artifact limit; token ceilings equal their exact summed limits, and
+money uses units of $0.0000000001. Same-wave starts are ordered without waiting
+for settlement. Exhausted reissues immediately fence their row. The policy
+checks the sole finalizer-omission predicate and reconstructs a conservative
+lower bound on total liability inclusive of settled usage. Trusted receipt
+evidence and once-only settlement are still required at RuntimeService.
+
+A separate effect-free route-probe compiler verifies exact source commitments
+and compiles the fixed 3-probe / 96-burst qualification shape from the pinned
+CSV, prompt JSONL and request settings. It has no task or row fiction, no
+reissues, exact prompt/request digests, and a failed-probe gate. It is not a
+transport implementation or an authenticated grant. A 7,208-second deadline is
+represented, not actually awaited or enforced by the runtime.
+
+46 synthetic unit tests pass across both policy modules. The prior 32-test
+count above describes the initial revision only. The remaining requirements
+include authentication, durable event replay and reservations, source parity
+for study manifests, continuation grants with phase-global attempt history,
+phase pause and first-event outcome classification, actual send fencing,
+provider receipt verification, and all runtime qualification gates.
