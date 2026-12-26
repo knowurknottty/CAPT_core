@@ -27,6 +27,8 @@ class Attempt:
     reserved_at_epoch: int
     settled_at_epoch: int | None = None
     evidence_hash: str | None = None
+    reported_tokens: int | None = None
+    reported_cost_units: int | None = None
 
     def __post_init__(self) -> None:
         _require(self.state in ALL_STATES, "MEA_ATTEMPT_STATE")
@@ -34,7 +36,15 @@ class Attempt:
         if self.state in TERMINAL:
             _integer(self.settled_at_epoch, self.reserved_at_epoch)
             _string(self.evidence_hash, _SHA)
+            for value in (self.reported_tokens, self.reported_cost_units):
+                if value is not None:
+                    _integer(value)
+            if self.state in REISSUABLE:
+                _require(self.reported_tokens in (None, 0) and self.reported_cost_units in (None, 0),
+                         "MEA_ZERO_PROOF_CONFLICT")
         else:
+            _require(self.reported_tokens is None and self.reported_cost_units is None,
+                     "MEA_OPEN_USAGE")
             _require(self.settled_at_epoch is None and self.evidence_hash is None,
                      "MEA_OPEN_TERMINAL_FIELDS")
 
@@ -89,10 +99,17 @@ def evaluate_admission(manifest: Manifest, *, attempt_id: str, now_epoch: int,
                  for a in attempts.values()), "MEA_PROJECTION_TIME")
     chains = {i: _chain(manifest, call, attempts) for i, call in manifest.calls.items()}
     _require(all(not chains[i] for i in omitted), "MEA_OMISSION_ALREADY_ATTEMPTED")
+    def omission_required(i: str) -> bool:
+        c = manifest.calls[i]
+        workers = [a for a in manifest.calls.values() if a.row_id == c.row_id and a.call_role == "work"]
+        return (c.call_role == "finalizer" and bool(workers) and all(
+            chains[a.invocation_id] and chains[a.invocation_id][-1].state == "failed" for a in workers))
+    _require(all(omission_required(i) for i in omitted), "MEA_OMISSION_PREDICATE")
     call = manifest.calls[manifest.attempts[attempt_id]]
     row = manifest.rows[call.row_id]
     chain = chains[call.invocation_id]
     _require(call.invocation_id not in omitted, "MEA_OMITTED")
+    _require(not omission_required(call.invocation_id), "MEA_FINALIZER_NOT_REQUIRED")
     _require(call.row_id not in stopped_rows, "MEA_ROW_STOPPED")
     ids = (call.invocation_id, *call.reissues)
     _require(len(chain) < len(ids) and ids[len(chain)] == attempt_id, "MEA_ATTEMPT_ORDER")
@@ -111,8 +128,16 @@ def evaluate_admission(manifest: Manifest, *, attempt_id: str, now_epoch: int,
         history = chains[i]
         return bool(history and history[-1].state in {"succeeded", "failed"})
 
+    def exhausted(i: str) -> bool:
+        history = chains[i]
+        return bool(history and history[-1].state in REISSUABLE and
+                    (len(history) == 1 + len(manifest.calls[i].reissues)
+                     or now >= history[0].reserved_at_epoch + REISSUE_WINDOW_SECONDS))
+
     def row_done(row_id: str) -> bool:
-        if row_id in stopped_rows:
+        if row_id in stopped_rows or any(exhausted(i) or
+                                        any(a.state == "indeterminate" for a in chains[i])
+                                        for i in row_calls[row_id]):
             # A stop prevents new calls but cannot conceal unsettled attempts.
             return not any(a.state in OPEN for i in row_calls[row_id] for a in chains[i])
         return all(logical_done(i) for i in row_calls[row_id])
@@ -121,6 +146,11 @@ def evaluate_admission(manifest: Manifest, *, attempt_id: str, now_epoch: int,
     # the explicit row-stop event is projected.
     _require(not any(a.state == "indeterminate" for i in row_calls[call.row_id] for a in chains[i]), "MEA_ROW_INDETERMINATE")
 
+    _require(not any(exhausted(i) for i in row_calls[call.row_id]), "MEA_ROW_REISSUE_EXHAUSTED")
+
+    _require(bool(chain) or all(chains[i] or i in omitted for i in row_calls[call.row_id]
+            if manifest.calls[i].wave == call.wave and manifest.calls[i].call_sequence < call.call_sequence),
+             "MEA_CALL_ORDER")
     _require(not any(
         manifest.calls[i].wave < call.wave and not logical_done(i)
         for i in row_calls[call.row_id]), "MEA_WAVE_ORDER")
@@ -145,12 +175,25 @@ def evaluate_admission(manifest: Manifest, *, attempt_id: str, now_epoch: int,
     _require(open_attempts < manifest.max_open_calls, "MEA_CALL_CONCURRENCY")
     _require(len(attempts) < manifest.attempt_ceiling, "MEA_ATTEMPT_CEILING")
 
-    # Do not allow a projection to understate its still-open or unknown holds.
-    holds = [manifest.calls[manifest.attempts[i]] for i,a in attempts.items()
-             if a.state in OPEN or a.state == "indeterminate"]
-    _require(liability.tokens >= sum(c.token_limit for c in holds) and
-             liability.nano_usd >= sum(c.max_cost_nano_usd for c in holds),
+    # Reconstruct conservative liability for every attempt, including settled
+    # spending. A missing usage component retains its full original hold.
+    tokens = cost = 0
+    for i, a in attempts.items():
+        c = manifest.calls[manifest.attempts[i]]
+        if a.state in REISSUABLE:
+            continue
+        if a.state in OPEN:
+            tokens += c.token_limit
+            cost += c.max_cost_units
+            continue
+        t = c.token_limit if a.reported_tokens is None else a.reported_tokens
+        u = c.max_cost_units if a.reported_cost_units is None else a.reported_cost_units
+        if a.state == "indeterminate":
+            t, u = max(t, c.token_limit), max(u, c.max_cost_units)
+        tokens += t
+        cost += u
+    _require(liability.tokens >= tokens and liability.cost_units >= cost,
              "MEA_LIABILITY_UNDERSTATED")
     projected = liability.reserve(call, token_ceiling=manifest.token_ceiling,
-                                  cost_ceiling=manifest.cost_ceiling_nano_usd)
+                                  cost_ceiling=manifest.cost_ceiling_units)
     return Admission(call, attempt_id, projected)
