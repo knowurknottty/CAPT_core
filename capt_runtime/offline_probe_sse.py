@@ -5,6 +5,8 @@ The strict offline fixture must explicitly echo the full endpoint. No network.
 """
 from __future__ import annotations
 
+import re
+
 import base64
 from copy import deepcopy
 from decimal import Decimal, DecimalException, ROUND_CEILING, localcontext
@@ -119,7 +121,7 @@ def _event(w, raw):
         _usage(w, payload["usage"])
     for attr, key in (("generationId", "id"), ("model", "model"), ("provider", "provider")):
         if payload.get(key) is not None:
-            val = _string(payload[key])
+            val = _string(payload[key], re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/ -]{0,191}\Z")) if key == "provider" else _string(payload[key])
             _require(w[attr] is None or w[attr] == val, "WIRE_IDENTITY_DRIFT")
             w[attr] = val
     has_error = payload.get("error") is not None
