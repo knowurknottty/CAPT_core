@@ -137,7 +137,7 @@ raise AssertionError("unreached crash point")
 @pytest.mark.parametrize("case,seen,state", [
     ("before_reservation_commit",0,None),
     ("after_reservation",0,"reserved"),
-    ("after_pause",0,"reserved"),
+    ("after_pause",0,"reissue_exhausted"),
     ("after_started_before_provider",0,"started"),
     ("provider_received",1,"started"),
     ("midstream",1,"started"),
@@ -183,6 +183,12 @@ def test_untrappable_process_death(tmp_path,monkeypatch,case,seen,state):
             assert rt.execute(grant,"fixture-1",body=h.body(1),provider=provider,
                               actor=EXEC,command_id="parent-execute")["outcome"]=="passed"
             assert received()==1
+        elif state == "reissue_exhausted":
+            assert account_liability(snap,p["accountId"])==Liability(0,0)
+            assert p["dispositions"]["fixture-1"]=="reissue_exhausted"
+            with pytest.raises(ManifestDenied):
+                rt.reserve(grant,"fixture-1",actor=EXEC,command_id="forbidden-resend")
+            assert received()==0
         elif state in {"reserved","started"}:
             assert account_liability(snap,p["accountId"])==Liability(3500,7686000)
             rt.recover_abandoned(grant,"fixture-1",actor=GOV,command_id="parent-recovery")

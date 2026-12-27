@@ -45,6 +45,9 @@ def manifest_bytes(plan: ProbePlan, *, manifest_id: str, code_commit: str,
         "model": plan.model,
         "endpoint": plan.endpoint,
         "declared_precision": plan.declared_precision,
+        "accepted_model_names": list(plan.accepted_model_names),
+        "accepted_provider_names": list(plan.accepted_provider_names),
+        "deadline_ceiling_seconds": plan.deadline_ceiling_seconds,
         "call_source": plan.source_hash,
         "prompt_source": plan.prompts_hash,
         "settings_source": plan.settings_hash,
@@ -73,7 +76,9 @@ def verify_manifest(raw: bytes, *, call_bytes: bytes, prompt_bytes: bytes,
                     expected_precision: str, running_commit: str,
                     expected_digest: str, manifest_id: str,
                     credential_identity: str, account_identity: str,
-                    expires_at_epoch: int, max_open: int) -> ProbePlan:
+                    expires_at_epoch: int, max_open: int,
+                    accepted_model_names: tuple[str, ...] | None = None,
+                    deadline_ceiling_seconds: int = 10800) -> ProbePlan:
     """Recompile the sources and require byte equality to the approved object."""
     _require(type(raw) is bytes and digest(raw) == _string(expected_digest, _SHA),
              "R0_APPROVED_MANIFEST_DIGEST")
@@ -84,6 +89,7 @@ def verify_manifest(raw: bytes, *, call_bytes: bytes, prompt_bytes: bytes,
         expected_call_hash=digest(call_bytes), expected_prompt_hash=digest(prompt_bytes),
         expected_settings_hash=digest(settings_bytes), model_key=model_key,
         provider_name=provider_name, expected_precision=expected_precision,
+        accepted_model_names=accepted_model_names, deadline_ceiling_seconds=deadline_ceiling_seconds,
     )
     expected = manifest_bytes(
         plan, manifest_id=manifest_id, code_commit=running_commit,

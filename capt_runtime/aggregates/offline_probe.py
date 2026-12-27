@@ -22,7 +22,7 @@ REASONS = frozenset({
     "complete", "invalid_response", "terminal_error", "deadline", "connection_lost",
     "price_or_route_refusal", "worker_lost", "clock_disagreement", "operator_pause",
     "unknown_usage", "dispatch_fenced", "wire_malformed", "wire_bound",
-    "route_mismatch", "cutoff_below_limit",
+    "route_mismatch", "cutoff_below_limit", "zero_usage", "price_overrun", "provider_cutoff",
 })
 
 
@@ -36,7 +36,8 @@ def project(raw: str) -> tuple[dict, ProbePlan]:
         calls[call.invocation_id] = call
     plan = ProbePlan(m["model"], m["endpoint"], m["declared_precision"],
                      m["call_source"], m["prompt_source"], m["settings_source"],
-                     MappingProxyType(calls))
+                     MappingProxyType(calls), tuple(m["accepted_model_names"]),
+                     tuple(m["accepted_provider_names"]), m["deadline_ceiling_seconds"])
     expected = manifest_bytes(
         plan, manifest_id=m["manifest_id"], code_commit=m["code_commit"],
         credential_identity=m["credential_identity"], account_identity=m["account_identity"],
@@ -93,6 +94,20 @@ def _stop_phase(phase, plan, reason, ending="not_sent_phase_ended"):
     for j in plan.calls:
         if j not in phase["attempts"]:
             phase["dispositions"].setdefault(j, ending)
+        else:
+            attempt = phase["attempts"][j]
+            if attempt["state"] == "reserved" and attempt["startedEpoch"] is None:
+                # In this offline seam no transport can be reached before a
+                # durable start. Reserved-only is positive proof of no send
+                # within that boundary, not a claim about external providers.
+                _require(j not in phase["dispositions"], "R0_DUPLICATE_DISPOSITION")
+                attempt.update(state="reissue_exhausted", reportedTokens=0, reportedCostUnits=0,
+                               receipt={"attemptId": j, "outcome": "reissue_exhausted",
+                                        "ending": "reissue_exhausted", "probePassed": False,
+                                        "reportedTokens": 0, "reportedCostUnits": 0,
+                                        "reason": "reserved_without_start", "stopReason": reason,
+                                        "reservedEpoch": attempt["reservedEpoch"]})
+                phase["dispositions"][j] = "reissue_exhausted"
 
 
 def reduce_event(current, event):
@@ -125,7 +140,7 @@ def reduce_event(current, event):
     p = state["phases"][key]
     m, plan = project(p["manifestRaw"])
     if typ == "OfflineProbePaused":
-        _require(event["reason"] == "operator_pause" and not p["paused"], "R0_PAUSE")
+        _require(event["reason"] in {"operator_pause", "grant_expired", "grant_revoked"} and not p["paused"], "R0_PAUSE")
         _stop_phase(p, plan, event["reason"])
         p["lastEpoch"] = max(now, p["lastEpoch"])
         return state
@@ -181,8 +196,12 @@ def reduce_event(current, event):
                     or (observed["observedCostUnits"] or 0) > c.max_cost_units):
                 p["overrun"] = True
                 _stop_phase(p, plan, "overrun", "not_sent_gate_failed" if c.role == "probe" else "not_sent_phase_ended")
-            if ((observed["model"] is not None and observed["model"] != m["model"])
-                    or (observed["provider"] is not None and observed["provider"] != m["endpoint"])):
+            usage = observed["usage"]
+            if (usage is not None and usage["cost"] is not None and
+                    usage["cost"] * c.token_limit > usage["total"] * c.max_cost_units):
+                _stop_phase(p, plan, "price_overrun", "not_sent_gate_failed" if c.role == "probe" else "not_sent_phase_ended")
+            if ((observed["model"] is not None and observed["model"] not in m["accepted_model_names"])
+                    or (observed["provider"] is not None and observed["provider"] not in m["accepted_provider_names"])):
                 _stop_phase(p, plan, "route_mismatch", "not_sent_gate_failed" if c.role == "probe" else "not_sent_phase_ended")
         elif typ == "OfflineProbeSettled":
             outcome = event["outcome"]
@@ -206,7 +225,8 @@ def reduce_event(current, event):
             if outcome == "reissue_exhausted":
                 _require("wire" in attempt and tokens == cost == 0 and evidence is not None,
                          "R0_ZERO_PROOF")
-            if reason in {"unknown_usage", "invalid_response", "route_mismatch", "cutoff_below_limit"}:
+            if reason in {"unknown_usage", "invalid_response", "route_mismatch", "cutoff_below_limit",
+                          "zero_usage", "price_overrun", "provider_cutoff"}:
                 _require(outcome == "failed" and evidence is not None, "R0_COMPLETION_EVIDENCE")
             if event.get("recovered") is True:
                 _require("wire" in attempt and attempt["wire"]["terminal"] is not None, "WIRE_RECOVERY_MODE")
@@ -228,11 +248,12 @@ def reduce_event(current, event):
                 _require(tokens is None and cost is None, "R0_UNKNOWN_USAGE_REQUIRED")
             overrun = ((tokens is not None and tokens > c.token_limit) or
                        (cost is not None and cost > c.max_cost_units))
-            _require(not overrun or outcome != "passed", "R0_OVERRUN_PASS")
+            rate_overrun = tokens is not None and cost is not None and cost * c.token_limit > tokens * c.max_cost_units
+            _require(not (overrun or rate_overrun) or outcome != "passed", "R0_OVERRUN_PASS")
             # Legacy outcome is the qualification verdict, not C15's ending.
             # Both are derived on replay; completed responses can fail route checks.
             ending = ("valid" if outcome == "passed" or reason in
-                      {"unknown_usage", "invalid_response", "route_mismatch"} else outcome)
+                      {"unknown_usage", "invalid_response", "route_mismatch", "zero_usage", "price_overrun"} else outcome)
             receipt = dict(deepcopy(event), ending=ending, probePassed=outcome == "passed")
             if "wire" in attempt:
                 w = attempt["wire"]
@@ -246,11 +267,15 @@ def reduce_event(current, event):
                            receipt=receipt)
             _require(i not in p["dispositions"], "R0_DUPLICATE_DISPOSITION")
             p["dispositions"][i] = ending
+            if event.get("grantStateAtSettlement") == "revoked":
+                _stop_phase(p, plan, "grant_revoked")
+            elif event.get("grantExpiredAtSettlement") is True:
+                _stop_phase(p, plan, "grant_expired")
             if c.role == "probe" and outcome != "passed":
                 _stop_phase(p, plan, reason, "not_sent_gate_failed")
             if overrun:
                 p["overrun"] = True
-            if overrun or reason in {"route_mismatch", "price_or_route_refusal", "worker_lost",
+            if overrun or rate_overrun or reason in {"route_mismatch", "price_or_route_refusal", "worker_lost",
                                      "dispatch_fenced", "clock_disagreement"}:
                 _stop_phase(p, plan, reason)
     p["lastEpoch"] = max(now, p["lastEpoch"])

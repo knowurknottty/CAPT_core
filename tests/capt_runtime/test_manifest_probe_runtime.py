@@ -153,7 +153,8 @@ def test_pause_durable_holds_and_no_send():
         with pytest.raises(ManifestDenied,match="PROBE_STOPPED"):
             h.run(1)
         assert h.count=={}
-        assert h.liability()==Liability(3500,7686000)
+        assert h.liability()==Liability(0,0)
+        assert h.phase()["dispositions"]["fixture-1"]=="reissue_exhausted"
         assert full_replay(store).aggregates[STREAM]==h.state()
     finally:
         store.close()

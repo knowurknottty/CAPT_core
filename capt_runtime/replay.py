@@ -134,7 +134,7 @@ def _apply(state: ReplayState, envelope: Dict[str, Any]) -> None:
         from .manifest_probe_runtime import STREAM, reduce_event, validate_context
         if stream_id != STREAM:
             raise IntegrityViolation("offline probe stream mismatch")
-        validate_context(current, envelope, state.aggregates.get)
+        validate_context(current, envelope, state.aggregates.get, state.versions.get)
         nxt = reduce_event(current, payload)
     elif event_type == "MissionCreated":
         nxt = MissionAggregate.create(payload["missionSpec"])

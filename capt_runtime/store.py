@@ -364,8 +364,9 @@ class EventStore(object):
     def pending_outbox(self) -> List[str]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT event_id FROM outbox WHERE status = 'pending' "
-                "ORDER BY global_sequence ASC"
+                "SELECT o.event_id FROM outbox o LEFT JOIN events e ON e.event_id=o.event_id "
+                "WHERE o.status = 'pending' AND (e.stream_id IS NULL OR e.stream_id != 'offline_probe-manhattan-r0') "
+                "ORDER BY o.global_sequence ASC"
             ).fetchall()
             return [r["event_id"] for r in rows]
 
@@ -587,7 +588,7 @@ class EventStore(object):
                     and envelope["payload"]["eventType"] == envelope["eventType"]):
                 raise IntegrityViolation("offline probe event/stream mismatch")
             current = self.load_state(STREAM)
-            validate_context(current, envelope, self.load_state)
+            validate_context(current, envelope, self.load_state, self.aggregate_version)
             expected = reduce_event(current, envelope["payload"])
             if expected != append.state:
                 raise IntegrityViolation("offline probe state does not follow event")
@@ -739,11 +740,14 @@ class EventStore(object):
                         ),
                     )
 
-                    conn.execute(
-                        "INSERT INTO outbox (event_id, global_sequence, status, attempts) "
-                        "VALUES (?,?, 'pending', 0)",
-                        (envelope["eventId"], global_sequence),
-                    )
+                    # This scratch stream is ledger-only, not a publishable
+                    # capability/event feed; admission already binds its kind.
+                    if append.stream_id != "offline_probe-manhattan-r0":
+                        conn.execute(
+                            "INSERT INTO outbox (event_id, global_sequence, status, attempts) "
+                            "VALUES (?,?, 'pending', 0)",
+                            (envelope["eventId"], global_sequence),
+                        )
 
                     written.append(envelope)
 
@@ -791,12 +795,16 @@ class EventStore(object):
         for event_id in self.pending_outbox():
             with self._lock:
                 row = self._conn.execute(
-                    "SELECT event_id, envelope_json FROM events WHERE event_id = ?", (event_id,)
+                    "SELECT event_id, envelope_json, stream_id FROM events WHERE event_id = ?", (event_id,)
                 ).fetchone()
                 if row is None:
                     raise IntegrityViolation(
                         "outbox references event %s with no ledger row" % event_id
                     )
+                if row["stream_id"] == "offline_probe-manhattan-r0":
+                    # Defense in depth for historical pending rows; do not
+                    # dispatch or mark delivered anything from this stream.
+                    continue
                 envelope = self._open_json(
                     row["envelope_json"], table="events", column="envelope_json", key=row["event_id"]
                 )

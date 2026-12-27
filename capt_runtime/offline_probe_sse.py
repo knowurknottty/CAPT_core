@@ -122,9 +122,7 @@ def _event(w, raw):
             val = _string(payload[key])
             _require(w[attr] is None or w[attr] == val, "WIRE_IDENTITY_DRIFT")
             w[attr] = val
-    if payload.get("error") is not None:
-        w["terminal"] = "error"
-        return
+    has_error = payload.get("error") is not None
     choices = payload.get("choices", [])
     _require(type(choices) is list and len(choices) <= 1, "WIRE_CHOICES")
     for choice in choices:
@@ -139,11 +137,26 @@ def _event(w, raw):
                 _require(w["finish"] is None and not had_usage, "WIRE_CONTENT")
                 w["contentBytes"] += len(content.encode("utf-8"))
         reasoning = delta.get("reasoning")
-        if reasoning is not None:
-            _require(type(reasoning) is str, "WIRE_REASONING")
-            if reasoning:
-                _require(w["finish"] is None and not had_usage, "WIRE_REASONING")
-                w["reasoningBytes"] += len(reasoning.encode("utf-8"))
+        reasoning_content = delta.get("reasoning_content")
+        details = delta.get("reasoning_details")
+        observed_reasoning = 0
+        for representation in (reasoning, reasoning_content):
+            if representation is not None:
+                _require(type(representation) is str, "WIRE_REASONING")
+                observed_reasoning = max(observed_reasoning, len(representation.encode("utf-8")))
+        if details is not None:
+            _require(type(details) is list and all(type(d) is dict for d in details), "WIRE_REASONING_DETAILS")
+            detail_bytes = 0
+            for detail in details:
+                for field in ("text", "summary", "data"):
+                    value = detail.get(field)
+                    if value is not None:
+                        _require(type(value) is str, "WIRE_REASONING_DETAILS")
+                        detail_bytes += len(value.encode("utf-8"))
+            observed_reasoning = max(observed_reasoning, detail_bytes)
+        if observed_reasoning:
+            _require(w["finish"] is None and not had_usage, "WIRE_REASONING")
+            w["reasoningBytes"] += observed_reasoning
         finish = choice.get("finish_reason")
         if finish == "error":
             w["finish"] = finish
@@ -155,9 +168,12 @@ def _event(w, raw):
             # chunk; permit exactly that repeat, never conflicting/extra output.
             if w["finish"] is not None:
                 _require(payload.get("usage") is not None and not had_usage
-                         and finish == w["finish"] and not content and not reasoning,
+                         and finish == w["finish"] and not content and not observed_reasoning,
                          "WIRE_FINISH")
             w["finish"] = finish
+    if has_error:
+        w["terminal"] = "error"
+        return
     if payload.get("usage") is not None:
         _require(w["finish"] is not None, "WIRE_USAGE_BEFORE_FINISH")
 
@@ -217,24 +233,34 @@ def decision(w, manifest, call, fault=None):
         # explicitly identifies the generation and route and reports all zeros.
         u = w["usage"]
         if (not positive and u is not None and u["total"] == 0 and u["cost"] == 0
-                and w["generationId"] is not None and w["model"] == manifest["model"]
-                and w["provider"] == manifest["endpoint"]):
+                and w["generationId"] is not None and w["model"] in manifest["accepted_model_names"]
+                and w["provider"] in manifest["accepted_provider_names"]):
             return "reissue_exhausted", 0, 0, evidence, "terminal_error"
         return ("failed" if positive else "indeterminate"), None, None, evidence, "terminal_error"
     if w["terminal"] != "done":
         return "indeterminate", None, None, evidence, "wire_malformed"
     u = w["usage"]
     if w["finish"] not in {"stop", "length"}:
+        positive = (w["contentBytes"] or w["reasoningBytes"] or
+                    (w["observedTokens"] or 0) or (w["observedCostUnits"] or 0))
+        if w["finish"] is not None and positive:
+            return "failed", u["total"] if u else None, u["cost"] if u else None, evidence, "provider_cutoff"
         return "indeterminate", None, None, evidence, "wire_malformed"
     if w["finish"] == "length" and u is not None and u["completion"] < call.generated_tokens:
         return "failed", u["total"], u["cost"], evidence, "cutoff_below_limit"
-    if ((w["model"] is not None and w["model"] != manifest["model"])
-            or (w["provider"] is not None and w["provider"] != manifest["endpoint"])):
+    if ((w["model"] is not None and w["model"] not in manifest["accepted_model_names"])
+            or (w["provider"] is not None and w["provider"] not in manifest["accepted_provider_names"])):
         return "failed", u["total"] if u else None, u["cost"] if u else None, evidence, "route_mismatch"
     if u is None or u["cost"] is None:
         return "failed", u["total"] if u else None, None, evidence, "unknown_usage"
-    valid = (w["generationId"] is not None and w["model"] == manifest["model"]
-             and w["provider"] == manifest["endpoint"]  # strict synthetic echo, no real endpoint proof
+    if u["prompt"] == 0:
+        # Reported zero input on a complete, nonempty approved prompt is not
+        # trustworthy billing proof. Keep full hold, preserve raw observation.
+        return "failed", None, None, evidence, "zero_usage"
+    if u["cost"] * call.token_limit > u["total"] * call.max_cost_units:
+        return "failed", u["total"], u["cost"], evidence, "price_overrun"
+    valid = (w["generationId"] is not None and w["model"] in manifest["accepted_model_names"]
+             and w["provider"] in manifest["accepted_provider_names"]  # approved names, no real precision proof
              and w["finish"] in {"stop", "length"}
              and u["prompt"] <= call.input_tokens + call.overhead_tokens
              and u["completion"] <= call.generated_tokens

@@ -35,6 +35,7 @@ _PERMITTED: Dict[str, FrozenSet[str]] = {
     "offline_probe_wire_chunk": frozenset({EXECUTION}),
     "offline_probe_settle": frozenset({EXECUTION}),
     "offline_probe_pause": frozenset({GOVERNANCE, HUMAN}),
+    "offline_probe_observe_stop": frozenset({GOVERNANCE, HUMAN, EXECUTION}),
     "offline_probe_recover": frozenset({GOVERNANCE}),
     "finalize_use": frozenset({EXECUTION}),
     # Closing an unresolved reservation records a finding about the outside

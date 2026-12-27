@@ -33,7 +33,7 @@ from .aggregates.offline_probe import (
 )
 
 
-def validate_context(current, envelope, load_state):
+def validate_context(current, envelope, load_state, load_version):
     """Validate durable authority at admission and replay, not merely caller intent."""
     event = envelope["payload"]
     typ = event["eventType"]
@@ -44,7 +44,8 @@ def validate_context(current, envelope, load_state):
         "OfflineProbeReserved": "offline_probe_reserve",
         "OfflineProbeStarted": "offline_probe_start",
         "OfflineProbeWireChunk": "offline_probe_wire_chunk",
-        "OfflineProbePaused": "offline_probe_pause",
+        "OfflineProbePaused": ("offline_probe_pause" if event.get("reason") == "operator_pause"
+                               else "offline_probe_observe_stop"),
         "OfflineProbeSettled": ("offline_probe_recover" if event.get("reason") == "worker_lost" or event.get("recovered") is True
                                 else "offline_probe_settle"),
     }
@@ -56,6 +57,21 @@ def validate_context(current, envelope, load_state):
     phase = event if typ == "OfflineProbePhaseAttached" else current["phases"][event["grantId"]]
     if actor["kind"] == "execution_plane":
         _require(actor["actorId"] == phase["actorId"], "R0_EXECUTION_SUBJECT")
+    if typ == "OfflineProbePaused" and event["reason"] != "operator_pause":
+        grant = load_state(CapabilityAggregate.stream_id(event["grantId"]))
+        m, _ = project(phase["manifestRaw"])
+        _require(grant is not None and (
+            (event["reason"] == "grant_expired" and now >= m["expires_at_epoch"])
+            or (event["reason"] == "grant_revoked" and grant["grantState"] == "revoked")),
+            "R0_STOP_EVIDENCE")
+    if typ == "OfflineProbeSettled":
+        stream = CapabilityAggregate.stream_id(event["grantId"])
+        grant = load_state(stream)
+        m, _ = project(phase["manifestRaw"])
+        _require(grant is not None and event.get("grantVersionAtSettlement") == load_version(stream)
+                 and event.get("grantStateAtSettlement") == grant["grantState"]
+                 and event.get("grantExpiredAtSettlement") is (now >= m["expires_at_epoch"]),
+                 "R0_SETTLEMENT_GRANT_EVIDENCE")
     if typ in {"OfflineProbePhaseAttached", "OfflineProbeReserved", "OfflineProbeStarted"}:
         grant = load_state(CapabilityAggregate.stream_id(event["grantId"]))
         _require(grant is not None, "R0_GRANT_MISSING")
@@ -138,7 +154,19 @@ class OfflineProbeRuntime:
                     _require(actor_id == phase["actorId"], "R0_EXECUTION_SUBJECT")
                 if typ in {"OfflineProbeReserved", "OfflineProbeStarted"}:
                     guards = self._guard_grant(event["grantId"], phase, now)
-            if guards:
+                elif typ == "OfflineProbeSettled":
+                    stream = CapabilityAggregate.stream_id(event["grantId"])
+                    v = self.store.aggregate_version(stream)
+                    grant = self.store.require_state(stream)
+                    manifest, _ = project(phase["manifestRaw"])
+                    event = dict(event, grantVersionAtSettlement=v,
+                                 grantStateAtSettlement=grant["grantState"],
+                                 grantExpiredAtSettlement=now >= manifest["expires_at_epoch"])
+                    guards = {stream: v}
+                elif typ == "OfflineProbePaused" and event["reason"] != "operator_pause":
+                    stream = CapabilityAggregate.stream_id(event["grantId"])
+                    guards = {stream: self.store.aggregate_version(stream)}
+            if guards and typ in {"OfflineProbePhaseAttached", "OfflineProbeReserved", "OfflineProbeStarted"}:
                 bound_phase = event if typ == "OfflineProbePhaseAttached" else phase
                 manifest, _ = project(bound_phase["manifestRaw"])
                 def precommit():
@@ -173,6 +201,17 @@ class OfflineProbeRuntime:
         return self._apply("offline_probe_attach", actor, command_id, {
             "eventType":"OfflineProbePhaseAttached", "grantId":grant_id,
             "manifestRaw":manifest_raw.decode(), "actorId":actor_id, "nowEpoch":now})
+
+    def observe_phase_end(self, grant_id, *, actor, command_id):
+        """Materialize a verified expiry/revocation; not a timer or manual pause."""
+        phase = self.store.require_state(STREAM)["phases"][grant_id]
+        m, _ = project(phase["manifestRaw"])
+        grant = self.store.require_state(CapabilityAggregate.stream_id(grant_id))
+        reason = "grant_revoked" if grant["grantState"] == "revoked" else "grant_expired"
+        _require(reason == "grant_revoked" or self._now() >= m["expires_at_epoch"], "R0_STOP_EVIDENCE")
+        return self._apply("offline_probe_observe_stop", actor, command_id, {
+            "eventType":"OfflineProbePaused", "grantId":grant_id,
+            "reason":reason, "nowEpoch":self._now()})
 
     def reserve(self, grant_id, attempt_id, *, actor, command_id):
         return self._apply("offline_probe_reserve", actor, command_id, {
@@ -393,12 +432,16 @@ class OfflineProbeRuntime:
                         _integer(value)
                 if result.first_event == "price_or_route_refusal":
                     reason, outcome = "price_or_route_refusal", "failed" if (tokens or 0) > 0 or (cost or 0) > 0 else "indeterminate"
-                elif ((result.model is not None and result.model != m["model"])
-                      or (result.endpoint is not None and result.endpoint != m["endpoint"])):
+                elif ((result.model is not None and result.model not in m["accepted_model_names"])
+                      or (result.endpoint is not None and result.endpoint not in m["accepted_provider_names"])):
                     reason, outcome = "route_mismatch", "failed"
                 elif tokens is None or cost is None:
                     reason, outcome = "unknown_usage", "failed"
-                elif (result.model == m["model"] and result.endpoint == m["endpoint"]
+                elif tokens == 0:
+                    reason, outcome, tokens, cost = "zero_usage", "failed", None, None
+                elif cost * call.token_limit > tokens * call.max_cost_units:
+                    reason, outcome = "price_overrun", "failed"
+                elif (result.model in m["accepted_model_names"] and result.endpoint in m["accepted_provider_names"]
                       and type(result.overhead_tokens) is int and 0 <= result.overhead_tokens <= call.overhead_tokens
                       and tokens <= call.token_limit and cost <= call.max_cost_units):
                     reason, outcome = "complete", "passed"

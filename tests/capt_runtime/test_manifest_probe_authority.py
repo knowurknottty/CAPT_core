@@ -34,20 +34,24 @@ def isolated_state_key(monkeypatch):
 
 def fixture(store, raw_sources=None, model_key="FIX", provider_name="Fixture",
             precision="fp8", code_commit=COMMIT, namespace="",
-            account_identity="offline-fixture-account", max_open=96):
+            account_identity="offline-fixture-account", max_open=96,
+            accepted_model_names=None, deadline_ceiling_seconds=10800):
     c, p, s = sources() if raw_sources is None else raw_sources
     plan = compile_probe_plan(
         call_bytes=c, prompt_bytes=p, settings_bytes=s,
         expected_call_hash=digest(c), expected_prompt_hash=digest(p),
         expected_settings_hash=digest(s), model_key=model_key, provider_name=provider_name,
-        expected_precision=precision,
+        expected_precision=precision, accepted_model_names=accepted_model_names,
+        deadline_ceiling_seconds=deadline_ceiling_seconds,
     )
     scope = dict(SCOPE)
     inputs = dict(call_bytes=c, prompt_bytes=p, settings_bytes=s, model_key=model_key,
                   provider_name=provider_name, expected_precision=precision, running_commit=code_commit,
                   manifest_id="r0-fixture"+namespace, credential_identity="offline-fixture-key-id",
                   account_identity=account_identity, expires_at_epoch=EXPIRES,
-                  max_open=max_open, expected_actor_id="exec-cvw", now_epoch=ISSUED)
+                  max_open=max_open, expected_actor_id="exec-cvw", now_epoch=ISSUED,
+                  **({"accepted_model_names":accepted_model_names} if accepted_model_names is not None else {}),
+                  **({"deadline_ceiling_seconds":deadline_ceiling_seconds} if deadline_ceiling_seconds != 10800 else {}))
     raw = manifest_bytes(
         plan, manifest_id=inputs["manifest_id"], code_commit=code_commit,
         credential_identity=inputs["credential_identity"],

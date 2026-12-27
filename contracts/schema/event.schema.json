@@ -286,7 +286,10 @@
             "reportedTokens",
             "reportedCostUnits",
             "evidenceDigest",
-            "reason"
+            "reason",
+            "grantVersionAtSettlement",
+            "grantStateAtSettlement",
+            "grantExpiredAtSettlement"
           ],
           "properties": {
             "eventType": {
@@ -311,6 +314,24 @@
             "recovered": {
               "type": "boolean",
               "const": true
+            },
+            "grantVersionAtSettlement": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "grantStateAtSettlement": {
+              "type": "string",
+              "enum": [
+                "granted",
+                "leased",
+                "consumed",
+                "revoked",
+                "expired"
+              ]
+            },
+            "grantExpiredAtSettlement": {
+              "type": "boolean"
             },
             "outcome": {
               "type": "string",

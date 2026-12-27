@@ -1073,7 +1073,8 @@ class RuntimeService(object):
         provider_name: str, expected_precision: str, running_commit: str,
         manifest_id: str, credential_identity: str, account_identity: str,
         expires_at_epoch: int, max_open: int, expected_actor_id: str,
-        now_epoch: int,
+        now_epoch: int, accepted_model_names: tuple[str, ...] | None = None,
+        deadline_ceiling_seconds: int = 10800,
     ) -> Dict[str, Any]:
         """Commit an exact offline R0 grant, without creating a dispatch lease.
 
@@ -1101,7 +1102,8 @@ class RuntimeService(object):
                 running_commit=running_commit, expected_digest=commitments[0]["digest"],
                 manifest_id=manifest_id, credential_identity=credential_identity,
                 account_identity=account_identity, expires_at_epoch=expires_at_epoch,
-                max_open=max_open,
+                max_open=max_open, accepted_model_names=accepted_model_names,
+                deadline_ceiling_seconds=deadline_ceiling_seconds,
             )
             validate_grant(
                 grant, approval, raw=manifest_raw, manifest_id=manifest_id,

@@ -51,6 +51,9 @@ class ProbePlan:
     prompts_hash: str
     settings_hash: str
     calls: Mapping[str, ProbeCall]
+    accepted_model_names: tuple[str, ...] = ()
+    accepted_provider_names: tuple[str, ...] = ()
+    deadline_ceiling_seconds: int = 10800
 
     @property
     def token_ceiling(self) -> int:
@@ -80,7 +83,9 @@ def _positive_decimal(v):
 def compile_probe_plan(*, call_bytes: bytes, prompt_bytes: bytes, settings_bytes: bytes,
                        expected_call_hash: str, expected_prompt_hash: str,
                        expected_settings_hash: str, model_key: str,
-                       provider_name: str, expected_precision: str) -> ProbePlan:
+                       provider_name: str, expected_precision: str,
+                       accepted_model_names: tuple[str, ...] | None = None,
+                       deadline_ceiling_seconds: int = 10800) -> ProbePlan:
     """Derive all R0 request bytes directly from three pinned source artifacts."""
     for raw, expected in ((call_bytes, expected_call_hash), (prompt_bytes, expected_prompt_hash),
                           (settings_bytes, expected_settings_hash)):
@@ -100,6 +105,11 @@ def compile_probe_plan(*, call_bytes: bytes, prompt_bytes: bytes, settings_bytes
     required = {"model", "provider_order", "max_price_usd_per_million", "temperature", "top_p"}
     _require(type(model) is dict and required <= model.keys() <= required | {"top_k"}, "PROBE_MODEL_SETTINGS")
     model_id = _string(model["model"])
+    names = (model_id,) if accepted_model_names is None else accepted_model_names
+    _require(type(names) is tuple and 1 <= len(names) <= 2 and names[0] == model_id
+             and all(type(n) is str and 0 < len(n) <= 255 for n in names)
+             and len(set(names)) == len(names), "PROBE_ACCEPTED_MODELS")
+    _integer(deadline_ceiling_seconds, 7208, 86400)
     endpoints = model["provider_order"]
     _require(type(endpoints) is list and len(endpoints) == 1, "PROBE_ROUTE")
     endpoint = _string(endpoints[0])
@@ -166,7 +176,8 @@ def compile_probe_plan(*, call_bytes: bytes, prompt_bytes: bytes, settings_bytes
                              2500+gen, (2500+gen)*rate, prompt_hash, digest(request), request)
     _require(len(calls) == 99 and set(calls) == set(prompts), "PROBE_INVENTORY")
     return ProbePlan(model_id, endpoint, expected_precision, expected_call_hash,
-                     expected_prompt_hash, expected_settings_hash, MappingProxyType(calls))
+                     expected_prompt_hash, expected_settings_hash, MappingProxyType(calls), names,
+                     tuple(dict.fromkeys((_string(provider_name), endpoint))), deadline_ceiling_seconds)
 
 
 @dataclass(frozen=True, slots=True)
