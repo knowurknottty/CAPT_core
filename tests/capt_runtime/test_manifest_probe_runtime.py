@@ -139,7 +139,7 @@ def test_expiry_recheck_no_send():
         h.now=EXPIRES
         with pytest.raises(ManifestDenied,match="R0_EXPIRED"):
             h.run(1)
-        assert h.count=={} and h.liability()==Liability(3500,7686000)
+        assert h.count=={} and h.liability()==Liability(0,0)
     finally:
         store.close()
 
@@ -201,8 +201,8 @@ def test_abandoned_attempt_recovery(started):
         if started:
             h.runtime.start(h.key,"fixture-1",body=h.body(1),actor=EXEC,command_id="start")
         h.runtime.recover_abandoned(h.key,"fixture-1",actor=GOV,command_id="recover")
-        assert h.phase()["attempts"]["fixture-1"]["receipt"]["outcome"]=="indeterminate"
-        assert h.liability()==Liability(3500,7686000)
+        assert h.phase()["attempts"]["fixture-1"]["receipt"]["outcome"]==("indeterminate" if started else "reissue_exhausted")
+        assert h.liability()==(Liability(3500,7686000) if started else Liability(0,0))
         with pytest.raises(ManifestDenied,match="PROBE_STOPPED"):
             h.run(1)
         assert h.count=={}
@@ -322,7 +322,7 @@ def test_wrong_actor_and_revoked_grant_before_send():
         h.svc.revoke(h.key,obj,metadata)
         with pytest.raises(ManifestDenied,match="R0_GRANT_INACTIVE"):
             h.run(1)
-        assert h.count=={} and h.liability()==Liability(3500,7686000)
+        assert h.count=={} and h.liability()==Liability(0,0)
     finally:
         store.close()
 
@@ -334,6 +334,7 @@ def test_checkpoint_represents_open_and_indeterminate_attempts():
     try:
         h=Harness(store)
         h.reserve(1)
+        h.runtime.start(h.key,"fixture-1",body=h.body(1),actor=EXEC,command_id="checkpoint-start")
         checkpoint=create_checkpoint(store,"cp-r0","2026-09-28T03:00:20Z",contracts.digest({"policy":"offline"}))
         assert checkpoint["offlineProbeVersions"][0]["streamId"]==STREAM
         assert checkpoint["recoveryState"]["kind"]=="awaiting_reconciliation"

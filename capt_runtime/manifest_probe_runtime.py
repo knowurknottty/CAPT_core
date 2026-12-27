@@ -46,7 +46,7 @@ def validate_context(current, envelope, load_state, load_version):
         "OfflineProbeWireChunk": "offline_probe_wire_chunk",
         "OfflineProbePaused": ("offline_probe_pause" if event.get("reason") == "operator_pause"
                                else "offline_probe_observe_stop"),
-        "OfflineProbeSettled": ("offline_probe_recover" if event.get("reason") == "worker_lost" or event.get("recovered") is True
+        "OfflineProbeSettled": ("offline_probe_recover" if event.get("reason") in {"worker_lost", "reserved_without_start"} or event.get("recovered") is True
                                 else "offline_probe_settle"),
     }
     require_authority(actions[typ], actor["kind"])
@@ -153,6 +153,17 @@ class OfflineProbeRuntime:
                 if kind == "execution_plane":
                     _require(actor_id == phase["actorId"], "R0_EXECUTION_SUBJECT")
                 if typ in {"OfflineProbeReserved", "OfflineProbeStarted"}:
+                    manifest, _ = project(phase["manifestRaw"])
+                    _require(manifest["code_commit"] == self.running_commit, "R0_RUNNING_COMMIT")
+                    grant = self.store.require_state(CapabilityAggregate.stream_id(event["grantId"]))
+                    revoked = grant["grantState"] == "revoked"
+                    expired = now >= manifest["expires_at_epoch"]
+                    if revoked or expired:
+                        if not phase["paused"]:
+                            self._apply("offline_probe_observe_stop", actor, command_id+"-observed-stop", {
+                                "eventType": "OfflineProbePaused", "grantId": event["grantId"],
+                                "reason": "grant_revoked" if revoked else "grant_expired", "nowEpoch": now})
+                        _require(False, "R0_GRANT_INACTIVE" if revoked else "R0_EXPIRED")
                     guards = self._guard_grant(event["grantId"], phase, now)
                 elif typ == "OfflineProbeSettled":
                     stream = CapabilityAggregate.stream_id(event["grantId"])
@@ -213,6 +224,27 @@ class OfflineProbeRuntime:
             "eventType":"OfflineProbePaused", "grantId":grant_id,
             "reason":reason, "nowEpoch":self._now()})
 
+    def reconcile_phase_ends(self, *, actor, command_id):
+        """One bounded scratch supervisor tick; no thread, network or scheduler authority.
+
+        Invoke on restart and periodically while the isolated runtime is awake.
+        Already-sent attempts are not settled by this operation.
+        """
+        _require(actor[0] in {"governance_kernel", "human"}, "R0_SWEEP_AUTHORITY")
+        with self.store.authority_section():
+            state = self.store.load_state(STREAM)
+            closed = []
+            for grant_id, phase in (state or {"phases": {}})["phases"].items():
+                if phase["paused"]:
+                    continue
+                m, _ = project(phase["manifestRaw"])
+                _require(m["code_commit"] == self.running_commit, "R0_RUNNING_COMMIT")
+                grant = self.store.require_state(CapabilityAggregate.stream_id(grant_id))
+                if grant["grantState"] == "revoked" or self._now() >= m["expires_at_epoch"]:
+                    self.observe_phase_end(grant_id, actor=actor, command_id=command_id+"-"+str(len(closed)))
+                    closed.append(grant_id)
+            return tuple(closed)
+
     def reserve(self, grant_id, attempt_id, *, actor, command_id):
         return self._apply("offline_probe_reserve", actor, command_id, {
             "eventType":"OfflineProbeReserved", "grantId":grant_id,
@@ -237,12 +269,18 @@ class OfflineProbeRuntime:
             "eventType":"OfflineProbeSettled", "grantId":grant_id, "attemptId":attempt_id,
             "nowEpoch":self._now(), "outcome":outcome, "reportedTokens":tokens,
             "reportedCostUnits":cost, "evidenceDigest":evidence, "reason":reason,
-            **({"recovered":True} if recovery and reason != "worker_lost" else {})})
+            **({"recovered":True} if recovery and reason not in {"worker_lost", "reserved_without_start"} else {})})
 
     def recover_abandoned(self, grant_id, attempt_id, *, actor, command_id):
         """Governance must establish that the scratch worker is no longer running."""
         phase = self.store.require_state(STREAM)["phases"][grant_id]
         attempt = phase["attempts"][attempt_id]
+        if attempt["state"] == "reserved" and attempt["startedEpoch"] is None:
+            # Reducer verifies this proof again at commit. A competing start
+            # cannot be settled as unsent using a stale snapshot.
+            return self._settle(grant_id, attempt_id, outcome="reissue_exhausted", tokens=0,
+                                cost=0, evidence=None, reason="reserved_without_start",
+                                actor=actor, command_id=command_id, recovery=True)
         if "wire" in attempt:
             m, plan = project(phase["manifestRaw"])
             result = wire.decision(attempt["wire"], m, plan.calls[attempt_id],

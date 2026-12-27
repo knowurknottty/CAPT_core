@@ -53,7 +53,7 @@ def initial(token_limit=None):
             "pending": "", "data": [], "dataBytes": 0,
             "generationId": None, "model": None, "provider": None,
             "finish": None, "contentBytes": 0, "reasoningBytes": 0, "usage": None,
-            "observedTokens": None, "observedCostUnits": None, "unboundedUsage": False, "terminal": None}
+            "refusal": None, "observedTokens": None, "observedCostUnits": None, "unboundedUsage": False, "terminal": None}
 
 
 def _cost_units(value):
@@ -107,6 +107,28 @@ def _usage(w, usage):
     w["usage"] = record
 
 
+def classify_refusal(error):
+    """Closed vocabulary from OpenRouter Chat Completions error metadata.
+
+    A generic request rejection is conservatively a phase stop; it does
+    not prove an unsupported parameter specifically. Never use message text.
+    Code-only fallback is limited to documented HTTP categories.
+    """
+    if type(error) is not dict:
+        return None
+    metadata = error.get("metadata")
+    kind = metadata.get("error_type") if type(metadata) is dict else None
+    code = error.get("code")
+    if kind == "authentication" or (kind is None and type(code) is int and code == 401):
+        return "key_refusal"
+    if kind == "payment_required" or (kind is None and type(code) is int and code == 402):
+        return "balance_refusal"
+    if kind in ("invalid_request", "not_found", "unprocessable") or (
+            kind is None and type(code) is int and code in (400, 404, 422)):
+        return "request_refusal"
+    return None
+
+
 def _event(w, raw):
     if raw == b"[DONE]":
         _require(w["terminal"] is None, "WIRE_DUPLICATE_TERMINAL")
@@ -125,6 +147,8 @@ def _event(w, raw):
             _require(w[attr] is None or w[attr] == val, "WIRE_IDENTITY_DRIFT")
             w[attr] = val
     has_error = payload.get("error") is not None
+    if has_error:
+        w["refusal"] = classify_refusal(payload["error"])
     choices = payload.get("choices", [])
     _require(type(choices) is list and len(choices) <= 1, "WIRE_CHOICES")
     for choice in choices:
@@ -234,11 +258,12 @@ def decision(w, manifest, call, fault=None):
         # Zero is proof in this offline fixture only when the durable response
         # explicitly identifies the generation and route and reports all zeros.
         u = w["usage"]
+        reason = "price_or_route_refusal" if w["refusal"] is not None else "terminal_error"
         if (not positive and u is not None and u["total"] == 0 and u["cost"] == 0
                 and w["generationId"] is not None and w["model"] in manifest["accepted_model_names"]
                 and w["provider"] in manifest["accepted_provider_names"]):
-            return "reissue_exhausted", 0, 0, evidence, "terminal_error"
-        return ("failed" if positive else "indeterminate"), None, None, evidence, "terminal_error"
+            return "reissue_exhausted", 0, 0, evidence, reason
+        return ("failed" if positive else "indeterminate"), None, None, evidence, reason
     if w["terminal"] != "done":
         return "indeterminate", None, None, evidence, "wire_malformed"
     u = w["usage"]
@@ -259,6 +284,11 @@ def decision(w, manifest, call, fault=None):
         # Reported zero input on a complete, nonempty approved prompt is not
         # trustworthy billing proof. Keep full hold, preserve raw observation.
         return "failed", None, None, evidence, "zero_usage"
+    if w["contentBytes"] and (u["completion"] == 0 or u.get("reasoning") == u["completion"]):
+        # Nonempty visible text cannot have zero visible tokens. Avoid a
+        # byte-to-token heuristic: actual local tokenizer reconciliation is
+        # a separate gate. Keep liability until trustworthy usage arrives.
+        return "failed", None, None, evidence, "usage_content_conflict"
     if u["cost"] * call.token_limit > u["total"] * call.max_cost_units:
         return "failed", u["total"], u["cost"], evidence, "price_overrun"
     valid = (w["generationId"] is not None and w["model"] in manifest["accepted_model_names"]

@@ -193,8 +193,8 @@ def test_untrappable_process_death(tmp_path,monkeypatch,case,seen,state):
             assert account_liability(snap,p["accountId"])==Liability(3500,7686000)
             rt.recover_abandoned(grant,"fixture-1",actor=GOV,command_id="parent-recovery")
             final=store.require_state(STREAM)
-            assert account_liability(final,p["accountId"])==Liability(3500,7686000)
-            assert final["phases"][grant]["attempts"]["fixture-1"]["state"]=="indeterminate"
+            assert account_liability(final,p["accountId"])==(Liability(3500,7686000) if state=="started" else Liability(0,0))
+            assert final["phases"][grant]["attempts"]["fixture-1"]["state"]==("indeterminate" if state=="started" else "reissue_exhausted")
             with pytest.raises(ManifestDenied):
                 rt.reserve(grant,"fixture-1",actor=EXEC,command_id="forbidden-resend")
             assert received()==seen

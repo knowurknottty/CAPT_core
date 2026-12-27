@@ -22,7 +22,7 @@ REASONS = frozenset({
     "complete", "invalid_response", "terminal_error", "deadline", "connection_lost",
     "price_or_route_refusal", "worker_lost", "clock_disagreement", "operator_pause",
     "unknown_usage", "dispatch_fenced", "wire_malformed", "wire_bound",
-    "route_mismatch", "cutoff_below_limit", "zero_usage", "price_overrun", "provider_cutoff",
+    "route_mismatch", "cutoff_below_limit", "zero_usage", "price_overrun", "provider_cutoff", "reserved_without_start", "usage_content_conflict",
 })
 
 
@@ -83,7 +83,7 @@ def account_liability(state, account_id) -> Liability:
 def _account_fenced(state, account_id):
     a = state["accounts"][account_id]
     total = account_liability(state, account_id)
-    return (total.tokens > a["tokenLimit"] or total.cost_units > a["costLimit"]
+    return (a.get("refusal") is not None or total.tokens > a["tokenLimit"] or total.cost_units > a["costLimit"]
             or any(p["overrun"] for p in state["phases"].values() if p["accountId"] == account_id))
 
 
@@ -129,6 +129,7 @@ def reduce_event(current, event):
         m, _ = project(event["manifestRaw"])
         _require(key not in state["phases"], "R0_PHASE_EXISTS")
         _require(m["account_identity"] in state["accounts"], "R0_ACCOUNT_MISSING")
+        _require(state["accounts"][m["account_identity"]].get("refusal") is None, "R0_ACCOUNT_FENCED")
         _require(now < m["expires_at_epoch"], "R0_EXPIRED")
         state["phases"][key] = {
             "manifestRaw": event["manifestRaw"], "accountId": m["account_identity"],
@@ -196,6 +197,15 @@ def reduce_event(current, event):
                     or (observed["observedCostUnits"] or 0) > c.max_cost_units):
                 p["overrun"] = True
                 _stop_phase(p, plan, "overrun", "not_sent_gate_failed" if c.role == "probe" else "not_sent_phase_ended")
+            refusal = observed["refusal"]
+            if refusal in {"key_refusal", "balance_refusal"}:
+                a.setdefault("refusal", refusal)
+                for q in state["phases"].values():
+                    if q["accountId"] == p["accountId"]:
+                        _, other_plan = project(q["manifestRaw"])
+                        _stop_phase(q, other_plan, refusal)
+            elif refusal == "request_refusal":
+                _stop_phase(p, plan, refusal)
             usage = observed["usage"]
             if (usage is not None and usage["cost"] is not None and
                     usage["cost"] * c.token_limit > usage["total"] * c.max_cost_units):
@@ -208,8 +218,14 @@ def reduce_event(current, event):
             reason = event["reason"]
             _require(reason in REASONS, "R0_REASON")
             _require(attempt["state"] in OPEN, "R0_ALREADY_SETTLED")
-            _require(attempt["state"] == "started" or (outcome == "indeterminate" and reason == "worker_lost"),
+            never_started = attempt["state"] == "reserved" and attempt["startedEpoch"] is None
+            _require(attempt["state"] == "started" or
+                     (never_started and outcome == "reissue_exhausted" and reason == "reserved_without_start"),
                      "R0_NOT_STARTED")
+            if reason == "reserved_without_start":
+                _require(never_started and outcome == "reissue_exhausted"
+                         and event["reportedTokens"] == event["reportedCostUnits"] == 0
+                         and event["evidenceDigest"] is None, "R0_RESERVED_PROOF")
             tokens, cost = event["reportedTokens"], event["reportedCostUnits"]
             for value in (tokens, cost):
                 if value is not None:
@@ -223,10 +239,11 @@ def reduce_event(current, event):
                 _require(tokens is not None and cost is not None and evidence is not None
                          and reason == "complete", "R0_PASS_EVIDENCE")
             if outcome == "reissue_exhausted":
-                _require("wire" in attempt and tokens == cost == 0 and evidence is not None,
+                _require((never_started and reason == "reserved_without_start") or
+                         ("wire" in attempt and tokens == cost == 0 and evidence is not None),
                          "R0_ZERO_PROOF")
             if reason in {"unknown_usage", "invalid_response", "route_mismatch", "cutoff_below_limit",
-                          "zero_usage", "price_overrun", "provider_cutoff"}:
+                          "zero_usage", "price_overrun", "provider_cutoff", "usage_content_conflict"}:
                 _require(outcome == "failed" and evidence is not None, "R0_COMPLETION_EVIDENCE")
             if event.get("recovered") is True:
                 _require("wire" in attempt and attempt["wire"]["terminal"] is not None, "WIRE_RECOVERY_MODE")
@@ -253,13 +270,13 @@ def reduce_event(current, event):
             # Legacy outcome is the qualification verdict, not C15's ending.
             # Both are derived on replay; completed responses can fail route checks.
             ending = ("valid" if outcome == "passed" or reason in
-                      {"unknown_usage", "invalid_response", "route_mismatch", "zero_usage", "price_overrun"} else outcome)
+                      {"unknown_usage", "invalid_response", "route_mismatch", "zero_usage", "price_overrun", "usage_content_conflict"} else outcome)
             receipt = dict(deepcopy(event), ending=ending, probePassed=outcome == "passed")
             if "wire" in attempt:
                 w = attempt["wire"]
                 u = w["usage"] or {}
                 reasoning = u.get("reasoning")
-                receipt.update(generationId=w["generationId"], finishReason=w["finish"],
+                receipt.update(generationId=w["generationId"], finishReason=w["finish"], refusal=w["refusal"],
                                inputTokens=u.get("prompt"), completionTokens=u.get("completion"),
                                reasoningTokens=reasoning,
                                outputTokens=(u["completion"] - reasoning if reasoning is not None else None))
@@ -276,7 +293,7 @@ def reduce_event(current, event):
             if overrun:
                 p["overrun"] = True
             if overrun or rate_overrun or reason in {"route_mismatch", "price_or_route_refusal", "worker_lost",
-                                     "dispatch_fenced", "clock_disagreement"}:
+                                     "dispatch_fenced", "clock_disagreement", "reserved_without_start"}:
                 _stop_phase(p, plan, reason)
     p["lastEpoch"] = max(now, p["lastEpoch"])
     return state
