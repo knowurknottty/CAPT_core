@@ -1148,7 +1148,7 @@ class RuntimeQueryService:
             if op == "capabilities":
                 return {"ok": True, "result": {
                     "schemaVersion": CONTRACT_SCHEMA_VERSION,
-                    "queryOperations": ["mission_disposition_preview", "council_receipt", "provider_failure_diagnostic", "provider_attempt_usage", "identity", "capabilities", "list_aggregates", "bots", "approvals", "missions", "tasks", "checkpoints", "security_rejections", "get_state", "get_stream_events", "event_timeline", "replay_state_at", "claimguard", "verification", "get_memory_policy", "get_memory_state", "mcp_servers", "managed_skills", "operator_control_snapshot", "operator_session_get", "operator_proposal_get", "operator_execution_state", "pi_request_status", "media_route_catalog", "media_job_status", "standup_grant_status"],
+                    "queryOperations": ["mission_disposition_preview", "council_receipt", "fetch_model_artifact", "provider_failure_diagnostic", "provider_attempt_usage", "identity", "capabilities", "list_aggregates", "bots", "approvals", "missions", "tasks", "checkpoints", "security_rejections", "get_state", "get_stream_events", "event_timeline", "replay_state_at", "claimguard", "verification", "get_memory_policy", "get_memory_state", "mcp_servers", "managed_skills", "operator_control_snapshot", "operator_session_get", "operator_proposal_get", "operator_execution_state", "pi_request_status", "media_route_catalog", "media_job_status", "standup_grant_status"],
                     "commandOperations": ["create_mission", "prepare_media_approval", "submit_approved_media", "poll_media_job", "fetch_media_artifact", "request_standup_grant", "request_model_round_grant", "reserve_model_round_call", "finalize_model_round_call", "reserve_standup_turn", "finalize_standup_turn", "register_bot", "operator_chat_new", "operator_execution_config_set", "operator_prompt_submit", "operator_proposal_select", "compile_prompt_proposal", "revise_prompt_proposal", "cancel_prompt_proposal", "request_prompt_proposal_approval", "request_model_prompt_approval", "submit_approval_decision", "mission_disposition", "activate_approved_capability", "submit_provider_result_review", "cancel_task", "cancel_driver_run", "steer_deliberation", "revoke_capability", "reconcile_reservation", "create_replay_fork", "update_memory_trigger_policy", "run_fixed_openharness_inspection", "run_approved_hermes_inspection", "run_approved_council_inspection", "checkpoint_runtime", "shutdown", "resume_runtime", "run_tool", "install_managed_skill", "create_managed_skill"],
                     "runtimeComponents": {"composition": True, "eventStore": True, "runtimeService": True, "driverRegistry": True, "driverHost": True, "memory": self.memory_engine is not None, "checkpointReplay": True, "khsb": True, "ctp": True, "toolRegistry": True, "toolBroker": True, "mcpClient": self.mcp_manager is not None, "promptCompiler": True, "botFoundation": True},
                     "lifecycleOperations": {"checkpoint": True, "shutdown": True, "resume": True},
@@ -1207,6 +1207,25 @@ class RuntimeQueryService:
                 return {"ok": True, "result": self.checkpoints(request)}
             if op == "security_rejections":
                 return {"ok": True, "result": self.security_rejections(request)}
+            if op == "fetch_model_artifact":
+                from capt_runtime.model_artifact_read import (
+                    ModelArtifactReadError, read_model_artifact,
+                )
+                run_id = str(request.get("driverRunId") or "")
+                try:
+                    if len(run_id) > 64:
+                        raise ModelArtifactReadError("DRIVER_RUN_ID_INVALID")
+                    return read_model_artifact(
+                        driver_run_id=run_id,
+                        driver_run_state=self.get_state("driverrun-" + run_id),
+                        staging_dir=Path(staging_root_for_ledger(self.store.path, run_id)),
+                        expected_artifact_digest=str(request.get("expectedArtifactDigest") or ""),
+                        max_bytes=int(request.get("maxBytes") or 4 * 1024 * 1024),
+                    )
+                except ModelArtifactReadError as exc:
+                    return exc.as_response()
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": "FETCH_MODEL_ARTIFACT_REQUEST_INVALID"}
             if op == "council_receipt":
                 council_id = str(request.get("councilId") or "")
                 if not council_id or len(council_id) > 128:

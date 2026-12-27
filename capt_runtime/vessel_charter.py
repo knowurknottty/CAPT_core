@@ -462,6 +462,130 @@ def _validate_v2(
     }
 
 
+V3_PATTERN_MIN_VESSELS = 6
+
+
+def _norm_text(value: str) -> str:
+    return " ".join(str(value or "").split()).lower()
+
+
+def _field_tokens(text: str) -> frozenset[str]:
+    return frozenset(
+        tok for tok in (t.lower() for t in _TOKEN.findall(str(text or "")))
+        if tok not in _STOP
+    )
+
+
+def _similar_pairs(
+    items: Dict[str, frozenset[str]], threshold: float
+) -> list[Dict[str, Any]]:
+    keys = sorted(items)
+    pairs: list[Dict[str, Any]] = []
+    for i, left in enumerate(keys):
+        for right in keys[i + 1:]:
+            score = _similarity(items[left], items[right])
+            if score > threshold:
+                pairs.append({"left": left, "right": right, "similarity": round(score, 3)})
+    return pairs
+
+
+def selection_pattern(indices: list[int]) -> Optional[Dict[str, Any]]:
+    """Return the arithmetic pattern of selected candidate numbers, if any.
+
+    A merit selection of k >= 3 vessels from >= 2k candidates almost never forms an
+    arithmetic sequence; prefix, contiguous-block and every-k-th picks all do."""
+    ordered = sorted(set(indices))
+    if len(ordered) < 3 or len(ordered) != len(indices):
+        return None
+    stride = ordered[1] - ordered[0]
+    if any(b - a != stride for a, b in zip(ordered, ordered[1:])):
+        return None
+    if stride == 1 and ordered[0] == 1:
+        kind = "prefix"
+    elif stride == 1:
+        kind = "contiguous_block"
+    else:
+        kind = "fixed_stride"
+    return {"kind": kind, "start": ordered[0], "stride": stride, "count": len(ordered)}
+
+
+def _validate_v3(
+    text: str,
+    normalized: Dict[str, Any],
+    policy: Dict[str, Any],
+) -> Dict[str, Any]:
+    """v2 checks plus persona distinctness, per-vessel reasons, persona plan and
+    problem relatedness, and rejection of patterned (prefix/stride) selection."""
+    result = _validate_v2(text, normalized, policy)
+    vessels: Dict[str, Dict[str, str]] = {}
+    for line in str(text or "").splitlines():
+        match = _VESSEL_ROW.match(line.strip())
+        if match is None or match.group("id") in vessels:
+            continue
+        vessels[match.group("id")] = _parse_fields(match.group("body"))
+
+    indices = [
+        int(source[1:]) for source in result["selectedSources"].values()
+        if re.fullmatch(r"C\d{4}", source)
+    ]
+    pattern = selection_pattern(indices)
+    # Small cohorts form arithmetic sequences by chance too often (3 of 9: ~19%),
+    # so the pattern is only grounds for rejection from 6 selected vessels up
+    # (6 of 18 by chance: ~0.13%). Below that it is reported, not enforced.
+    pattern_rejected = pattern is not None and pattern["count"] >= V3_PATTERN_MIN_VESSELS
+    # Persona and lens are checked separately: two vessels with the same persona
+    # but different lenses are still one voice, and so are two lenses worded alike.
+    persona_threshold = float(policy["personaMaxSimilarity"])
+    persona_pairs = _similar_pairs(
+        {vid: _field_tokens(f.get("PERSONA", "")) for vid, f in vessels.items()},
+        persona_threshold,
+    )
+    lens_pairs = _similar_pairs(
+        {vid: _field_tokens(f.get("LENS", "")) for vid, f in vessels.items()},
+        persona_threshold,
+    )
+    reason_pairs = _similar_pairs(
+        {vid: _field_tokens(f.get("SELECTED_BECAUSE", "")) for vid, f in vessels.items()},
+        float(policy["reasonMaxSimilarity"]),
+    )
+    plan_mismatch: list[str] = []
+    plan = policy.get("personaPlan")
+    if plan:
+        for vessel_id, planned in zip(expected_vessel_ids(normalized), plan):
+            fields = vessels.get(vessel_id)
+            if fields is not None and _norm_text(fields.get("PERSONA", "")) != _norm_text(planned):
+                plan_mismatch.append(vessel_id)
+    unrelated: list[str] = []
+    terms = [t.lower() for t in (policy.get("problemTerms") or [])]
+    if terms:
+        for vessel_id, fields in vessels.items():
+            blob = _norm_text(" ".join(
+                fields.get(name, "") for name in ("PERSONA", "LENS", "WHY", "HOW")
+            ))
+            if not any(term in blob for term in terms):
+                unrelated.append(vessel_id)
+
+    v3_ok = not (pattern_rejected or persona_pairs or lens_pairs or reason_pairs or plan_mismatch or unrelated)
+    valid = bool(result["valid"]) and v3_ok
+    result.update({
+        "schemaVersion": "3.0.0",
+        "valid": valid,
+        "status": "complete" if valid else "incomplete",
+        "patternedSelection": pattern,
+        "personaNearDuplicatePairs": persona_pairs,
+        "lensNearDuplicatePairs": lens_pairs,
+        "reasonNearDuplicatePairs": reason_pairs,
+        "personaPlanMismatches": sorted(plan_mismatch),
+        "problemUnrelatedVessels": sorted(unrelated),
+    })
+    result["selectionEvidence"] = {
+        **result["selectionEvidence"],
+        "patternedSelectionRejected": pattern_rejected,
+        "status": "patterned_selection_rejected" if pattern_rejected else "selection_reasoned_unverified",
+    }
+    return result
+
+
 def validate_vessel_text(
     text: str,
     spec: Optional[Dict[str, Any]],
@@ -471,6 +595,8 @@ def validate_vessel_text(
         return {"required": False, "valid": True, "status": "not_required"}
 
     policy = normalized["vesselCharterPolicy"]
+    if str(policy.get("schemaVersion")) == "3.0.0":
+        return _validate_v3(text, normalized, policy)
     if str(policy.get("schemaVersion")) == "2.0.0":
         return _validate_v2(text, normalized, policy)
     return _validate_legacy(text, normalized, policy)

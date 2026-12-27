@@ -17,6 +17,12 @@ CHARTER_FIELDS_V2 = (
     "BIAS", "EVIDENCE", "INTERACTIONS", "FALSIFIER", "DELTA",
 )
 CANDIDATE_FIELDS_V2 = ("AXIS", "MECH", "FALSIFIER", "DELTA")
+# v3 adds who each vessel is (PERSONA), the angle it brings to this problem (LENS),
+# and a per-vessel reason it was selected over the other candidates.
+CHARTER_FIELDS_V3 = CHARTER_FIELDS_V2 + ("PERSONA", "LENS", "SELECTED_BECAUSE")
+V3_PERSONA_MAX_SIMILARITY = 0.5
+V3_REASON_MAX_SIMILARITY = 0.6
+_V3_SIMILARITY_RANGE = (0.2, 0.9)
 
 
 def default_charter_policy(vessels: int) -> Dict[str, Any]:
@@ -66,7 +72,7 @@ def normalize_charter_policy(value: Any, vessels: int) -> Dict[str, Any]:
     version = str(value.get("schemaVersion") or "1.0.0").strip()
     if version in {"1", "1.0", "1.0.0"}:
         return _legacy_charter_policy(value, vessels)
-    if version != "2.0.0":
+    if version not in ("2.0.0", "3.0.0"):
         raise ValueError("VESSEL_CHARTER_POLICY_SCHEMA_INVALID")
 
     policy = default_charter_policy(vessels)
@@ -85,7 +91,72 @@ def normalize_charter_policy(value: Any, vessels: int) -> Dict[str, Any]:
         raise ValueError("VESSEL_CHARTER_CANDIDATE_WORD_LIMIT_RANGE")
     policy["candidateMultiplier"] = multiplier
     policy["candidateMaxWords"] = max_words
+    if version == "3.0.0":
+        policy.update(_normalize_v3_fields(value, vessels))
     return policy
+
+
+def _normalize_text_list(
+    raw: Any, *, code: str, min_len: int, max_len: int, max_items: int
+) -> list[str]:
+    if not isinstance(raw, list) or not raw or len(raw) > max_items:
+        raise ValueError(code)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(code)
+        text = " ".join(item.split())
+        if not min_len <= len(text) <= max_len:
+            raise ValueError(code)
+        key = text.lower()
+        if key in seen:
+            raise ValueError(code + "_DUPLICATE")
+        seen.add(key)
+        out.append(text)
+    return out
+
+
+def _normalize_similarity(value: Dict[str, Any], key: str, default: float) -> float:
+    raw = value.get(key, default)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError("VESSEL_CHARTER_V3_SIMILARITY_INVALID")
+    low, high = _V3_SIMILARITY_RANGE
+    if not low <= float(raw) <= high:
+        raise ValueError("VESSEL_CHARTER_V3_SIMILARITY_RANGE")
+    return float(raw)
+
+
+def _normalize_v3_fields(value: Dict[str, Any], vessels: int) -> Dict[str, Any]:
+    """v3 policy additions. personaPlan and problemTerms are optional; when given
+    they become part of the immutable approval binding like every other field."""
+    extra: Dict[str, Any] = {
+        "schemaVersion": "3.0.0",
+        "requiredFields": list(CHARTER_FIELDS_V3),
+        "personaMaxSimilarity": _normalize_similarity(
+            value, "personaMaxSimilarity", V3_PERSONA_MAX_SIMILARITY
+        ),
+        "reasonMaxSimilarity": _normalize_similarity(
+            value, "reasonMaxSimilarity", V3_REASON_MAX_SIMILARITY
+        ),
+        "rejectPatternedSelection": True,
+    }
+    if value.get("rejectPatternedSelection", True) is not True:
+        raise ValueError("VESSEL_CHARTER_V3_PATTERN_CHECK_REQUIRED")
+    if value.get("personaPlan") is not None:
+        plan = _normalize_text_list(
+            value["personaPlan"], code="VESSEL_CHARTER_V3_PERSONA_PLAN_INVALID",
+            min_len=3, max_len=120, max_items=MAX_VESSELS_PER_COHORT,
+        )
+        if len(plan) != int(vessels):
+            raise ValueError("VESSEL_CHARTER_V3_PERSONA_PLAN_COUNT")
+        extra["personaPlan"] = plan
+    if value.get("problemTerms") is not None:
+        extra["problemTerms"] = _normalize_text_list(
+            value["problemTerms"], code="VESSEL_CHARTER_V3_PROBLEM_TERMS_INVALID",
+            min_len=3, max_len=40, max_items=32,
+        )
+    return extra
 
 
 def normalize_cohort_spec(value: Any) -> Optional[Dict[str, Any]]:
@@ -208,7 +279,38 @@ def _charter_contract(spec: Dict[str, Any]) -> str:
         "CAPT_COHORT_INCOMPLETE and explain why; otherwise do not use that marker;\n"
         "- after the ledger, synthesize consensus, dissent, interactions, weak spots, "
         "vessel utility, and next falsifiable experiments.\n"
-    )
+    ) + _charter_contract_v3(spec, policy)
+
+
+def _charter_contract_v3(spec: Dict[str, Any], policy: Dict[str, Any]) -> str:
+    if str(policy.get("schemaVersion")) != "3.0.0":
+        return ""
+    cohort_id = str(spec["cohortId"])
+    lines = [
+        "\nCAPT deep Vessel Charter contract v3 additions:\n",
+        "- every vessel is a distinct persona (PERSONA: who it is, e.g. a discipline, role or "
+        "stakeholder) with a distinct LENS (the angle it brings to THIS problem); personas "
+        "must differ from each other yet each must bear directly on the problem;\n",
+        "- SELECTED_BECAUSE states, in that vessel's own words, why its source candidate was "
+        "chosen over the others; reasons must not be copied between vessels;\n",
+        f"- CAPT rejects near-duplicate personas (similarity > {policy['personaMaxSimilarity']}) "
+        f"and near-duplicate reasons (similarity > {policy['reasonMaxSimilarity']});\n",
+        "- select on merit: CAPT rejects any selection whose SOURCE ids form an arithmetic "
+        "sequence (for example C0001..C0022, a contiguous block, or every k-th candidate);\n",
+    ]
+    plan = policy.get("personaPlan")
+    if plan:
+        lines.append("- assigned personas (PERSONA must equal the assignment exactly):\n")
+        lines.extend(
+            f"  {cohort_id}-v{i:04d}: {persona}\n" for i, persona in enumerate(plan, 1)
+        )
+    terms = policy.get("problemTerms")
+    if terms:
+        lines.append(
+            "- each vessel's PERSONA, LENS, WHY or HOW must name at least one problem term: "
+            + "; ".join(terms) + "\n"
+        )
+    return "".join(lines)
 
 
 def compile_cohort_objective(
