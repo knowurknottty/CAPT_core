@@ -7,7 +7,7 @@ from capt_runtime.manifest_probe_authority import verify_manifest
 from capt_runtime.replay import full_replay
 from capt_runtime.store import EventStore
 from test_manifest_probe_runtime import Harness, EXEC, GOV, HUMAN
-from test_manifest_probe_authority import fixture, issue, COMMIT, ISSUED
+from test_manifest_probe_authority import fixture, issue, COMMIT, ISSUED, sources
 from test_manifest_probe_stream import frame, stream, run, scratch_key, Peer
 
 def test_j3_rate_over_cap_under_reservation_stops_burst():
@@ -56,7 +56,9 @@ def test_j4_aliases_and_timeout_bound_to_approval():
     store=EventStore(":memory:")
     try:
         names=("fixture/model","fixture/model-dated")
-        svc,request,g,inputs=fixture(store,accepted_model_names=names,deadline_ceiling_seconds=15017)
+        c,p,s=sources()
+        svc,request,g,inputs=fixture(store,(c.replace(b",Fixture,",b",Fixture Inference,"),p,s),
+                                  provider_name="Fixture Inference",accepted_model_names=names,deadline_ceiling_seconds=15017)
         issue(svc,request,g,inputs)
         rt=svc.offline_probe_runtime(running_commit=COMMIT,clock=lambda:ISSUED)
         rt.open_account(account_id=inputs["account_identity"],token_limit=1053100,cost_limit=2312607600,
@@ -79,7 +81,7 @@ def test_j4_aliases_and_timeout_bound_to_approval():
         c=plan.calls["fixture-1"]
         assert plan.deadline_ceiling_seconds==15017 and c.execution_seconds==80
         rt.reserve(g["grantId"],c.invocation_id,actor=EXEC,command_id="j4-reserve")
-        raw=frame({"id":"alias","model":"fixture/model-dated","provider":"Fixture","choices":[{"delta":{},"finish_reason":"stop"}]})
+        raw=frame({"id":"alias","model":"fixture/model-dated","provider":"Fixture Inference","choices":[{"delta":{},"finish_reason":"stop"}]})
         raw+=frame({"choices":[],"usage":{"prompt_tokens":70,"completion_tokens":30,"total_tokens":100,"cost":0.00000001}})
         raw+=b"data: [DONE]\n\n"
         peer=Peer([raw])

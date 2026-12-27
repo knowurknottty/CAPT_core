@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 from dataclasses import dataclass
 from decimal import Decimal
 from types import MappingProxyType
@@ -110,6 +111,8 @@ def compile_probe_plan(*, call_bytes: bytes, prompt_bytes: bytes, settings_bytes
              and all(type(n) is str and 0 < len(n) <= 255 for n in names)
              and len(set(names)) == len(names), "PROBE_ACCEPTED_MODELS")
     _integer(deadline_ceiling_seconds, 7208, 86400)
+    _require(type(provider_name) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/ -]{0,191}", provider_name) is not None
+             and provider_name == provider_name.strip(), "PROBE_PROVIDER_NAME")
     endpoints = model["provider_order"]
     _require(type(endpoints) is list and len(endpoints) == 1, "PROBE_ROUTE")
     endpoint = _string(endpoints[0])
@@ -177,7 +180,7 @@ def compile_probe_plan(*, call_bytes: bytes, prompt_bytes: bytes, settings_bytes
     _require(len(calls) == 99 and set(calls) == set(prompts), "PROBE_INVENTORY")
     return ProbePlan(model_id, endpoint, expected_precision, expected_call_hash,
                      expected_prompt_hash, expected_settings_hash, MappingProxyType(calls), names,
-                     tuple(dict.fromkeys((_string(provider_name), endpoint))), deadline_ceiling_seconds)
+                     tuple(dict.fromkeys((provider_name, endpoint))), deadline_ceiling_seconds)
 
 
 @dataclass(frozen=True, slots=True)
