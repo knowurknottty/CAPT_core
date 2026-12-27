@@ -140,9 +140,9 @@ def test_pipe_success_replay_and_no_retry(tmp_path):
 
 @pytest.mark.parametrize("case,expected,reason",[
     ("eof","indeterminate","connection_lost"),
-    ("error","failed","terminal_error"),
+    ("error","indeterminate","terminal_error"),
     ("missing_usage","failed","unknown_usage"),
-    ("wrong_route","failed","invalid_response"),
+    ("wrong_route","failed","route_mismatch"),
     ("malformed","indeterminate","wire_malformed"),
 ])
 def test_failure_modes(case,expected,reason):

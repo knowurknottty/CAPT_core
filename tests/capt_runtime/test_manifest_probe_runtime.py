@@ -161,7 +161,7 @@ def test_pause_durable_holds_and_no_send():
 
 @pytest.mark.parametrize("outcome,expected,reason",[
     ("connection_lost","indeterminate","connection_lost"),
-    ("terminal_error","failed","terminal_error"),
+    ("terminal_error","indeterminate","terminal_error"),
     ("deadline","failed","deadline"),
     ("price_or_route_refusal","indeterminate","price_or_route_refusal"),
 ])

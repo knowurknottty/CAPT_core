@@ -177,7 +177,7 @@ class ProbeAttempt:
     reported_cost_units: int | None = None
 
     def __post_init__(self):
-        _require(self.state in {"reserved", "started", "passed", "failed", "indeterminate"},
+        _require(self.state in {"reserved", "started", "passed", "failed", "indeterminate", "reissue_exhausted"},
                  "PROBE_HISTORY")
         for value in (self.reported_tokens, self.reported_cost_units):
             if value is not None:

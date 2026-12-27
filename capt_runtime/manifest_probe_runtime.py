@@ -27,7 +27,7 @@ from .store import AppendRequest
 
 from .aggregates.offline_probe import (
     STREAM, KIND_STREAM, EVENTS, project, phase_liability, account_liability,
-    reduce_event, unresolved_ids,
+    reduce_event, unresolved_ids, _account_fenced,
 )
 
 
@@ -238,10 +238,12 @@ class OfflineProbeRuntime:
                        stream_mode="offline_pipe_sse")
             fault = None
             try:
-                phase = self.store.require_state(STREAM)["phases"][grant_id]
+                state = self.store.require_state(STREAM)
+                phase = state["phases"][grant_id]
                 fresh = self._now()
                 self._guard_grant(grant_id, phase, fresh)
-                _require(not phase["paused"] and phase["attempts"][attempt_id]["state"] == "started",
+                _require(not _account_fenced(state, phase["accountId"]), "R0_ACCOUNT_FENCED")
+                _require(fresh >= phase["lastEpoch"] and not phase["paused"] and phase["attempts"][attempt_id]["state"] == "started",
                          "R0_DISPATCH_FENCED")
             except Exception:
                 fault = "dispatch_fenced"
@@ -303,7 +305,9 @@ class OfflineProbeRuntime:
             # Check again after commit before calling even the synthetic adapter.
             fresh = self._now()
             self._guard_grant(grant_id, p, fresh)
-            latest = self.store.require_state(STREAM)["phases"][grant_id]
+            state = self.store.require_state(STREAM)
+            latest = state["phases"][grant_id]
+            _require(not _account_fenced(state, latest["accountId"]), "R0_ACCOUNT_FENCED")
             _require(not latest["paused"] and latest["attempts"][attempt_id]["state"] == "started"
                      and fresh >= latest["lastEpoch"], "R0_DISPATCH_FENCED")
         except Exception:
@@ -317,12 +321,19 @@ class OfflineProbeRuntime:
             now = self._now()
             if now < started or now < self.store.require_state(STREAM)["phases"][grant_id]["lastEpoch"]:
                 reason = "clock_disagreement"
+            elif result.first_event == "deadline" or now - started >= call.execution_seconds:
+                reason, outcome = "deadline", "failed"
             elif result.first_event == "connection_lost":
                 reason = "connection_lost"
             elif result.first_event == "terminal_error":
-                reason, outcome = "terminal_error", "failed"
-            elif result.first_event == "deadline" or now - started >= call.execution_seconds:
-                reason, outcome = "deadline", "failed"
+                # A callback is not provider-side proof of zero. Positive
+                # observations still establish that generation occurred.
+                reason = "terminal_error"
+                for value in (result.reported_tokens, result.reported_cost_units):
+                    if value is not None:
+                        _integer(value)
+                outcome = "failed" if (result.reported_tokens or 0) > 0 or (result.reported_cost_units or 0) > 0 else "indeterminate"
+                tokens, cost = result.reported_tokens, result.reported_cost_units
             elif result.first_event in {"complete", "price_or_route_refusal"}:
                 evidence = digest(result.response)
                 tokens, cost = result.reported_tokens, result.reported_cost_units
@@ -330,12 +341,15 @@ class OfflineProbeRuntime:
                     if value is not None:
                         _integer(value)
                 if result.first_event == "price_or_route_refusal":
-                    reason, outcome = "price_or_route_refusal", "indeterminate"
+                    reason, outcome = "price_or_route_refusal", "failed" if (tokens or 0) > 0 or (cost or 0) > 0 else "indeterminate"
+                elif ((result.model is not None and result.model != m["model"])
+                      or (result.endpoint is not None and result.endpoint != m["endpoint"])):
+                    reason, outcome = "route_mismatch", "failed"
                 elif tokens is None or cost is None:
                     reason, outcome = "unknown_usage", "failed"
                 elif (result.model == m["model"] and result.endpoint == m["endpoint"]
                       and type(result.overhead_tokens) is int and 0 <= result.overhead_tokens <= call.overhead_tokens
-                      and bool(result.response) and tokens <= call.token_limit and cost <= call.max_cost_units):
+                      and tokens <= call.token_limit and cost <= call.max_cost_units):
                     reason, outcome = "complete", "passed"
                 else:
                     reason, outcome = "invalid_response", "failed"
@@ -343,7 +357,9 @@ class OfflineProbeRuntime:
                 reason = "connection_lost"
         except Exception:
             # Unknown provider outcome, never leak arbitrary exception text.
-            reason, outcome, tokens, cost, evidence = "connection_lost", "indeterminate", None, None, None
+            now = self._now()
+            reason, outcome = ("deadline", "failed") if now - started >= call.execution_seconds else ("connection_lost", "indeterminate")
+            tokens, cost, evidence = None, None, None
         self._settle(grant_id, attempt_id, outcome=outcome, tokens=tokens, cost=cost,
                      evidence=evidence, reason=reason, actor=actor, command_id=command_id+"-settle")
         return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]

@@ -317,7 +317,8 @@
               "enum": [
                 "passed",
                 "failed",
-                "indeterminate"
+                "indeterminate",
+                "reissue_exhausted"
               ]
             },
             "reportedTokens": {
