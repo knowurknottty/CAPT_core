@@ -212,7 +212,7 @@ def _apply(state: ReplayState, envelope: Dict[str, Any]) -> None:
         )
     elif event_type == "HumanApprovalRevoked":
         nxt = HumanApprovalAggregate.revoke(existing(), payload["revocation"])
-    elif event_type == "HumanApprovalConsumed":
+    elif event_type in ("HumanApprovalConsumed", "HumanApprovalConsumedForCapability"):
         consumption = payload["consumption"]
         nxt = HumanApprovalAggregate.consume(
             existing(), consumption["useId"], consumption["consumedAt"]

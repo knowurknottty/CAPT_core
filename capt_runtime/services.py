@@ -1062,6 +1062,56 @@ class RuntimeService(object):
             "grantState": grant_state["grantState"],
         }
 
+    def issue_offline_probe_grant(
+        self, request_id: str, grant: Dict[str, Any], metadata: Dict[str, Any],
+        *, use_id: str, manifest_raw: bytes, call_bytes: bytes,
+        prompt_bytes: bytes, settings_bytes: bytes, model_key: str,
+        provider_name: str, expected_precision: str, running_commit: str,
+        manifest_id: str, credential_identity: str, account_identity: str,
+        expires_at_epoch: int, max_open: int, expected_actor_id: str,
+        now_epoch: int,
+    ) -> Dict[str, Any]:
+        """Commit an exact offline R0 grant, without creating a dispatch lease.
+
+        Trusted in-process development boundary only. The serving commit,
+        epoch and account identities still need host-side attestation before
+        a live admission command can be exposed.
+        """
+        from .manifest_probe_authority import (
+            KIND, utc_timestamp, validate_grant, verify_manifest,
+        )
+        from .manifest_execution_contract import _require
+
+        require("CapabilityGrant", grant)
+        require("CommandMetadata", metadata)
+        require_authority("issue_grant", metadata["actor"]["kind"])
+        with self.store.authority_section():
+            approval = self.store.require_state(HumanApprovalAggregate.stream_id(request_id))
+            commitments = approval.get("externalCommitments") or []
+            _require(len(commitments) == 1 and commitments[0].get("kind") == KIND,
+                     "R0_APPROVAL_COMMITMENT_REQUIRED")
+            verify_manifest(
+                manifest_raw, call_bytes=call_bytes, prompt_bytes=prompt_bytes,
+                settings_bytes=settings_bytes, model_key=model_key,
+                provider_name=provider_name, expected_precision=expected_precision,
+                running_commit=running_commit, expected_digest=commitments[0]["digest"],
+                manifest_id=manifest_id, credential_identity=credential_identity,
+                account_identity=account_identity, expires_at_epoch=expires_at_epoch,
+                max_open=max_open,
+            )
+            validate_grant(
+                grant, approval, raw=manifest_raw, manifest_id=manifest_id,
+                expires_at_epoch=expires_at_epoch, now_epoch=now_epoch,
+                expected_actor_id=expected_actor_id,
+            )
+            _require(metadata["issuedAt"] == utc_timestamp(now_epoch)
+                     and grant["issuedAt"] == metadata["issuedAt"]
+                     and grant["validFrom"] == metadata["issuedAt"],
+                     "R0_ISSUE_TIME")
+            return self.issue_grant_from_human_approval(
+                request_id, grant, metadata, use_id=use_id, now=utc_timestamp(now_epoch),
+            )
+
     def activate_lease(
         self, lease: Dict[str, Any], metadata: Dict[str, Any]
     ) -> Dict[str, Any]:
