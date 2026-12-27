@@ -105,8 +105,8 @@ final class CAPTRuntimeClientTests: XCTestCase {
     func testLongResponseWaitsOutlastTheRuntimeLimitsTheyWaitOn() {
         // Runtime defaults since 2026-12-27: compiler 480 s remote, model
         // runs 2400 s. The app must not give up before the runtime does.
-        XCTAssertEqual(CAPTRuntimeClient.piCommandResponseDeadlineSeconds, 1200)
-        XCTAssertEqual(CAPTRuntimeClient.approvedRunResponseDeadlineSeconds, 3600)
+        XCTAssertEqual(CAPTRuntimeClient.piCommandResponseDeadlineSeconds, 2400)
+        XCTAssertEqual(CAPTRuntimeClient.approvedRunResponseDeadlineSeconds, 14400)
         XCTAssertGreaterThan(CAPTRuntimeClient.piCommandResponseDeadlineSeconds, 480)
         XCTAssertGreaterThan(CAPTRuntimeClient.approvedRunResponseDeadlineSeconds, 2400)
     }
