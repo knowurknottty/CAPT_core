@@ -28,12 +28,12 @@ def test_catalog_get_is_read_only_exact_origin_no_prompt(monkeypatch):
         return _JsonResponse({"data":{"id":"deepseek/deepseek-v4.1-flash-1017","context_length":1048576}})
     monkeypatch.setattr(preflight.http_client,"open_url",fake)
     receipt=preflight.verify_openrouter_model("deepseek/deepseek-v4.1-flash-1017",api_key="fixture",modality="text")
-    assert receipt=={"model":"deepseek/deepseek-v4.1-flash-1017","modality":"text","available":True}
+    assert receipt=={"model":"deepseek/deepseek-v4.1-flash-1017","modality":"text","available":True,"contextLength":1048576}
     assert len(seen)==2
     url,method,headers,timeout=seen[0]
     assert url=="https://openrouter.ai/api/v1/model/deepseek/deepseek-v4.1-flash-1017"
     assert seen[1][0]=="https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1017/endpoints"
-    assert all(item[1]=="GET" and item[3]==6.0 for item in seen)
+    assert all(item[1]=="GET" and item[3]==24.0 for item in seen)
     assert "fixture" not in url and "fixture" not in seen[1][0]
 
 

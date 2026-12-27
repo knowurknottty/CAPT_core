@@ -6,7 +6,7 @@ from capt_runtime.drivers.provider import ProviderDriver, ProviderDriverFailure
 
 
 def test_default_provider_output_ceiling_is_tripled():
-    assert TokenCostGovernor().max_output_tokens_per_request == 49_152
+    assert TokenCostGovernor().max_output_tokens_per_request == 196_608
 
 
 def test_token_cost_governor_trips_on_request_cap():

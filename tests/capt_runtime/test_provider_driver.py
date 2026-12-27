@@ -70,7 +70,7 @@ def test_openrouter_driver_provenance_and_secret_not_persisted(tmp_path: Path):
         )
         assert _Server.seen["path"] == "/v1/chat/completions"
         assert _Server.seen["body"]["model"] == "deepseek/deepseek-v4-flash-0731"
-        assert _Server.seen["body"]["max_tokens"] == 49_152
+        assert _Server.seen["body"]["max_tokens"] == 196_608
         assert _Server.seen["body"]["reasoning"] == {"effort": "xhigh"}
         assert _Server.seen["auth"] == "Bearer " + secret
         assert out["state"] == "completed"
@@ -218,7 +218,7 @@ def test_provider_driver_http_timeout_uses_governed_work_order_budget(monkeypatc
 
 
 def test_provider_driver_timeout_defaults_to_legacy_bound_without_work_order_budget():
-    assert ProviderDriver._work_order_timeout_seconds({"contextSlice": {}}) == 120.0
+    assert ProviderDriver._work_order_timeout_seconds({"contextSlice": {}}) == 480.0
     assert ProviderDriver._work_order_timeout_seconds(
         {"contextSlice": {"budgets": {"maxSeconds": 600}}}
     ) == 600.0
@@ -251,7 +251,7 @@ def test_ollama_driver_uses_native_generate_endpoint(tmp_path: Path):
             "model": "local-model",
             "prompt": "minimal prompt",
             "stream": False,
-            "options": {"num_predict": 49_152},
+            "options": {"num_predict": 196_608},
         }
         assert _Server.seen["auth"] is None
         assert out["state"] == "completed"

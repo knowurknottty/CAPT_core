@@ -25,7 +25,8 @@ _DEFAULT_COMPILER_MAX_OUTPUT_TOKENS = 32_768
 # TokenCostGovernor's session count is CUMULATIVE over the sequential
 # OMNI/META/FORGE/SIGMA stages, not the provider's per-request context window.
 # A 128K session cap wrongly rejects the later stages of an otherwise valid run.
-_COMPILER_SESSION_TOKEN_CAP = 1_000_000
+# Raised 4x on 2026-12-27 (1M -> 4M); 1M had no measured basis.
+_COMPILER_SESSION_TOKEN_CAP = 4_000_000
 # Conservative fallback per-stage bound (token estimates, not model metadata):
 # 98K estimated input + up to 32K requested output <= 128K. This is separate
 # from the cumulative budget and still fails closed before any network call.
@@ -226,7 +227,8 @@ class OpenAICompatiblePromptCompilerTransport:
         # cloud-style 120 s response window. Keep the transport bounded, but
         # select the ceiling from the endpoint class rather than applying one
         # timeout to unlike execution environments.
-        default_timeout = 600 if selection.endpoint_class == "local" else 120
+        # Raised 4x on 2026-12-27 (600/120 -> 2400/480); neither was measured.
+        default_timeout = 2400 if selection.endpoint_class == "local" else 480
         self.timeout_seconds = int(default_timeout if timeout_seconds is None else timeout_seconds)
         if self.timeout_seconds <= 0:
             raise ValueError("prompt compiler timeout must be positive")

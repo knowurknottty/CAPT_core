@@ -15,10 +15,13 @@ class TokenCostGovernor:
     def __init__(
         self,
         *,
-        max_tokens_per_session: int = 1_000_000,
+        # 4x raised 2026-12-27 (operator request): the earlier 1M/49,152 values
+        # had no measured basis. Per-run usage is recorded against these
+        # ceilings so they can be tightened from real averages and peaks.
+        max_tokens_per_session: int = 4_000_000,
         max_cost_usd_per_session: float = 10.0,
         max_requests_per_session: int = 100,
-        max_output_tokens_per_request: int = 49_152,
+        max_output_tokens_per_request: int = 196_608,
         alert_cost_usd: Optional[float] = None,
         on_cost_alert: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:

@@ -73,7 +73,7 @@ class GeminiResumableUploadTransport:
 
     def _open(self, request: urllib.request.Request):
         from .media_execution import NoRedirectHandler
-        return urllib.request.build_opener(NoRedirectHandler()).open(request, timeout=120)
+        return urllib.request.build_opener(NoRedirectHandler()).open(request, timeout=480)  # 4x on 2026-12-27; 120 s unmeasured
 
     def start(self, *, origin: str, path: str, credential: str,
               mime: str, size: int, original_name: str) -> str:

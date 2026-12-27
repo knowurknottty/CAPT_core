@@ -77,7 +77,8 @@ def _rebound(store, intent, receipt, binding, context):
         provider=intent["provider"],
         model=intent["model"],
         requested_context_budget=32000,
-        requested_execution_seconds=600,
+        # Mirrors the request default (raised 600 -> 2400 on 2026-12-27).
+        requested_execution_seconds=2400,
         human_verification_required=True,
         executable="",
         staging_root=staging_root_for_ledger(store.path, receipt["driverRunId"]),
