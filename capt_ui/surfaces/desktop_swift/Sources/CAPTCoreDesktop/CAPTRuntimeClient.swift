@@ -31,8 +31,11 @@ public final class CAPTRuntimeClient: CAPTRuntimeCommanding {
     // A durable, separately admitted PI compilation can involve multiple
     // sequential remote stages; eight seconds is demonstrably insufficient.
     // These longer waits remain bounded and never trigger automatic retries.
-    public static let piCommandResponseDeadlineSeconds: TimeInterval = 300
-    public static let approvedRunResponseDeadlineSeconds: TimeInterval = 900
+    // Raised 4x on 2026-12-27 (300 -> 1200, 900 -> 3600): neither had a
+    // measured basis, and both sat below the runtime limits they wait on
+    // (prompt compiler 480 s remote, model runs 2400 s by default).
+    public static let piCommandResponseDeadlineSeconds: TimeInterval = 1200
+    public static let approvedRunResponseDeadlineSeconds: TimeInterval = 3600
 
     static func responseDeadlineSeconds(forCommand operation: String) -> TimeInterval {
         switch operation {

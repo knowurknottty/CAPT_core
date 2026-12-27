@@ -102,6 +102,15 @@ final class CAPTRuntimeClientTests: XCTestCase {
         )
     }
 
+    func testLongResponseWaitsOutlastTheRuntimeLimitsTheyWaitOn() {
+        // Runtime defaults since 2026-12-27: compiler 480 s remote, model
+        // runs 2400 s. The app must not give up before the runtime does.
+        XCTAssertEqual(CAPTRuntimeClient.piCommandResponseDeadlineSeconds, 1200)
+        XCTAssertEqual(CAPTRuntimeClient.approvedRunResponseDeadlineSeconds, 3600)
+        XCTAssertGreaterThan(CAPTRuntimeClient.piCommandResponseDeadlineSeconds, 480)
+        XCTAssertGreaterThan(CAPTRuntimeClient.approvedRunResponseDeadlineSeconds, 2400)
+    }
+
     func testSocketIOTimeoutAppliesToSendAndReceive() throws {
         var pair: [Int32] = [-1, -1]
         XCTAssertEqual(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
