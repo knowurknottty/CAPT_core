@@ -7,7 +7,9 @@ scratch budget, not an attestation of a real provider account.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from threading import Barrier
 import time
 
 from . import offline_probe_sse as wire
@@ -220,22 +222,73 @@ class OfflineProbeRuntime:
 
     def execute_stream(self, grant_id, attempt_id, *, body, transport, actor, command_id,
                        local_timeout=None):
-        """One offline pipe request; parser decisions are folded from durable raw bytes.
-
-        local_timeout can only shorten the manifest deadline. Pipe I/O is bounded,
-        but storage commit latency is a separate failure domain.
-        """
+        """One offline pipe request, admitted before this worker can send."""
         _require(type(transport) is OfflinePipe, "WIRE_TRANSPORT_ONLY")
         try:
             phase = self.store.require_state(STREAM)["phases"][grant_id]
-            m, plan = project(phase["manifestRaw"])
+            _, plan = project(phase["manifestRaw"])
             call = plan.calls[attempt_id]
             if local_timeout is not None:
                 _require(type(local_timeout) in {int, float} and 0 < local_timeout <= call.execution_seconds,
                          "WIRE_TIMEOUT")
-            deadline = time.monotonic() + (local_timeout if local_timeout is not None else call.execution_seconds)
             self.start(grant_id, attempt_id, body=body, actor=actor, command_id=command_id+"-start",
                        stream_mode="offline_pipe_sse")
+            return self._execute_started_stream(grant_id, attempt_id, body=body, transport=transport,
+                actor=actor, command_id=command_id, timeout=local_timeout or call.execution_seconds)
+        finally:
+            transport.close()
+
+    def execute_burst_streams(self, grant_id, *, requests, actor, command_id):
+        """Prestart the entire exact R0 burst before any peer can receive bytes.
+
+        No partial start is resumed after failure. Holds remain conservative.
+        This method is offline-only; request peers must be caller-owned pipes.
+        """
+        entries = tuple(requests)
+        phase = self.store.require_state(STREAM)["phases"][grant_id]
+        m, plan = project(phase["manifestRaw"])
+        expected = tuple(c for c in sorted(plan.calls.values(), key=lambda c: c.sequence)
+                         if c.role != "probe")
+        _require(len(entries) == len(expected) == 96 and m["max_open"] == 96, "R0_BURST_SIZE")
+        _require(all(type(entry) is tuple and len(entry) == 3 for entry in entries), "R0_BURST_ENTRY")
+        _require(all(type(t) is OfflinePipe for _, _, t in entries)
+                 and len({id(t) for _, _, t in entries}) == len(entries), "WIRE_TRANSPORT_ONLY")
+        try:
+            _require(all(i == c.invocation_id and type(body) is bytes and digest(body) == c.request_hash
+                         and phase["attempts"].get(i, {}).get("state") == "reserved"
+                         and not t.started and not t.closed
+                         for (i, body, t), c in zip(entries, expected)), "R0_BURST_BINDING")
+            for (i, body, _), c in zip(entries, expected):
+                self.start(grant_id, i, body=body, actor=actor,
+                           command_id=command_id+"-"+str(c.sequence)+"-start",
+                           stream_mode="offline_pipe_sse")
+            # All durable starts are now committed. Start all workers before
+            # letting any perform the final authority check / one-shot send.
+            release = Barrier(len(entries), timeout=30)
+            def worker(entry, call):
+                i, body, transport = entry
+                release.wait()
+                return self._execute_started_stream(
+                    grant_id, i, body=body, transport=transport, actor=actor,
+                    command_id=command_id+"-"+str(call.sequence), timeout=call.execution_seconds)
+            with ThreadPoolExecutor(max_workers=len(entries)) as pool:
+                try:
+                    tasks = [pool.submit(worker, entry, call) for entry, call in zip(entries, expected)]
+                except BaseException:
+                    release.abort()
+                    raise
+                return tuple(task.result() for task in tasks)
+        finally:
+            for _, _, transport in entries:
+                transport.close()
+
+    def _execute_started_stream(self, grant_id, attempt_id, *, body, transport, actor, command_id, timeout):
+        """Private single-owner continuation; never a public resume/send API."""
+        try:
+            phase = self.store.require_state(STREAM)["phases"][grant_id]
+            m, plan = project(phase["manifestRaw"])
+            call = plan.calls[attempt_id]
+            deadline = time.monotonic() + timeout
             fault = None
             try:
                 state = self.store.require_state(STREAM)
