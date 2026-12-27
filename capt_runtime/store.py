@@ -257,10 +257,25 @@ class EventStore(object):
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self._conn
-            except BaseException:
-                self._conn.execute("ROLLBACK")
+                self._conn.execute("COMMIT")
+            except BaseException as original:
+                # SQLITE_FULL, IOERR and several other errors can already
+                # have rolled back the transaction. Do not mask the actual
+                # cause with a second ROLLBACK. A failed COMMIT can also
+                # leave a transaction active; clean that up before reuse.
+                if self._conn.in_transaction:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.Error as rollback_error:
+                        # Never let an uncertain transaction be reused.
+                        try:
+                            self._conn.close()
+                        except sqlite3.Error:
+                            pass
+                        if hasattr(original, "add_note"):
+                            original.add_note("EventStore rollback failed; connection closed: "
+                                              + type(rollback_error).__name__)
                 raise
-            self._conn.execute("COMMIT")
 
     # -- reads -------------------------------------------------------------
 
