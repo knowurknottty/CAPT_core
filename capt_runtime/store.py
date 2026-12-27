@@ -92,6 +92,12 @@ CREATE TABLE IF NOT EXISTS provider_failure_diagnostics (
     driver_run_id TEXT PRIMARY KEY,
     record_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS provider_attempt_observations (
+    driver_run_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    record_json TEXT NOT NULL,
+    PRIMARY KEY(driver_run_id, attempt)
+);
 CREATE TABLE IF NOT EXISTS council_receipts (
     council_id TEXT PRIMARY KEY,
     submission_digest TEXT NOT NULL,
@@ -449,6 +455,64 @@ class EventStore(object):
             ).fetchone()
             return self._open_json(row["record_json"], table="provider_failure_diagnostics",
                                    column="record_json", key=driver_run_id) if row else None
+
+    def observe_provider_attempt(self, driver_run_id: str, attempt: int, record: Dict[str, Any]) -> None:
+        """Encrypted transport projection, bound to the durable physical attempt.
+
+        Not a chain event, charge settlement, raw response archive, or retry permit.
+        """
+        from . import provider_attempts as pa
+        from .driver_run import DriverRunAggregate
+        if not isinstance(driver_run_id, str) or not driver_run_id.startswith("dr-") or len(driver_run_id) > 128:
+            raise ValueError("INVALID_PROVIDER_DIAGNOSTIC_RUN_ID")
+        if type(attempt) is not int or not 1 <= attempt <= DriverRunAggregate.MAX_PROVIDER_HTTP_REQUESTS_PER_RUN:
+            raise ValueError("PROVIDER_ATTEMPT_INVALID")
+        clean = pa.snapshot(record["stage"], generation=record["generationId"],
+                            byte_count=record["responseBytesObserved"], digest=record["responsePrefixDigest"],
+                            prompt=record["reportedPromptTokens"], completion=record["reportedCompletionTokens"],
+                            cost=record["reportedCostUsd"], identity_conflict=record["identityConflict"])
+        if clean != record:
+            raise ValueError("PROVIDER_ATTEMPT_OBSERVATION_INVALID")
+        key = driver_run_id + ":" + str(attempt)
+        with self.transaction() as conn:
+            state = self.require_state(DriverRunAggregate.stream_id(driver_run_id))
+            if (state.get("driverId") != "provider" or state.get("state") != "running"
+                    or state.get("providerHttpRequestAttempts") != attempt
+                    or state.get("dispatchBoundary") != ("request_started" if clean["stage"] == "reserved" else "response_started")):
+                raise IntegrityViolation("PROVIDER_ATTEMPT_NOT_CURRENT")
+            row = conn.execute("SELECT record_json FROM provider_attempt_observations WHERE driver_run_id=? AND attempt=?",
+                               (driver_run_id, attempt)).fetchone()
+            if row:
+                old = self._open_json(row["record_json"], table="provider_attempt_observations",
+                                      column="record_json", key=key)
+                if old == clean:
+                    return
+                if (old["stage"] == "usage" or pa.STAGES[clean["stage"]] < pa.STAGES[old["stage"]]
+                        or clean["responseBytesObserved"] < old["responseBytesObserved"]
+                        or (old["generationId"] and old["generationId"] != clean["generationId"])
+                        or (clean["responseBytesObserved"] == old["responseBytesObserved"]
+                            and clean["responsePrefixDigest"] != old["responsePrefixDigest"])):
+                    raise IntegrityViolation("PROVIDER_ATTEMPT_OBSERVATION_REGRESSION")
+            elif clean["stage"] != "reserved":
+                raise IntegrityViolation("PROVIDER_ATTEMPT_RESERVATION_MISSING")
+            conn.execute("""INSERT INTO provider_attempt_observations(driver_run_id,attempt,record_json) VALUES (?,?,?)
+                            ON CONFLICT(driver_run_id,attempt) DO UPDATE SET record_json=excluded.record_json""",
+                         (driver_run_id, attempt, self._seal_json(clean, table="provider_attempt_observations",
+                                                                   column="record_json", key=key)))
+
+    def get_provider_attempt_usage(self, driver_run_id: str) -> Optional[Dict[str, Any]]:
+        from .provider_attempts import summarize
+        with self._lock:
+            state = self.load_state("driverrun-" + driver_run_id)
+            if not state or state.get("driverId") != "provider":
+                return None
+            rows = self._conn.execute(
+                "SELECT attempt, record_json FROM provider_attempt_observations WHERE driver_run_id=? ORDER BY attempt",
+                (driver_run_id,)).fetchall()
+            records = [{"attempt": r["attempt"], **self._open_json(
+                r["record_json"], table="provider_attempt_observations", column="record_json",
+                key=driver_run_id + ":" + str(r["attempt"]))} for r in rows]
+            return summarize(records, reserved=state.get("providerHttpRequestAttempts"))
 
     def begin_council_receipt(
         self, council_id: str, submission_digest: str, command_id: str,

@@ -393,6 +393,12 @@ def _validate_v2(
             duplicate_sources.append(source)
         seen_sources.add(source)
 
+    # Prefix selection is consistent with a model sorting candidates by
+    # utility before emitting them, so it is not proof of a sham selection.
+    # Make the shortcut observable without retroactively invalidating v2.
+    selected_ids = set(selected_sources.values())
+    prefix_ids = {f"C{i:04d}" for i in range(1, len(expected) + 1)}
+    prefix_selection = len(expected) > 1 and selected_ids == prefix_ids
     candidate_ortho = _orthogonality(
         candidates, compare_fields=_CANDIDATE_COMPARE_FIELDS
     )
@@ -443,6 +449,11 @@ def _validate_v2(
         "formatLint": format_lint,
         "formatLintCount": sum(len(v) for v in format_lint.values()),
         "selectedSources": selected_sources,
+        "selectionEvidence": {
+            "numericPrefixSelected": prefix_selection,
+            "selectionQualityVerified": False,
+            "status": "prefix_selection_unverified" if prefix_selection else "selection_unverified",
+        },
         "missingSourceVessels": sorted(set(missing_sources)),
         "duplicateSelectedSources": sorted(set(duplicate_sources)),
         "candidateOrthogonality": candidate_ortho,

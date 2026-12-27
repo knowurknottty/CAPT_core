@@ -241,3 +241,25 @@ def test_opaque_configuration_id_never_selects_reasoning_effort():
     assert legacy_cohort_configuration_reasoning_effort("high") == "high"
     assert legacy_cohort_configuration_reasoning_effort("max") == "xhigh"
     assert legacy_cohort_configuration_reasoning_effort(None) == ""
+
+
+def test_numeric_prefix_selection_does_not_prove_candidate_comparison():
+    from capt_runtime.vessel_charter import validate_vessel_text
+    spec = {"cohortId": "prefix", "configurationId": "test", "vesselsPerCohort": 2,
+            "vesselCharterPolicy": {"schemaVersion": "2.0.0", "candidateMultiplier": 2}}
+    text = """CAPT_CANDIDATE C0001 | AXIS=graph | MECH=neighborhood smoothing | FALSIFIER=fragmentation rises | DELTA=reject expansion
+CAPT_CANDIDATE C0002 | AXIS=storage | MECH=transaction compaction | FALSIFIER=rollback corrupts records | DELTA=restore journal
+CAPT_CANDIDATE C0003 | AXIS=network | MECH=packet batching | FALSIFIER=latency exceeds deadline | DELTA=reduce buffer
+CAPT_CANDIDATE C0004 | AXIS=authority | MECH=credential partition | FALSIFIER=permissions escape isolation | DELTA=revoke identity
+CAPT_CHARTER_AUDIT | candidates=4 | selected=2 | expansion_rounds=1
+CAPT_VESSEL prefix-v0001 | SOURCE=C0001 | WHO=analyst | WHAT=graph | WHY=clustering | HOW=neighborhood smoothing | AGAINST=fragmentation | BIAS=cosine | EVIDENCE=graph | INTERACTIONS=topology | FALSIFIER=fragmentation rises | DELTA=reject expansion
+CAPT_VESSEL prefix-v0002 | SOURCE=C0002 | WHO=engineer | WHAT=storage | WHY=durability | HOW=transaction compaction | AGAINST=corruption | BIAS=journal | EVIDENCE=database | INTERACTIONS=write lock | FALSIFIER=rollback corrupts records | DELTA=restore journal
+"""
+    r = validate_vessel_text(text, spec)
+    assert r["valid"]  # structural v2 compatibility, not quality verification
+    assert r["selectionEvidence"] == {
+        "numericPrefixSelected": True, "selectionQualityVerified": False,
+        "status": "prefix_selection_unverified"}
+    reordered = validate_vessel_text(text.replace("SOURCE=C0002", "SOURCE=C0003"), spec)
+    assert not reordered["selectionEvidence"]["numericPrefixSelected"]
+    assert not reordered["selectionEvidence"]["selectionQualityVerified"]
