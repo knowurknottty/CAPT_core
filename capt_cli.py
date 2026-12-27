@@ -633,6 +633,14 @@ def _cmd_ramp(args, as_json) -> int:
     return 1
 
 
+# How long `capt start` waits for a freshly spawned runtime service to answer
+# on its socket. Boot replays the ledger, so it grows with ledger size: on
+# 2026-12-27 a runtime at head 39451 took 16 s to open its socket, past the
+# old unmeasured 15 s wait, which made a governed release fail. Raised 4x
+# as an unproven limit; per-start boot times are not yet recorded.
+RUNTIME_START_HEALTH_TIMEOUT_S = 60.0
+
+
 def _cmd_ramp_start(args, paths, as_json) -> int:
     """Start the runtime service with default local state (background)."""
     from capt_runtime.cli_ramp import is_running
@@ -673,7 +681,7 @@ def _cmd_ramp_start(args, paths, as_json) -> int:
     except OSError:
         pass
     # Wait for the service to become healthy (bounded).
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + RUNTIME_START_HEALTH_TIMEOUT_S
     while time.monotonic() < deadline:
         if paths["sock"].exists() and is_running(paths["sock"]):
             from desktop.desktop_runtime_client import RuntimeClient

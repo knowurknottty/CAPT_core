@@ -40,3 +40,19 @@ def test_runtime_start_pins_source_checkout(tmp_path, monkeypatch):
     assert Path(observed["cwd"]).resolve() == Path(capt_cli.__file__).resolve().parent
     assert observed["argv"][1:3] == ["-m", "desktop.capt_runtime_service"]
     assert "PYTHONPATH" not in observed["env"]
+
+
+def test_runtime_start_health_wait_covers_measured_boot_and_fits_release_controller():
+    """`capt start` must outwait a real boot (16 s measured at head 39451) and
+    finish before the governed release controller's own start timeout."""
+    import importlib.util
+    from pathlib import Path
+    import capt_cli
+
+    assert capt_cli.RUNTIME_START_HEALTH_TIMEOUT_S >= 60.0
+    script = (Path(capt_cli.__file__).resolve().parent / "capt_ui" / "surfaces"
+              / "desktop_swift" / "script" / "governed_runtime_release.py")
+    spec = importlib.util.spec_from_file_location("_grr_for_start_wait", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.START_TIMEOUT_S >= capt_cli.RUNTIME_START_HEALTH_TIMEOUT_S + 5.0
