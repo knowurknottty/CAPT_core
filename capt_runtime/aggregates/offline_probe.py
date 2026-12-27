@@ -208,7 +208,7 @@ def reduce_event(current, event):
                 _stop_phase(p, plan, refusal)
             usage = observed["usage"]
             if (usage is not None and usage["cost"] is not None and
-                    usage["cost"] * c.token_limit > usage["total"] * c.max_cost_units):
+                    usage["cost"] > usage["prompt"] * c.prompt_rate_units + usage["completion"] * c.completion_rate_units):
                 _stop_phase(p, plan, "price_overrun", "not_sent_gate_failed" if c.role == "probe" else "not_sent_phase_ended")
             if ((observed["model"] is not None and observed["model"] not in m["accepted_model_names"])
                     or (observed["provider"] is not None and observed["provider"] not in m["accepted_provider_names"])):
@@ -246,7 +246,8 @@ def reduce_event(current, event):
                           "zero_usage", "price_overrun", "provider_cutoff", "usage_content_conflict"}:
                 _require(outcome == "failed" and evidence is not None, "R0_COMPLETION_EVIDENCE")
             if event.get("recovered") is True:
-                _require("wire" in attempt and attempt["wire"]["terminal"] is not None, "WIRE_RECOVERY_MODE")
+                _require("wire" in attempt and (attempt["wire"]["terminal"] is not None
+                         or wire.complete_usage(attempt["wire"])), "WIRE_RECOVERY_MODE")
             if "wire" in attempt:
                 faults = {"deadline", "connection_lost", "dispatch_fenced", "clock_disagreement",
                           "worker_lost", "wire_bound"}
@@ -258,6 +259,8 @@ def reduce_event(current, event):
                     _require(fault != "worker_lost", "WIRE_RECOVER_TERMINAL")
                 expected = wire.decision(attempt["wire"], m, c, fault)
                 _require((outcome, tokens, cost, evidence, reason) == expected, "WIRE_SETTLEMENT_EVIDENCE")
+            elif reason == "unknown_usage":
+                _require(tokens != 0 or cost != 0, "R0_UNKNOWN_ZERO_PROOF")
             elif reason == "worker_lost":
                 _require(outcome == "indeterminate" and tokens is None and cost is None
                          and evidence is None, "R0_RECOVERY_EVIDENCE")

@@ -41,6 +41,8 @@ class ProbeCall:
     prompt_hash: str
     request_hash: str
     request_bytes: bytes | None  # None only for digest-bound ledger projection
+    prompt_rate_units: int
+    completion_rate_units: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +126,9 @@ def compile_probe_plan(*, call_bytes: bytes, prompt_bytes: bytes, settings_bytes
     per_token = output_price * UNITS_PER_USD / 1_000_000
     _require(per_token == per_token.to_integral_value(), "PROBE_MONEY_UNIT")
     rate = _integer(int(per_token), 1)
+    input_per_token = prompt_price * UNITS_PER_USD / 1_000_000
+    _require(input_per_token == input_per_token.to_integral_value(), "PROBE_MONEY_UNIT")
+    input_rate = _integer(int(input_per_token), 1)
     sampling = {}
     for key, max_value in (("temperature", 2), ("top_p", 1)):
         v = model[key]
@@ -176,7 +181,7 @@ def compile_probe_plan(*, call_bytes: bytes, prompt_bytes: bytes, settings_bytes
         request = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
                              allow_nan=False).encode("utf-8")
         calls[i] = ProbeCall(i, sequence, wave, role, 2000, 500, gen, (gen*2+24)//25,
-                             2500+gen, (2500+gen)*rate, prompt_hash, digest(request), request)
+                             2500+gen, (2500+gen)*rate, prompt_hash, digest(request), request, input_rate, rate)
     _require(len(calls) == 99 and set(calls) == set(prompts), "PROBE_INVENTORY")
     return ProbePlan(model_id, endpoint, expected_precision, expected_call_hash,
                      expected_prompt_hash, expected_settings_hash, MappingProxyType(calls), names,

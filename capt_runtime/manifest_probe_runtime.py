@@ -284,7 +284,7 @@ class OfflineProbeRuntime:
         if "wire" in attempt:
             m, plan = project(phase["manifestRaw"])
             result = wire.decision(attempt["wire"], m, plan.calls[attempt_id],
-                                   None if attempt["wire"]["terminal"] is not None else "worker_lost")
+                                   None if attempt["wire"]["terminal"] is not None or wire.complete_usage(attempt["wire"]) else "worker_lost")
             return self._settle_wire(grant_id, attempt_id, result, actor, command_id, recovery=True)
         return self._settle(grant_id, attempt_id, outcome="indeterminate", tokens=None,
                             cost=None, evidence=None, reason="worker_lost", actor=actor,

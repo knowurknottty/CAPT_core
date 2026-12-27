@@ -123,7 +123,7 @@ def classify_refusal(error):
         return "key_refusal"
     if kind == "payment_required" or (kind is None and type(code) is int and code == 402):
         return "balance_refusal"
-    if kind in ("invalid_request", "not_found", "unprocessable") or (
+    if kind in ("invalid_request", "not_found", "unprocessable", "permission_denied") or (
             kind is None and type(code) is int and code in (400, 404, 422)):
         return "request_refusal"
     return None
@@ -148,6 +148,7 @@ def _event(w, raw):
             w[attr] = val
     has_error = payload.get("error") is not None
     if has_error:
+        _require(type(payload["error"]) is dict, "WIRE_ERROR_OBJECT")
         w["refusal"] = classify_refusal(payload["error"])
     choices = payload.get("choices", [])
     _require(type(choices) is list and len(choices) <= 1, "WIRE_CHOICES")
@@ -245,9 +246,17 @@ def ingest(previous, raw, sequence):
     return w
 
 
+def complete_usage(w):
+    return (w["terminal"] in {None, "done"} and w["finish"] not in {None, "error"}
+            and w["usage"] is not None and w["usage"]["cost"] is not None)
+
+
 def decision(w, manifest, call, fault=None):
     """Derive scores and accounting from persisted parser state, not callback claims."""
     evidence = w["chain"] if w["sequence"] else None
+    if complete_usage(w) and fault in {"connection_lost", "deadline", "worker_lost"}:
+        # The full durable response arrived before the subsequent fault.
+        fault = None
     if fault is not None:
         _require(fault in {"deadline", "connection_lost", "dispatch_fenced", "clock_disagreement",
                            "worker_lost", "wire_bound"}, "WIRE_FAULT")
@@ -255,23 +264,17 @@ def decision(w, manifest, call, fault=None):
     if w["terminal"] == "error":
         positive = (w["contentBytes"] or w["reasoningBytes"] or
                     (w["observedTokens"] or 0) or (w["observedCostUnits"] or 0))
-        # Zero is proof in this offline fixture only when the durable response
-        # explicitly identifies the generation and route and reports all zeros.
-        u = w["usage"]
+        # R10 v4: a stream's own reported zeros never establish zero usage.
         reason = "price_or_route_refusal" if w["refusal"] is not None else "terminal_error"
-        if (not positive and u is not None and u["total"] == 0 and u["cost"] == 0
-                and w["generationId"] is not None and w["model"] in manifest["accepted_model_names"]
-                and w["provider"] in manifest["accepted_provider_names"]):
-            return "reissue_exhausted", 0, 0, evidence, reason
         return ("failed" if positive else "indeterminate"), None, None, evidence, reason
-    if w["terminal"] != "done":
+    if w["terminal"] != "done" and not complete_usage(w):
         return "indeterminate", None, None, evidence, "wire_malformed"
     u = w["usage"]
     if w["finish"] not in {"stop", "length"}:
         positive = (w["contentBytes"] or w["reasoningBytes"] or
                     (w["observedTokens"] or 0) or (w["observedCostUnits"] or 0))
-        if w["finish"] is not None and positive:
-            return "failed", u["total"] if u else None, u["cost"] if u else None, evidence, "provider_cutoff"
+        if w["finish"] is not None:
+            return "failed", u["total"] if u and positive else None, u["cost"] if u and positive else None, evidence, "provider_cutoff"
         return "indeterminate", None, None, evidence, "wire_malformed"
     if w["finish"] == "length" and u is not None and u["completion"] < call.generated_tokens:
         return "failed", u["total"], u["cost"], evidence, "cutoff_below_limit"
@@ -284,12 +287,13 @@ def decision(w, manifest, call, fault=None):
         # Reported zero input on a complete, nonempty approved prompt is not
         # trustworthy billing proof. Keep full hold, preserve raw observation.
         return "failed", None, None, evidence, "zero_usage"
-    if w["contentBytes"] and (u["completion"] == 0 or u.get("reasoning") == u["completion"]):
+    if ((w["contentBytes"] or w["reasoningBytes"]) and u["completion"] == 0
+            or w["contentBytes"] and u.get("reasoning") == u["completion"]):
         # Nonempty visible text cannot have zero visible tokens. Avoid a
         # byte-to-token heuristic: actual local tokenizer reconciliation is
         # a separate gate. Keep liability until trustworthy usage arrives.
         return "failed", None, None, evidence, "usage_content_conflict"
-    if u["cost"] * call.token_limit > u["total"] * call.max_cost_units:
+    if u["cost"] > u["prompt"] * call.prompt_rate_units + u["completion"] * call.completion_rate_units:
         return "failed", u["total"], u["cost"], evidence, "price_overrun"
     valid = (w["generationId"] is not None and w["model"] in manifest["accepted_model_names"]
              and w["provider"] in manifest["accepted_provider_names"]  # approved names, no real precision proof

@@ -10,7 +10,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from .contracts import canonical_json
+from .contracts import canonical_json, SPEC
+from .offline_probe_sse import wire_bounds
 from .manifest_execution_contract import (
     _COMMIT, _SHA, _integer, _require, _string, digest,
 )
@@ -32,6 +33,8 @@ def manifest_bytes(plan: ProbePlan, *, manifest_id: str, code_commit: str,
                    expires_at_epoch: int, max_open: int) -> bytes:
     """Derive exact review bytes from the compiled plan, never caller totals."""
     calls = sorted(plan.calls.values(), key=lambda c: c.sequence)
+    schema_max = SPEC["types"]["OfflineProbeWireChunkPayload"]["properties"]["sequence"]["maximum"]
+    _require(all(wire_bounds(c.token_limit)[0] <= schema_max for c in calls), "R0_WIRE_SCHEMA_BOUND")
     return canonical_json({
         "schema": KIND,
         "manifest_id": _string(manifest_id),
@@ -63,6 +66,7 @@ def manifest_bytes(plan: ProbePlan, *, manifest_id: str, code_commit: str,
             "token_limit": c.token_limit, "max_cost_units": c.max_cost_units,
             "execution_seconds": c.execution_seconds, "prompt_hash": c.prompt_hash,
             "request_hash": c.request_hash,
+            "prompt_rate_units": c.prompt_rate_units, "completion_rate_units": c.completion_rate_units,
         } for c in calls],
     }).encode("utf-8")
 

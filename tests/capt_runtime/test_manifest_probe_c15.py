@@ -37,7 +37,7 @@ def test_complete_ending_is_distinct_from_route_pass(case):
     finally:
         with_store.close()
 
-@pytest.mark.parametrize("proof,expected", [(True,"reissue_exhausted"),(False,"indeterminate")])
+@pytest.mark.parametrize("proof,expected", [(True,"indeterminate"),(False,"indeterminate")])
 def test_error_zero_proof_not_default(proof,expected):
     store=EventStore(":memory:")
     try:
@@ -48,7 +48,7 @@ def test_error_zero_proof_not_default(proof,expected):
                          usage={"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"cost":0})
         r=run(h,[frame(error)])
         assert r["ending"] == expected and not r["probePassed"]
-        assert h.liability() == (Liability(0,0) if proof else Liability(3500,7686000))
+        assert h.liability() == Liability(3500,7686000)
         assert len(h.phase()["dispositions"]) == 99
         assert full_replay(store).aggregates[STREAM] == h.state()
     finally:

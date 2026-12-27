@@ -72,3 +72,19 @@ def test_j1_valid_long_stream_at_limit():
         assert full_replay(store).aggregates[STREAM]==h.state()
     finally:
         store.close()
+
+def test_j1_schema_accepts_late_durable_sequence():
+    from capt_runtime.contracts import require
+    with __import__("contextlib").closing(EventStore(":memory:")) as store:
+        h=Harness(store);h.probes();h.reserve(4)
+        h.runtime.start(h.key,"fixture-4",body=h.body(4),actor=EXEC,
+                        command_id="late-sequence-start",stream_mode="offline_pipe_sse")
+        # Real durable writes; deliberately tiny batches, no provider or wait.
+        token=frame({"choices":[{"delta":{"content":"x"},"finish_reason":None}]})
+        for seq in range(1,16386):
+            h.runtime._apply("offline_probe_wire_chunk",EXEC,"late-seq-"+str(seq),{
+                "eventType":"OfflineProbeWireChunk","grantId":h.key,"attemptId":"fixture-4",
+                "nowEpoch":h.now,"sequence":seq,"dataBase64":sse.encode(token)})
+        w=h.phase()["attempts"]["fixture-4"]["wire"]
+        assert w["sequence"]==16385 and w["contentBytes"]==16385
+        assert full_replay(store).aggregates[STREAM]==h.state()

@@ -150,7 +150,7 @@ def test_failure_modes(case,expected,reason):
     try:
         h=Harness(store);h.reserve(1)
         if case=="eof":
-            raw=stream(h,done=False)
+            raw=stream(h,done=False,usage=False)
         elif case=="error":
             raw=frame({"error":{"message":"private fixture error"},"choices":[{"finish_reason":"error","delta":{}}]})
         elif case=="missing_usage":
@@ -187,8 +187,8 @@ def test_overrun_retained_even_without_done():
     try:
         h=Harness(store);h.reserve(1)
         receipt=run(h,[stream(h,done=False,cost=0.01)])
-        assert receipt["reason"]=="connection_lost"
-        assert h.liability()==Liability(3500,100000000)
+        assert receipt["reason"]=="price_overrun" and receipt["ending"]=="valid"
+        assert h.liability()==Liability(100,100000000)
         assert h.phase()["overrun"]
     finally:
         store.close()

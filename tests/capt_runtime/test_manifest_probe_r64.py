@@ -104,3 +104,45 @@ def test_j13_visible_output_cannot_have_reported_zero_visible_tokens(completion,
         assert r["ending"]=="valid" and not r["probePassed"] and r["reason"]=="usage_content_conflict"
         assert h.liability()==Liability(3500,7686000)
         assert full_replay(store).aggregates[STREAM]==h.state()
+
+@pytest.mark.parametrize("full", [True,False])
+def test_r10_full_usage_without_done(full):
+    from test_manifest_probe_stream import stream, run
+    with closing(EventStore(":memory:")) as store:
+        h=Harness(store);h.reserve(1)
+        r=run(h,[stream(h,done=False,usage=full)])
+        assert r["ending"]==("valid" if full else "indeterminate")
+        assert r["probePassed"] is full
+        assert full_replay(store).aggregates[STREAM]==h.state()
+
+def test_r10_conflicting_usage_below_cap_cannot_pass():
+    from test_manifest_probe_stream import stream, run
+    with closing(EventStore(":memory:")) as store:
+        h=Harness(store);h.reserve(1)
+        raw=stream(h,done=False)+frame({"choices":[],"usage":{"prompt_tokens":70,"completion_tokens":31,
+                 "total_tokens":101,"cost":0.00000001}})
+        r=run(h,[raw])
+        assert r["ending"]=="indeterminate" and not r["probePassed"]
+        assert h.liability()==Liability(3500,7686000)
+
+def test_j17_false_error_is_malformed_not_provider_error():
+    from test_manifest_probe_stream import run
+    with closing(EventStore(":memory:")) as store:
+        h=Harness(store);h.reserve(1)
+        r=run(h,[frame({"error":False,"choices":[{"delta":{"content":"text"},"finish_reason":None}]})])
+        assert r["reason"]=="wire_malformed" and r["ending"]=="indeterminate"
+        assert h.liability()==Liability(3500,7686000)
+
+def test_j3_input_cannot_be_charged_output_rate():
+    from test_manifest_probe_stream import run
+    with closing(EventStore(":memory:")) as store:
+        h=Harness(store);h.reserve(1)
+        idn={"id":"j3-exact","model":h.plan.model,"provider":h.plan.endpoint}
+        raw=frame({**idn,"choices":[{"delta":{"content":"x"},"finish_reason":"stop"}]})
+        # 70*549 + 1*2196 = 40,626 units; 155,916 is below the old all-output ceiling.
+        raw+=frame({"choices":[],"usage":{"prompt_tokens":70,"completion_tokens":1,"total_tokens":71,"cost":0.0000155916}})
+        raw+=b"data: [DONE]\n\n"
+        r=run(h,[raw])
+        assert r["ending"]=="valid" and not r["probePassed"] and r["reason"]=="price_overrun"
+        assert r["reportedCostUnits"]==155916
+        assert h.phase()["paused"] and full_replay(store).aggregates[STREAM]==h.state()
