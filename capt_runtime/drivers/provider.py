@@ -5,6 +5,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import sys
 import threading
 import time
 import urllib.error
@@ -17,7 +18,7 @@ from ..provider_endpoint import endpoint_class
 from ..provider_model_preflight import ProviderModelPreflightError, verify_openrouter_model
 from ..resource_governor import BudgetCeilingExceeded, TokenCostGovernor
 from ..reasoning import normalize_reasoning_effort, openai_reasoning_fields
-from .. import http_client
+from .. import http_client, provider_attempts
 from ..provider_error_types import openrouter_embedded_error, openrouter_error_type
 
 DRIVER_ID = "provider"
@@ -80,6 +81,7 @@ class ProviderDriver:
         cohort_spec: Optional[Dict[str, Any]] = None,
         boundary_recorder=None,
         durable_boundary_reader=None,
+        attempt_observer=None,
     ):
         self.root = Path(staging_root)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -108,6 +110,7 @@ class ProviderDriver:
         self.cohort_spec = dict(cohort_spec) if isinstance(cohort_spec, dict) else None
         self._boundary_recorder = boundary_recorder
         self._durable_boundary_reader = durable_boundary_reader
+        self._attempt_observer = attempt_observer
         self.runs: Dict[str, Dict[str, Any]] = {}
         self._request_deadlines: Dict[str, float] = {}
         self._lock = threading.RLock()
@@ -250,14 +253,53 @@ class ProviderDriver:
             raise TimeoutError("provider DriverRun wall-clock budget exhausted")
         return max(0.001, remaining)
 
-    def _read_response_with_deadline(self, rid: str, response) -> bytes:
+    def _observe_attempt(self, rid, attempt, record):
+        # The governed host persists observations before forwarding them to
+        # in-memory diagnostics. An observation isn't authority to resend.
+        if self._attempt_observer is not None:
+            self._attempt_observer(rid, attempt, record)
+        with self._lock:
+            self.runs[rid].setdefault("attemptObservations", {})[attempt] = dict(record)
+
+    def _run_usage(self, rid):
+        with self._lock:
+            run = self.runs[rid]
+            records = [{"attempt": n, **r} for n, r in sorted(run.get("attemptObservations", {}).items())]
+            return provider_attempts.summarize(records, reserved=run.get("physicalRequestSlotsConsumed", 0))
+
+    def _read_response_with_deadline(self, rid: str, response, *, on_progress=None) -> bytes:
         remaining = self._remaining_request_timeout(rid)
         done = threading.Event()
+        stopped = threading.Event()
         payload = []
         errors = []
         def reader():
             try:
-                payload.append(response.read())
+                chunks = bytearray()
+                hasher = hashlib.sha256()
+                # HTTPResponse.read1 gives available bytes without waiting for
+                # the full response or a full 64 KiB buffer. Test adapters
+                # implementing only read() remain supported.
+                read1 = getattr(response, "read1", None)
+                while not stopped.is_set():
+                    chunk = read1(65536) if callable(read1) else response.read()
+                    if stopped.is_set():
+                        break
+                    if not chunk:
+                        # CPython read1 may silently return EOF early with a
+                        # Content-Length still outstanding.
+                        if isinstance(getattr(response, "length", None), int) and response.length > 0:
+                            raise ValueError("PROVIDER_RESPONSE_TRUNCATED")
+                        break
+                    if len(chunks) + len(chunk) > provider_attempts.MAX_RESPONSE_BYTES:
+                        raise ValueError("PROVIDER_RESPONSE_TOO_LARGE")
+                    chunks.extend(chunk)
+                    hasher.update(chunk)
+                    if on_progress is not None:
+                        on_progress(len(chunks), "sha256:" + hasher.hexdigest())
+                    if not callable(read1):
+                        break
+                payload.append(bytes(chunks))
             except Exception as exc:
                 errors.append(exc)
             finally:
@@ -265,6 +307,7 @@ class ProviderDriver:
         worker = threading.Thread(target=reader, daemon=True)
         worker.start()
         if not done.wait(timeout=remaining):
+            stopped.set()
             def closer():
                 try:
                     response.close()
@@ -388,6 +431,8 @@ class ProviderDriver:
         # The authoritative EventStore boundary is written before external I/O
         # and enforces the per-DriverRun attempt ceiling.
         self._note_dispatch_boundary(rid, "request_started")
+        attempt = attempts + 1
+        self._observe_attempt(rid, attempt, provider_attempts.snapshot("reserved"))
         try:
             outbound = dict(body)
             if self.provider_id == "openrouter" and url.endswith("/chat/completions"):
@@ -401,10 +446,18 @@ class ProviderDriver:
             response = http_client.open_url(
                 req, timeout=self._remaining_request_timeout(rid)
             )
-            self._note_dispatch_boundary(rid, "response_started")
             completed_read = False
             try:
-                raw_response = self._read_response_with_deadline(rid, response)
+                self._note_dispatch_boundary(rid, "response_started")
+                response_headers = getattr(response, "headers", None)
+                generation = provider_attempts.generation_id(
+                    response_headers.get("X-Generation-Id") if self.provider_id == "openrouter" and response_headers is not None else None
+                )
+                self._observe_attempt(rid, attempt, provider_attempts.snapshot("headers", generation=generation))
+                def progress(count, digest):
+                    self._observe_attempt(rid, attempt, provider_attempts.snapshot(
+                        "body", generation=generation, byte_count=count, digest=digest))
+                raw_response = self._read_response_with_deadline(rid, response, on_progress=progress)
                 completed_read = True
                 data = json.loads(raw_response.decode())
                 self._remaining_request_timeout(rid)
@@ -413,10 +466,20 @@ class ProviderDriver:
                 usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
                 p_token = usage.get("prompt_tokens", data.get("prompt_eval_count"))
                 c_token = usage.get("completion_tokens", data.get("eval_count"))
-                p_count = int(p_token) if isinstance(p_token, (int, float)) and p_token >= 0 else estimate
-                c_count = int(c_token) if isinstance(c_token, (int, float)) and c_token >= 0 else 0
-                raw_cost = usage.get("cost", usage.get("cost_usd"))
-                known_cost = isinstance(raw_cost, (int, float)) and raw_cost >= 0
+                reported_prompt = provider_attempts.token_count(p_token)
+                reported_completion = provider_attempts.token_count(c_token)
+                p_count = reported_prompt if reported_prompt is not None else estimate
+                c_count = reported_completion if reported_completion is not None else 0
+                raw_cost = provider_attempts.reported_cost(usage.get("cost", usage.get("cost_usd")))
+                known_cost = raw_cost is not None
+                body_generation = provider_attempts.generation_id(data.get("id")) if self.provider_id == "openrouter" else None
+                # Conflicting identifiers are not an attested billing join.
+                identity_conflict = bool(generation and body_generation and generation != body_generation)
+                self._observe_attempt(rid, attempt, provider_attempts.snapshot(
+                    "usage", generation=generation or body_generation, byte_count=len(raw_response),
+                    digest="sha256:" + hashlib.sha256(raw_response).hexdigest() if raw_response else None,
+                    prompt=reported_prompt, completion=reported_completion, cost=raw_cost,
+                    identity_conflict=identity_conflict))
                 self.governor.record_usage(
                     prompt_tokens=p_count, completion_tokens=c_count,
                     cost_usd=float(raw_cost) if known_cost else 0.0,
@@ -424,11 +487,20 @@ class ProviderDriver:
                     cost_known=known_cost or self.provider_id == "ollama",
                 )
                 self._note_dispatch_boundary(rid, "response_completed")
+                if identity_conflict:
+                    raise ProviderDriverFailure("provider generation identity conflict", diagnostic_code="PROVIDER_RESPONSE_INVALID", diagnostic_phase="response_body")
             finally:
-                if completed_read:
+                # The timed-out reader closes asynchronously to avoid blocking
+                # the deadline path. Every other failure closes here.
+                primary = sys.exc_info()[1]
+                if completed_read or not isinstance(primary, TimeoutError):
                     close_response = getattr(response, "close", None)
                     if callable(close_response):
-                        close_response()
+                        try:
+                            close_response()
+                        except Exception:
+                            if primary is None:
+                                raise
             if not isinstance(data, dict):
                 raise ProviderDriverFailure("provider returned non-object JSON")
             if self.provider_id == "openrouter" and self.base_url == "https://openrouter.ai/api/v1":
@@ -942,6 +1014,7 @@ class ProviderDriver:
                 "contextBudgetTokens": self._work_order_context_budget_tokens(wo),
                 "requestTimeoutBudgetSeconds": self.runs[rid].get("requestTimeoutBudgetSeconds"),
                 "resourceUsage": resource_receipt,
+                "runResourceUsage": self._run_usage(rid),
             },
         }
 
@@ -1157,5 +1230,6 @@ class ProviderDriver:
                 "providerFinishReason": self.runs[rid].get("providerFinishReason"),
                 "providerOutputLengthLimited": self.runs[rid].get("providerFinishReason") == "length",
                 "resourceUsage": resource_receipt,
+                "runResourceUsage": self._run_usage(rid),
             },
         }
