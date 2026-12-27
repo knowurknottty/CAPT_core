@@ -143,6 +143,12 @@ def normalize_cohort_spec(value: Any) -> Optional[Dict[str, Any]]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 24:
             raise ValueError("COHORT_PHYSICAL_PROVIDER_REQUEST_LIMIT_INVALID")
         normalized["maxPhysicalProviderRequests"] = limit
+    if "responseTransport" in value:
+        from .provider_text_stream import TRANSPORT
+        if (value["responseTransport"] != TRANSPORT or output_modality != "text"
+                or normalized.get("maxPhysicalProviderRequests") != 1):
+            raise ValueError("COHORT_RESPONSE_TRANSPORT_INVALID")
+        normalized["responseTransport"] = TRANSPORT
     return normalized
 
 
@@ -224,6 +230,8 @@ def compile_cohort_objective(
     spec = normalize_cohort_spec(cohort_spec)
     if spec is None:
         return base
+    if "responseTransport" in spec and provider != "openrouter":
+        raise ValueError("COHORT_RESPONSE_TRANSPORT_PROVIDER_INVALID")
     count = int(spec["vesselsPerCohort"])
     cohort_id = str(spec["cohortId"])
     first = f"{cohort_id}-v0001"

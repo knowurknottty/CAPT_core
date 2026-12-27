@@ -90,3 +90,93 @@ daemon tests require an AF_UNIX listener, which this execution environment
 could not bind (initial paths too long; shortened scratch path also
 returned EPERM). That suite must run on a suitable host; do not mark it
 passed or modify the sandbox to obtain a green result.
+
+## R2 — narrow approval-bound text stream (candidate, not activated)
+
+R2 addresses item 1 above **for one-request OpenRouter text cohorts only**.
+It does not silently change existing approvals or change the default
+response transport. The normalized, immutable HumanApproval cohort binding
+must explicitly contain:
+
+```json
+{
+  "cohortId": "example",
+  "vesselsPerCohort": 22,
+  "configurationId": "review",
+  "maxPhysicalProviderRequests": 1,
+  "responseTransport": "openrouter_sse_text_v1"
+}
+```
+
+The field changes the approval digest. Only the tool-free execution path
+may select it; exact canonical HTTPS chat-completions endpoint and persistent
+encrypted ledger observer/writer are required. It refuses incompatible
+tools, images, providers, multiple choices and absent capture facilities,
+before the physical request reservation. Old approvals lack the field and
+remain JSON. No feature flag or new approval was issued on the live host.
+
+The parser handles fragmented UTF-8, LF/CRLF, comment lines, multiline
+data events, terminal finish, the content-free accounting frame (including
+OpenRouter's repeated finish), and the DONE sentinel. It refuses malformed
+or duplicate JSON fields, conflicting canonical generation IDs, tool and
+non-text deltas, unexpected terminal transitions, or provider errors. No
+retry or automatic fallback. Successful stream transport requires a valid
+finish and DONE; even finish + usage without DONE remains indeterminate on
+this deliberately conservative general Core path. A content-filter finish
+also fails the call. Missing accounting remains unknown.
+
+Official provider references checked during implementation:
+- https://openrouter.ai/docs/api_reference/streaming
+- https://openrouter.ai/docs/cookbook/administration/usage-accounting
+
+Visible answer fragments are committed as encrypted rows with an
+authenticated per-attempt chain head **while reading**, before proceeding
+to the next event. The capture is deliberately *quarantined, unverified*
+and is not the normal finished artifact, a chain-ledger completion event,
+or an authorization to resend. It has exact UTF-8 byte/digest/fragment
+metadata; normal finished artifact text may use existing whitespace
+normalization. A premature failure creates no final answer artifact.
+The capture does not retain hidden reasoning, arbitrary header contents,
+raw SSE frames, provider errors or tool arguments. The exact supplied
+bearer credential is fenced even across event boundaries; a matching
+incomplete suffix may be withheld on loss. Arbitrary other secrets in
+model-visible output cannot be reliably detected, so capture requires the
+explicit new approval and encryption. Do not give an untrusted agent the
+ledger key.
+
+The per-attempt bound is 2 MiB visible UTF-8, 100,000 fragments/events,
+256 KiB per SSE event, and the existing 96 MiB wire ceiling. Reads and writes
+remain deadline bounded at the driver boundary; a storage call already
+in progress can complete after the deadline until the authoritative loss
+transition closes the writer. No proof of remote cancellation or no-bill
+is inferred. Provider buffering, incomplete events and uncommitted bytes
+remain unrecoverable. Sustained high-rate stream performance, overall
+disk quota, retention/purge policy and actual host IPC require further
+qualification; the cap is not a whole-ledger storage limit.
+
+Accounting is committed on arrival as a separate `accounting` observation,
+and charged once to the process-local governor. A later successful stream
+upgrades this to `usage` without charging twice; interrupted streams
+preserve the reported amounts without a completion boundary. If no usage
+arrives, cost remains unknown. This is not independent billing proof or
+a hard budget reservation.
+
+The read-only daemon query
+`{"op":"provider_text_capture_status","driverRunId":"dr-...","attempt":1}`
+returns verified retained-fragment metadata, not text. For trusted local
+recovery, EventStore.get_provider_text_capture(run_id, attempt) verifies
+the encrypted fragments against the encrypted head and returns unverified
+text along with its digest. A missing fragment/head or bad authenticated
+record fails closed. The projection is not an independently anchored
+ledger chain: wholesale deletion of both head and parts is not detectable
+by this projection alone. Typed operator-authorized text delivery and
+governed evidence ingestion remain open; no new remote text read was added.
+
+Verification includes real encrypted scratch EventStore, synthetic SSE
+transport, exact byte split including UTF-8/CRLF, standard driver submission,
+normal and incomplete stream, deadline after accounting, split credential
+echo, approval digest sensitivity, incompatible admissions, deleted-tail
+verification, and SIGKILL/reopen both after a visible fragment and after
+an accounting observation. No provider inference, keys, live grant,
+installation or activation. Actual daemon integration was not requalified
+here (R1 host bind restriction remains). Other R1 gaps remain outstanding.

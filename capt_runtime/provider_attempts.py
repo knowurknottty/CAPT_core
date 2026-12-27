@@ -6,7 +6,7 @@ import re
 
 _ID = re.compile(r"gen-[0-9A-Za-z_-]{1,120}\Z")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
-STAGES = {"reserved": 0, "headers": 1, "body": 2, "usage": 3}
+STAGES = {"reserved": 0, "headers": 1, "body": 2, "accounting": 3, "usage": 4}
 MAX_RESPONSE_BYTES = 96 * 1024 * 1024  # permits existing 64 MiB binary image in base64
 
 
@@ -34,7 +34,7 @@ def snapshot(stage, *, generation=None, byte_count=0, digest=None, prompt=None,
         raise ValueError("PROVIDER_ATTEMPT_DIGEST_INVALID")
     if stage in ("reserved", "headers") and byte_count:
         raise ValueError("PROVIDER_ATTEMPT_STAGE_INVALID")
-    if stage != "usage" and any(x is not None for x in (prompt, completion, cost)):
+    if stage not in ("accounting", "usage") and any(x is not None for x in (prompt, completion, cost)):
         raise ValueError("PROVIDER_ATTEMPT_STAGE_INVALID")
     if type(identity_conflict) is not bool or (identity_conflict and stage != "usage"):
         raise ValueError("PROVIDER_ATTEMPT_STAGE_INVALID")
@@ -60,6 +60,7 @@ def summarize(attempts, *, reserved):
         "requestsWithoutObservation": reserved - len(items) if known_count else None,
         "observedResponses": len([x for x in items if x["stage"] != "reserved"]),
         "completeUsageObservations": len([x for x in items if x["stage"] == "usage"]),
+        "interruptedAccountingObservations": len([x for x in items if x["stage"] == "accounting"]),
         "reportedPromptTokens": sum(prompts) if prompts else None,
         "reportedCompletionTokens": sum(completions) if completions else None,
         "reportedCostUsd": math.fsum(costs) if costs else None,
