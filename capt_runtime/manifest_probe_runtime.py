@@ -1,0 +1,260 @@
+"""Offline-only R0 authority ledger.
+
+One stream serializes all offline account budgets, grants and attempt IDs.
+No external provider, credential, HTTP request, lease or deployment is enabled.
+Replay folds the same transition function as admission. An account is a fixed
+scratch budget, not an attestation of a real provider account.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from . import commands, contracts
+from .aggregates import CapabilityAggregate, HumanApprovalAggregate
+from .authority import require_authority
+from .manifest_execution_contract import (
+    _COMMIT, _integer, _require, _string, digest,
+)
+from .manifest_probe_authority import (
+    CAPABILITY, OPERATION, SCOPE, commitment, utc_timestamp,
+    verify_manifest,
+)
+from .store import AppendRequest
+
+from .aggregates.offline_probe import (
+    STREAM, KIND_STREAM, EVENTS, project, phase_liability, account_liability,
+    reduce_event, unresolved_ids,
+)
+
+
+def validate_context(current, envelope, load_state):
+    """Validate durable authority at admission and replay, not merely caller intent."""
+    event = envelope["payload"]
+    typ = event["eventType"]
+    actor = envelope["actor"]
+    actions = {
+        "OfflineProbeAccountOpened": "offline_probe_open_account",
+        "OfflineProbePhaseAttached": "offline_probe_attach",
+        "OfflineProbeReserved": "offline_probe_reserve",
+        "OfflineProbeStarted": "offline_probe_start",
+        "OfflineProbePaused": "offline_probe_pause",
+        "OfflineProbeSettled": ("offline_probe_recover" if event.get("reason") == "worker_lost"
+                                else "offline_probe_settle"),
+    }
+    require_authority(actions[typ], actor["kind"])
+    if typ == "OfflineProbeAccountOpened":
+        return
+    now = event["nowEpoch"]
+    _require(envelope["occurredAt"] == utc_timestamp(now), "R0_EVENT_TIME")
+    phase = event if typ == "OfflineProbePhaseAttached" else current["phases"][event["grantId"]]
+    if actor["kind"] == "execution_plane":
+        _require(actor["actorId"] == phase["actorId"], "R0_EXECUTION_SUBJECT")
+    if typ in {"OfflineProbePhaseAttached", "OfflineProbeReserved", "OfflineProbeStarted"}:
+        grant = load_state(CapabilityAggregate.stream_id(event["grantId"]))
+        _require(grant is not None, "R0_GRANT_MISSING")
+        m, _ = project(phase["manifestRaw"])
+        validate_grant_snapshot(grant, phase, m, now)
+        approval = load_state(HumanApprovalAggregate.stream_id(grant["approvalRequestId"]))
+        _require(approval is not None and approval["state"] == "consumed"
+                 and approval["requestedCapability"] == CAPABILITY
+                 and approval["externalCommitments"] == grant["externalCommitments"],
+                 "R0_APPROVAL_NOT_CONSUMED")
+
+
+def validate_grant_snapshot(grant, phase, m, now):
+    _require(grant["grantState"] == "granted" and grant["revocation"] is None
+             and grant["lease"] is None, "R0_GRANT_INACTIVE")
+    _require(grant["capabilityId"] == CAPABILITY and grant["operations"] == [OPERATION]
+             and grant["scope"] == SCOPE and grant["maxUses"] == 99
+             and {"kind":"no_network"} in grant["conditions"], "R0_CAPABILITY")
+    _require(grant["subjectActorId"] == phase["actorId"], "R0_EXECUTION_SUBJECT")
+    _require(grant["externalCommitments"] == [commitment(phase["manifestRaw"].encode(),
+                                                         m["manifest_id"])], "R0_APPROVAL_BINDING")
+    _require(grant["validFrom"] <= utc_timestamp(now) < grant["validUntil"]
+             and grant["validUntil"] == utc_timestamp(m["expires_at_epoch"]), "R0_EXPIRED")
+
+
+@dataclass(frozen=True)
+class SyntheticResult:
+    """Only a test adapter may return this; no provider credentials or HTTP."""
+    first_event: str
+    response: bytes = b""
+    model: str | None = None
+    endpoint: str | None = None
+    overhead_tokens: int | None = None
+    reported_tokens: int | None = None
+    reported_cost_units: int | None = None
+
+
+class OfflineProbeRuntime:
+    def __init__(self, service, *, running_commit, clock):
+        self.service = service
+        self.store = service.store
+        self.running_commit = _string(running_commit, _COMMIT)
+        self.clock = clock
+
+    def _now(self):
+        return _integer(self.clock(), 1)
+
+    def _guard_grant(self, grant_id, phase, now):
+        stream = CapabilityAggregate.stream_id(grant_id)
+        version = self.store.aggregate_version(stream)
+        grant = self.store.require_state(stream)
+        m, _ = project(phase["manifestRaw"])
+        validate_grant_snapshot(grant, phase, m, now)
+        _require(m["code_commit"] == self.running_commit, "R0_RUNNING_COMMIT")
+        approval_stream = HumanApprovalAggregate.stream_id(grant["approvalRequestId"])
+        av = self.store.aggregate_version(approval_stream)
+        approval = self.store.require_state(approval_stream)
+        _require(approval["state"] == "consumed" and approval["externalCommitments"] ==
+                 grant["externalCommitments"], "R0_APPROVAL_NOT_CONSUMED")
+        return {stream: version, approval_stream: av}
+
+    def _apply(self, action, actor, command_id, event):
+        kind, actor_id = actor
+        require_authority(action, kind)
+        with self.store.authority_section():
+            version = self.store.aggregate_version(STREAM)
+            state = self.store.load_state(STREAM)
+            guards = {}
+            precommit = None
+            typ = event["eventType"]
+            now = self._now()
+            if "nowEpoch" in event:
+                event = dict(event, nowEpoch=now)
+            if typ == "OfflineProbePhaseAttached":
+                guards = self._guard_grant(event["grantId"], event, now)
+            elif typ != "OfflineProbeAccountOpened":
+                _require(state is not None and event["grantId"] in state["phases"], "R0_PHASE_MISSING")
+                phase = state["phases"][event["grantId"]]
+                if kind == "execution_plane":
+                    _require(actor_id == phase["actorId"], "R0_EXECUTION_SUBJECT")
+                if typ in {"OfflineProbeReserved", "OfflineProbeStarted"}:
+                    guards = self._guard_grant(event["grantId"], phase, now)
+            if guards:
+                bound_phase = event if typ == "OfflineProbePhaseAttached" else phase
+                manifest, _ = project(bound_phase["manifestRaw"])
+                def precommit():
+                    fresh = self._now()
+                    _require(now <= fresh < manifest["expires_at_epoch"], "R0_PRECOMMIT_TIME")
+            # No retry of commands that already changed state. Even if an
+            # idempotency record exists, the transition may not be repeated.
+            nxt = reduce_event(state, event)
+            metadata = commands.command(command_id, command_id,
+                commands.fingerprint(action, event), "offline-r0", actor_id, kind,
+                utc_timestamp(now))
+            envelope = commands.envelope(command_id+"-ev1", STREAM, typ, event,
+                                         metadata, utc_timestamp(now))
+            result = self.service._commit(
+                [AppendRequest(STREAM, KIND_STREAM, version, envelope, nxt)],
+                metadata, dispatch=False, expected_versions=guards, authority_precommit=precommit)
+            _require(result["status"] == "applied" and not result["replayed"], "R0_COMMAND_REPLAY")
+            return result
+
+    def open_account(self, *, account_id, token_limit, cost_limit, actor, command_id):
+        return self._apply("offline_probe_open_account", actor, command_id, {
+            "eventType":"OfflineProbeAccountOpened", "accountId":account_id,
+            "tokenLimit":token_limit, "costLimit":cost_limit})
+
+    def attach(self, *, grant_id, manifest_raw, actor_id, actor, command_id, **sources):
+        now = self._now()
+        m, _ = project(manifest_raw.decode())
+        verify_manifest(manifest_raw, running_commit=self.running_commit,
+                        expected_digest=digest(manifest_raw), manifest_id=m["manifest_id"],
+                        credential_identity=m["credential_identity"], account_identity=m["account_identity"],
+                        expires_at_epoch=m["expires_at_epoch"], max_open=m["max_open"], **sources)
+        return self._apply("offline_probe_attach", actor, command_id, {
+            "eventType":"OfflineProbePhaseAttached", "grantId":grant_id,
+            "manifestRaw":manifest_raw.decode(), "actorId":actor_id, "nowEpoch":now})
+
+    def reserve(self, grant_id, attempt_id, *, actor, command_id):
+        return self._apply("offline_probe_reserve", actor, command_id, {
+            "eventType":"OfflineProbeReserved", "grantId":grant_id,
+            "attemptId":attempt_id, "nowEpoch":self._now()})
+
+    def start(self, grant_id, attempt_id, *, body, actor, command_id):
+        _require(type(body) is bytes, "R0_REQUEST_BYTES")
+        return self._apply("offline_probe_start", actor, command_id, {
+            "eventType":"OfflineProbeStarted", "grantId":grant_id, "attemptId":attempt_id,
+            "requestDigest":digest(body), "nowEpoch":self._now()})
+
+    def pause(self, grant_id, *, actor, command_id):
+        return self._apply("offline_probe_pause", actor, command_id, {
+            "eventType":"OfflineProbePaused", "grantId":grant_id,
+            "reason":"operator_pause", "nowEpoch":self._now()})
+
+    def _settle(self, grant_id, attempt_id, *, outcome, tokens, cost, evidence, reason,
+                actor, command_id, recovery=False):
+        return self._apply("offline_probe_recover" if recovery else "offline_probe_settle",
+                           actor, command_id, {
+            "eventType":"OfflineProbeSettled", "grantId":grant_id, "attemptId":attempt_id,
+            "nowEpoch":self._now(), "outcome":outcome, "reportedTokens":tokens,
+            "reportedCostUnits":cost, "evidenceDigest":evidence, "reason":reason})
+
+    def recover_abandoned(self, grant_id, attempt_id, *, actor, command_id):
+        """Governance must establish that the scratch worker is no longer running."""
+        return self._settle(grant_id, attempt_id, outcome="indeterminate", tokens=None,
+                            cost=None, evidence=None, reason="worker_lost", actor=actor,
+                            command_id=command_id, recovery=True)
+
+    def execute(self, grant_id, attempt_id, *, body, provider, actor, command_id):
+        """Invoke exactly one synthetic provider callback after a fresh durable start.
+
+        No general transport adapter is supplied. Host-side isolation and exclusive
+        recovery authority are still qualification obligations.
+        """
+        self.start(grant_id, attempt_id, body=body, actor=actor, command_id=command_id+"-start")
+        p = self.store.require_state(STREAM)["phases"][grant_id]
+        m, plan = project(p["manifestRaw"])
+        call = plan.calls[attempt_id]
+        started = p["attempts"][attempt_id]["startedEpoch"]
+        reason, outcome, tokens, cost, evidence = "connection_lost", "indeterminate", None, None, None
+        try:
+            # A started record is a conservative possible-send boundary.
+            # Check again after commit before calling even the synthetic adapter.
+            fresh = self._now()
+            self._guard_grant(grant_id, p, fresh)
+            latest = self.store.require_state(STREAM)["phases"][grant_id]
+            _require(not latest["paused"] and latest["attempts"][attempt_id]["state"] == "started"
+                     and fresh >= latest["lastEpoch"], "R0_DISPATCH_FENCED")
+        except Exception:
+            self._settle(grant_id, attempt_id, outcome="indeterminate", tokens=None, cost=None,
+                         evidence=None, reason="dispatch_fenced", actor=actor,
+                         command_id=command_id+"-settle")
+            return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
+        try:
+            result = provider(body, call.execution_seconds)
+            _require(isinstance(result, SyntheticResult), "R0_SYNTHETIC_RESULT")
+            now = self._now()
+            if now < started or now < self.store.require_state(STREAM)["phases"][grant_id]["lastEpoch"]:
+                reason = "clock_disagreement"
+            elif result.first_event == "connection_lost":
+                reason = "connection_lost"
+            elif result.first_event == "terminal_error":
+                reason, outcome = "terminal_error", "failed"
+            elif result.first_event == "deadline" or now - started >= call.execution_seconds:
+                reason, outcome = "deadline", "failed"
+            elif result.first_event in {"complete", "price_or_route_refusal"}:
+                evidence = digest(result.response)
+                tokens, cost = result.reported_tokens, result.reported_cost_units
+                for value in (tokens, cost):
+                    if value is not None:
+                        _integer(value)
+                if result.first_event == "price_or_route_refusal":
+                    reason, outcome = "price_or_route_refusal", "indeterminate"
+                elif tokens is None or cost is None:
+                    reason, outcome = "unknown_usage", "failed"
+                elif (result.model == m["model"] and result.endpoint == m["endpoint"]
+                      and type(result.overhead_tokens) is int and 0 <= result.overhead_tokens <= call.overhead_tokens
+                      and bool(result.response) and tokens <= call.token_limit and cost <= call.max_cost_units):
+                    reason, outcome = "complete", "passed"
+                else:
+                    reason, outcome = "invalid_response", "failed"
+            else:
+                reason = "connection_lost"
+        except Exception:
+            # Unknown provider outcome, never leak arbitrary exception text.
+            reason, outcome, tokens, cost, evidence = "connection_lost", "indeterminate", None, None, None
+        self._settle(grant_id, attempt_id, outcome=outcome, tokens=tokens, cost=cost,
+                     evidence=evidence, reason=reason, actor=actor, command_id=command_id+"-settle")
+        return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]

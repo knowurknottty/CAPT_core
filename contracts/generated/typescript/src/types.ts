@@ -4,7 +4,7 @@
 // regenerate:     python3 contracts/tools/generate.py
 // drift check:    python3 contracts/tools/check_drift.py
 // schema version: 1.0.0
-// source digest:  sha256:a5ad1c4c74b65188944bfbed63394c5b9459ada5f3d5eed8bfec79eb65393d31
+// source digest:  sha256:1463393930946570570d7438a23e696c1415956b8bf2d1101a02748f035cb88c
 //
 // The JSON Schema source is normative (ADR-0101). Edits made here are
 // erased on the next generation and will fail the CI drift check.
@@ -457,6 +457,7 @@ export interface CheckpointManifest {
   readonly delegateAssignmentVersions?: readonly StreamVersionEntry[];
   readonly humanApprovalVersions?: readonly StreamVersionEntry[];
   readonly labBoardVersions?: readonly StreamVersionEntry[];
+  readonly offlineProbeVersions?: readonly StreamVersionEntry[];
   readonly promptProposalVersions?: readonly StreamVersionEntry[];
   readonly replayForkVersions?: readonly StreamVersionEntry[];
   readonly sandboxLeaseVersions?: readonly StreamVersionEntry[];
@@ -1758,6 +1759,12 @@ export interface EventEnvelope {
 /** Discriminated union on eventType. Ledger Finding C: no arbitrary event payload is permitted. */
 /** Discriminated on `eventType`. */
 export type EventPayload =
+  | OfflineProbeAccountOpenedPayload
+  | OfflineProbePhaseAttachedPayload
+  | OfflineProbeReservedPayload
+  | OfflineProbeStartedPayload
+  | OfflineProbeSettledPayload
+  | OfflineProbePausedPayload
   | MissionCreatedPayload
   | PolicyEvaluatedPayload
   | MissionStateChangedPayload
@@ -1824,7 +1831,7 @@ export type EventPayload =
   | MeetingEndedPayload;
 
 /** Closed set of authoritative event types. A driver-supplied name is not a member and is rejected by the store (ADR-0110). */
-export type EventType = "MissionCreated" | "PolicyEvaluated" | "MissionStateChanged" | "CheckpointCreated" | "MissionResumed" | "TaskCreated" | "TaskTransitioned" | "TaskResultSubmitted" | "CapabilityGranted" | "CapabilityLeaseActivated" | "CapabilityUseReserved" | "CapabilityUseFinalized" | "CapabilityReservationReconciled" | "CapabilityGrantRevoked" | "CapabilityLeaseRevoked" | "DriverRunCreated" | "DriverRunStateChanged" | "DriverRunDispatchBoundaryRecorded" | "ClaimCreated" | "EvidenceRecorded" | "ClaimVerified" | "ClaimGuardDecided" | "HumanApprovalRequested" | "HumanApprovalDecided" | "HumanApprovalRevoked" | "HumanApprovalConsumed" | "HumanApprovalConsumedForCapability" | "PromptProposalCreated" | "PromptProposalRevised" | "PromptProposalCancelled" | "ArtifactPromotionPrepared" | "ArtifactPromotionAuthorized" | "ArtifactPromotionAdopted" | "ArtifactPromotionDiscarded" | "CohortCreated" | "CohortSnapshotPersisted" | "CohortSteered" | "CouncilAdmitted" | "CouncilAnalysisRecorded" | "ReplayForkCreated" | "ToolExecutionPrepared" | "ToolExecutionAdmitted" | "ToolExecutionDispatching" | "ToolExecutionEffectObserved" | "ToolExecutionSettling" | "ToolExecutionTerminated" | "BotRegistered" | "CognitiveCandidateProposed" | "CognitiveCandidateDecided" | "SkillCandidateCreated" | "SkillCandidateTransitioned" | "LabBoardItemCreated" | "LabBoardItemTransitioned" | "DelegateAssigned" | "DelegateAssignmentTransitioned" | "CloudflareResourceAdoptionApprovalConsumed" | "CloudflareResourceBindingCreated" | "SandboxLeaseReserved" | "SandboxLeaseTransitioned" | "MeetingLedgerBound" | "MeetingConvened" | "MeetingJoined" | "MeetingContributionRecorded" | "MeetingEnded";
+export type EventType = "MissionCreated" | "PolicyEvaluated" | "MissionStateChanged" | "CheckpointCreated" | "MissionResumed" | "TaskCreated" | "TaskTransitioned" | "TaskResultSubmitted" | "CapabilityGranted" | "CapabilityLeaseActivated" | "CapabilityUseReserved" | "CapabilityUseFinalized" | "CapabilityReservationReconciled" | "CapabilityGrantRevoked" | "CapabilityLeaseRevoked" | "DriverRunCreated" | "DriverRunStateChanged" | "DriverRunDispatchBoundaryRecorded" | "ClaimCreated" | "EvidenceRecorded" | "ClaimVerified" | "ClaimGuardDecided" | "HumanApprovalRequested" | "HumanApprovalDecided" | "HumanApprovalRevoked" | "HumanApprovalConsumed" | "HumanApprovalConsumedForCapability" | "PromptProposalCreated" | "PromptProposalRevised" | "PromptProposalCancelled" | "ArtifactPromotionPrepared" | "ArtifactPromotionAuthorized" | "ArtifactPromotionAdopted" | "ArtifactPromotionDiscarded" | "CohortCreated" | "CohortSnapshotPersisted" | "CohortSteered" | "CouncilAdmitted" | "CouncilAnalysisRecorded" | "ReplayForkCreated" | "ToolExecutionPrepared" | "ToolExecutionAdmitted" | "ToolExecutionDispatching" | "ToolExecutionEffectObserved" | "ToolExecutionSettling" | "ToolExecutionTerminated" | "BotRegistered" | "CognitiveCandidateProposed" | "CognitiveCandidateDecided" | "SkillCandidateCreated" | "SkillCandidateTransitioned" | "LabBoardItemCreated" | "LabBoardItemTransitioned" | "DelegateAssigned" | "DelegateAssignmentTransitioned" | "CloudflareResourceAdoptionApprovalConsumed" | "CloudflareResourceBindingCreated" | "SandboxLeaseReserved" | "SandboxLeaseTransitioned" | "MeetingLedgerBound" | "MeetingConvened" | "MeetingJoined" | "MeetingContributionRecorded" | "MeetingEnded" | "OfflineProbeAccountOpened" | "OfflineProbePhaseAttached" | "OfflineProbeReserved" | "OfflineProbeStarted" | "OfflineProbeSettled" | "OfflineProbePaused";
 export const EventTypeValues = [
   "MissionCreated",
   "PolicyEvaluated",
@@ -1890,6 +1897,12 @@ export const EventTypeValues = [
   "MeetingJoined",
   "MeetingContributionRecorded",
   "MeetingEnded",
+  "OfflineProbeAccountOpened",
+  "OfflineProbePhaseAttached",
+  "OfflineProbeReserved",
+  "OfflineProbeStarted",
+  "OfflineProbeSettled",
+  "OfflineProbePaused",
 ] as const;
 
 /** EvidenceRecordedPayload */
@@ -2053,6 +2066,61 @@ export interface MissionStateChangedPayload {
   readonly fromState: MissionState;
   readonly reason: string;
   readonly toState: MissionState;
+}
+
+/** OfflineProbeAccountOpenedPayload */
+export interface OfflineProbeAccountOpenedPayload {
+  readonly accountId: string;
+  readonly costLimit: number;
+  readonly eventType: "OfflineProbeAccountOpened";
+  readonly tokenLimit: number;
+}
+
+/** OfflineProbePausedPayload */
+export interface OfflineProbePausedPayload {
+  readonly eventType: "OfflineProbePaused";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+  readonly reason: string;
+}
+
+/** OfflineProbePhaseAttachedPayload */
+export interface OfflineProbePhaseAttachedPayload {
+  readonly actorId: string;
+  readonly eventType: "OfflineProbePhaseAttached";
+  readonly grantId: string;
+  readonly manifestRaw: string;
+  readonly nowEpoch: number;
+}
+
+/** OfflineProbeReservedPayload */
+export interface OfflineProbeReservedPayload {
+  readonly attemptId: string;
+  readonly eventType: "OfflineProbeReserved";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+}
+
+/** OfflineProbeSettledPayload */
+export interface OfflineProbeSettledPayload {
+  readonly attemptId: string;
+  readonly eventType: "OfflineProbeSettled";
+  readonly evidenceDigest: string | null;
+  readonly grantId: string;
+  readonly nowEpoch: number;
+  readonly outcome: string;
+  readonly reason: string;
+  readonly reportedCostUnits: number | null;
+  readonly reportedTokens: number | null;
+}
+
+/** OfflineProbeStartedPayload */
+export interface OfflineProbeStartedPayload {
+  readonly attemptId: string;
+  readonly eventType: "OfflineProbeStarted";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+  readonly requestDigest: Digest;
 }
 
 /** PolicyEvaluatedPayload */

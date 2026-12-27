@@ -39,7 +39,7 @@ class ProbeCall:
     max_cost_units: int
     prompt_hash: str
     request_hash: str
-    request_bytes: bytes
+    request_bytes: bytes | None  # None only for digest-bound ledger projection
 
 
 @dataclass(frozen=True, slots=True)

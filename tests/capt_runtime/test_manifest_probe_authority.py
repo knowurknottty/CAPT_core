@@ -7,6 +7,7 @@ import os
 
 import pytest
 
+from capt_runtime import commands
 from capt_runtime.aggregates import CapabilityAggregate, HumanApprovalAggregate
 from capt_runtime.errors import AuthorityViolation
 from capt_runtime.manifest_execution_contract import ManifestDenied, digest
@@ -32,7 +33,8 @@ def isolated_state_key(monkeypatch):
 
 
 def fixture(store, raw_sources=None, model_key="FIX", provider_name="Fixture",
-            precision="fp8", code_commit=COMMIT):
+            precision="fp8", code_commit=COMMIT, namespace="",
+            account_identity="offline-fixture-account", max_open=96):
     c, p, s = sources() if raw_sources is None else raw_sources
     plan = compile_probe_plan(
         call_bytes=c, prompt_bytes=p, settings_bytes=s,
@@ -43,14 +45,14 @@ def fixture(store, raw_sources=None, model_key="FIX", provider_name="Fixture",
     scope = dict(SCOPE)
     inputs = dict(call_bytes=c, prompt_bytes=p, settings_bytes=s, model_key=model_key,
                   provider_name=provider_name, expected_precision=precision, running_commit=code_commit,
-                  manifest_id="r0-fixture", credential_identity="offline-fixture-key-id",
-                  account_identity="offline-fixture-account", expires_at_epoch=EXPIRES,
-                  max_open=96, expected_actor_id="exec-cvw", now_epoch=ISSUED)
+                  manifest_id="r0-fixture"+namespace, credential_identity="offline-fixture-key-id",
+                  account_identity=account_identity, expires_at_epoch=EXPIRES,
+                  max_open=max_open, expected_actor_id="exec-cvw", now_epoch=ISSUED)
     raw = manifest_bytes(
         plan, manifest_id=inputs["manifest_id"], code_commit=code_commit,
         credential_identity=inputs["credential_identity"],
         account_identity=inputs["account_identity"],
-        expires_at_epoch=EXPIRES, max_open=96,
+        expires_at_epoch=EXPIRES, max_open=max_open,
     )
     inputs["manifest_raw"] = raw
     bindings = [commitment(raw, inputs["manifest_id"])]
@@ -68,22 +70,31 @@ def fixture(store, raw_sources=None, model_key="FIX", provider_name="Fixture",
     g.update(scope=scope, capabilityId=CAPABILITY, operations=[OPERATION],
              conditions=conditions, maxUses=99, externalCommitments=bindings,
              validFrom=g["issuedAt"])
+    if namespace:
+        for obj in (i, pd, g):
+            for field in ("missionId", "taskId", "requestId", "approvalRequestId",
+                          "policyDecisionId", "grantId", "correlationId"):
+                if field in obj:
+                    obj[field] += namespace
     svc = RuntimeService(store)
-    svc.create_mission_with_approval(i, meta("create-r0", "human", "captain"))
+    svc.create_mission_with_approval(i, meta("create-r0"+namespace, "human", "captain"))
     svc.submit_human_approval_decision({
         "schemaVersion": "1.0.0", "requestId": i["requestId"],
         "decision": "approve", "operatorId": "captain",
         "decidedAt": "2026-09-28T03:00:05Z", "note": "Synthetic offline R0 fixture.",
-        "idempotencyKey": "r0-decision-1", "correlationId": i["correlationId"],
+        "idempotencyKey": "r0-decision-1"+namespace, "correlationId": i["correlationId"],
         "sessionId": "session-r0",
-    }, meta("decide-r0", "human", "captain"), now="2026-09-28T03:00:05Z")
-    svc.evaluate_policy(pd, meta("policy-r0", "governance_kernel", "gov-1"))
+    }, meta("decide-r0"+namespace, "human", "captain"), now="2026-09-28T03:00:05Z")
+    svc.evaluate_policy(pd, meta("policy-r0"+namespace, "governance_kernel", "gov-1"))
     return svc, i["requestId"], g, inputs
 
 
 def issue(svc, request, g, inputs, name="grant-r0"):
+    metadata = grant_meta(name, g, "approval-to-r0")
+    metadata["operationFingerprint"] = commands.fingerprint(
+        "issue_grant_from_human_approval", {"requestId":request,"grant":g,"useId":"approval-to-r0"})
     return svc.issue_offline_probe_grant(
-        request, g, grant_meta(name, g, "approval-to-r0"), use_id="approval-to-r0",
+        request, g, metadata, use_id="approval-to-r0",
         **inputs,
     )
 

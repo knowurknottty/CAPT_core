@@ -11,7 +11,7 @@ explicit service method here, so cross-aggregate coupling is enumerable.
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from . import commands
 from .aggregates import (
@@ -51,12 +51,16 @@ class RuntimeService(object):
         appends: List[AppendRequest],
         metadata: Dict[str, Any],
         dispatch: bool = True,
+        *, expected_versions: Optional[Dict[str, int]] = None,
+        authority_precommit: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         result = self.store.commit_command(
             appends,
             metadata["idempotencyKey"],
             metadata["operationFingerprint"],
             metadata["commandId"],
+            **({"expected_versions": expected_versions} if expected_versions else {}),
+            **({"authority_precommit": authority_precommit} if authority_precommit else {}),
         )
         if dispatch:
             # Strictly AFTER commit returns (spec invariant 10).
@@ -1112,6 +1116,11 @@ class RuntimeService(object):
                 request_id, grant, metadata, use_id=use_id, now=utc_timestamp(now_epoch),
             )
 
+    def offline_probe_runtime(self, *, running_commit: str, clock):
+        """Trusted in-process qualification surface; no live provider adapter."""
+        from .manifest_probe_runtime import OfflineProbeRuntime
+        return OfflineProbeRuntime(self, running_commit=running_commit, clock=clock)
+
     def activate_lease(
         self, lease: Dict[str, Any], metadata: Dict[str, Any]
     ) -> Dict[str, Any]:
@@ -1123,6 +1132,9 @@ class RuntimeService(object):
 
         stream = CapabilityAggregate.stream_id(lease["grantId"])
         expected = self.store.aggregate_version(stream)
+        from .manifest_probe_authority import CAPABILITY
+        if self.store.require_state(stream).get("capabilityId") == CAPABILITY:
+            raise AuthorityViolation("OFFLINE_PROBE_GENERIC_LEASE_FORBIDDEN")
         state = CapabilityAggregate.activate_lease(
             self.store.require_state(stream), lease
         )

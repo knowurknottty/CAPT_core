@@ -72,7 +72,13 @@
         "MeetingConvened",
         "MeetingJoined",
         "MeetingContributionRecorded",
-        "MeetingEnded"
+        "MeetingEnded",
+        "OfflineProbeAccountOpened",
+        "OfflineProbePhaseAttached",
+        "OfflineProbeReserved",
+        "OfflineProbeStarted",
+        "OfflineProbeSettled",
+        "OfflineProbePaused"
       ]
     },
     "EventPayload": {
@@ -80,6 +86,249 @@
       "description": "Discriminated union on eventType. Ledger Finding C: no arbitrary event payload is permitted.",
       "x-discriminator": "eventType",
       "oneOf": [
+        {
+          "title": "OfflineProbeAccountOpenedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "accountId",
+            "tokenLimit",
+            "costLimit"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "OfflineProbeAccountOpened"
+            },
+            "accountId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "tokenLimit": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "costLimit": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          }
+        },
+        {
+          "title": "OfflineProbePhaseAttachedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "manifestRaw",
+            "actorId",
+            "nowEpoch"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "OfflineProbePhaseAttached"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "manifestRaw": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000000
+            },
+            "actorId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          }
+        },
+        {
+          "title": "OfflineProbeReservedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "attemptId",
+            "nowEpoch"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "OfflineProbeReserved"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "attemptId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          }
+        },
+        {
+          "title": "OfflineProbeStartedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "attemptId",
+            "nowEpoch",
+            "requestDigest"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "OfflineProbeStarted"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "attemptId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "requestDigest": {
+              "$ref": "common.schema.json#/$defs/Digest"
+            }
+          }
+        },
+        {
+          "title": "OfflineProbeSettledPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "attemptId",
+            "nowEpoch",
+            "outcome",
+            "reportedTokens",
+            "reportedCostUnits",
+            "evidenceDigest",
+            "reason"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "OfflineProbeSettled"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "attemptId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "outcome": {
+              "type": "string",
+              "enum": [
+                "passed",
+                "failed",
+                "indeterminate"
+              ]
+            },
+            "reportedTokens": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "reportedCostUnits": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "evidenceDigest": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        },
+        {
+          "title": "OfflineProbePausedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "nowEpoch",
+            "reason"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "OfflineProbePaused"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        },
         {
           "title": "MissionCreatedPayload",
           "type": "object",

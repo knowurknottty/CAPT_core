@@ -561,6 +561,21 @@ class EventStore(object):
             or envelope["payload"]["eventType"] in MEETING_EVENT_TYPES
         ):
             raise IntegrityViolation("meeting event requires a bound private ledger")
+        from .manifest_probe_runtime import STREAM, KIND_STREAM, EVENTS, reduce_event, validate_context
+        relevant = (append.stream_id.startswith("offline_probe-")
+                    or envelope["streamId"].startswith("offline_probe-")
+                    or append.kind == KIND_STREAM or envelope["eventType"] in EVENTS
+                    or envelope["payload"]["eventType"] in EVENTS)
+        if relevant:
+            if not (append.stream_id == envelope["streamId"] == STREAM
+                    and append.kind == KIND_STREAM and envelope["eventType"] in EVENTS
+                    and envelope["payload"]["eventType"] == envelope["eventType"]):
+                raise IntegrityViolation("offline probe event/stream mismatch")
+            current = self.load_state(STREAM)
+            validate_context(current, envelope, self.load_state)
+            expected = reduce_event(current, envelope["payload"])
+            if expected != append.state:
+                raise IntegrityViolation("offline probe state does not follow event")
 
     def commit_command(
         self,
@@ -568,6 +583,8 @@ class EventStore(object):
         idempotency_key: str,
         operation_fingerprint: str,
         command_id: str,
+        *, expected_versions: Optional[Dict[str, int]] = None,
+        authority_precommit: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         """Steps 1-6 of the transaction rule, atomically.
 
@@ -620,6 +637,20 @@ class EventStore(object):
                     replayed["status"] = "idempotent"
                     replayed["replayed"] = True
                     return replayed
+
+                # Read-only authority streams are guarded in the same write
+                # transaction as the effect ledger. A concurrent revocation
+                # cannot slip between snapshot validation and commit.
+                for stream_id, expected in (expected_versions or {}).items():
+                    row = conn.execute(
+                        "SELECT version FROM aggregates WHERE stream_id = ?", (stream_id,)
+                    ).fetchone()
+                    actual = int(row["version"]) if row else 0
+                    if actual != expected:
+                        raise ConcurrencyConflict(stream_id, expected, actual)
+
+                if authority_precommit is not None:
+                    authority_precommit()
 
                 chain = self.head_chain()
                 written: List[Dict[str, Any]] = []
@@ -726,6 +757,8 @@ class EventStore(object):
                         written[-1]["globalSequence"] if written else None,
                     ),
                 )
+                if authority_precommit is not None:
+                    authority_precommit()
 
             return result
 
