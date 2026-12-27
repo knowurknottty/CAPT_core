@@ -65,6 +65,9 @@ _VALID_OPS = (
     "request_standup_grant",
     "reserve_standup_turn",
     "finalize_standup_turn",
+    "request_model_round_grant",
+    "reserve_model_round_call",
+    "finalize_model_round_call",
     "register_bot",
     "operator_chat_new",
     "operator_execution_config_set",
@@ -350,6 +353,22 @@ class RuntimeCommandService:
                     stream = "capability-" + result["grantId"]
                 else:
                     result = finalize_standup_turn(self.svc, cmd["payload"], meta)
+                    stream = "capability-" + result["grantId"]
+                return self._receipt(cmd, status="accepted", classification="accepted",
+                    result=result, stream_id=stream)
+            if op in ("request_model_round_grant", "reserve_model_round_call",
+                      "finalize_model_round_call"):
+                from capt_runtime.model_round_grant import (
+                    finalize_round_call, request_model_round_grant, reserve_round_call,
+                )
+                if op == "request_model_round_grant":
+                    result = request_model_round_grant(self.svc, cmd["payload"], meta)
+                    stream = "human_approval-" + result["requestId"]
+                elif op == "reserve_model_round_call":
+                    result = reserve_round_call(self.svc, cmd["payload"], meta)
+                    stream = "capability-" + result["grantId"]
+                else:
+                    result = finalize_round_call(self.svc, cmd["payload"], meta)
                     stream = "capability-" + result["grantId"]
                 return self._receipt(cmd, status="accepted", classification="accepted",
                     result=result, stream_id=stream)
