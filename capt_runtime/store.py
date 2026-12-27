@@ -98,6 +98,19 @@ CREATE TABLE IF NOT EXISTS provider_attempt_observations (
     record_json TEXT NOT NULL,
     PRIMARY KEY(driver_run_id, attempt)
 );
+CREATE TABLE IF NOT EXISTS provider_text_capture_heads (
+    driver_run_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    record_json TEXT NOT NULL,
+    PRIMARY KEY(driver_run_id, attempt)
+);
+CREATE TABLE IF NOT EXISTS provider_text_capture_parts (
+    driver_run_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    record_json TEXT NOT NULL,
+    PRIMARY KEY(driver_run_id, attempt, seq)
+);
 CREATE TABLE IF NOT EXISTS council_receipts (
     council_id TEXT PRIMARY KEY,
     submission_digest TEXT NOT NULL,
@@ -488,6 +501,8 @@ class EventStore(object):
                 if old == clean:
                     return
                 if (old["stage"] == "usage" or pa.STAGES[clean["stage"]] < pa.STAGES[old["stage"]]
+                        or (old["stage"] == "accounting" and any(
+                            old[k] != clean[k] for k in ("reportedPromptTokens", "reportedCompletionTokens", "reportedCostUsd")))
                         or clean["responseBytesObserved"] < old["responseBytesObserved"]
                         or (old["generationId"] and old["generationId"] != clean["generationId"])
                         or (clean["responseBytesObserved"] == old["responseBytesObserved"]
@@ -499,6 +514,111 @@ class EventStore(object):
                             ON CONFLICT(driver_run_id,attempt) DO UPDATE SET record_json=excluded.record_json""",
                          (driver_run_id, attempt, self._seal_json(clean, table="provider_attempt_observations",
                                                                    column="record_json", key=key)))
+
+    def supports_provider_text_capture(self) -> bool:
+        """Text quarantine requires an encrypted persistent ledger."""
+        return self.path != ":memory:" and self._protector.enabled
+
+    def append_provider_text_capture(self, driver_run_id: str, attempt: int, text: str) -> None:
+        """Quarantined model-visible fragment; no completion or replay authority.
+
+        This internal writer is unavailable to remote query clients. Each
+        append atomically updates an encrypted, context-bound chain head.
+        """
+        from .provider_text_stream import MAX_TEXT_BYTES, MAX_CAPTURES
+        from .driver_run import DriverRunAggregate
+        if (not isinstance(driver_run_id, str) or not driver_run_id.startswith("dr-")
+                or len(driver_run_id) > 128 or type(attempt) is not int
+                or not 1 <= attempt <= DriverRunAggregate.MAX_PROVIDER_HTTP_REQUESTS_PER_RUN
+                or not isinstance(text, str) or not text or not self.supports_provider_text_capture()):
+            raise ValueError("PROVIDER_TEXT_CAPTURE_INVALID")
+        raw = text.encode("utf-8")
+        key = driver_run_id + ":" + str(attempt)
+        with self.transaction() as conn:
+            state = self.require_state(DriverRunAggregate.stream_id(driver_run_id))
+            if (state.get("driverId") != "provider" or state.get("state") != "running"
+                    or state.get("providerHttpRequestAttempts") != attempt
+                    or state.get("dispatchBoundary") != "response_started"):
+                raise IntegrityViolation("PROVIDER_TEXT_CAPTURE_NOT_CURRENT")
+            observed = conn.execute("SELECT record_json FROM provider_attempt_observations WHERE driver_run_id=? AND attempt=?",
+                                    (driver_run_id, attempt)).fetchone()
+            if not observed or self._open_json(observed["record_json"], table="provider_attempt_observations",
+                                               column="record_json", key=key)["stage"] not in ("body", "accounting"):
+                raise IntegrityViolation("PROVIDER_TEXT_CAPTURE_WIRE_UNOBSERVED")
+            row = conn.execute("SELECT record_json FROM provider_text_capture_heads WHERE driver_run_id=? AND attempt=?",
+                               (driver_run_id, attempt)).fetchone()
+            head = self._open_json(row["record_json"], table="provider_text_capture_heads", column="record_json", key=key) if row else {
+                "fragments": 0, "bytes": 0, "chainDigest": "sha256:" + "0"*64}
+            seq = head["fragments"] + 1
+            total = head["bytes"] + len(raw)
+            if seq > MAX_CAPTURES or total > MAX_TEXT_BYTES:
+                raise ValueError("PROVIDER_TEXT_CAPTURE_LIMIT")
+            part = {"text": text, "digest": "sha256:" + hashlib.sha256(raw).hexdigest()}
+            digest = chain_next(head["chainDigest"], part["digest"], key + ":" + str(seq))
+            new_head = {"fragments": seq, "bytes": total, "chainDigest": digest}
+            conn.execute("INSERT INTO provider_text_capture_parts(driver_run_id,attempt,seq,record_json) VALUES (?,?,?,?)",
+                         (driver_run_id, attempt, seq, self._seal_json(part, table="provider_text_capture_parts",
+                            column="record_json", key=key + ":" + str(seq))))
+            conn.execute("""INSERT INTO provider_text_capture_heads(driver_run_id,attempt,record_json) VALUES (?,?,?)
+                            ON CONFLICT(driver_run_id,attempt) DO UPDATE SET record_json=excluded.record_json""",
+                         (driver_run_id, attempt, self._seal_json(new_head, table="provider_text_capture_heads",
+                             column="record_json", key=key)))
+
+    def get_provider_text_capture(self, driver_run_id: str, attempt: int) -> Optional[Dict[str, Any]]:
+        """Trusted local read only. Verify retained fragments; never certify output."""
+        from .provider_text_stream import MAX_TEXT_BYTES, MAX_CAPTURES
+        key = driver_run_id + ":" + str(attempt)
+        with self._lock:
+            # One SQLite read transaction is required across the head and
+            # parts even if a second EventStore instance is appending.
+            self._conn.execute("BEGIN")
+            try:
+                row = self._conn.execute("SELECT record_json FROM provider_text_capture_heads WHERE driver_run_id=? AND attempt=?",
+                                         (driver_run_id, attempt)).fetchone()
+                if not row:
+                    if self._conn.execute("SELECT 1 FROM provider_text_capture_parts WHERE driver_run_id=? AND attempt=? LIMIT 1",
+                                          (driver_run_id, attempt)).fetchone():
+                        raise IntegrityViolation("PROVIDER_TEXT_CAPTURE_HEAD_MISSING")
+                    return None
+                head = self._open_json(row["record_json"], table="provider_text_capture_heads", column="record_json", key=key)
+                if (type(head.get("fragments")) is not int or not 1 <= head["fragments"] <= MAX_CAPTURES
+                        or type(head.get("bytes")) is not int or not 1 <= head["bytes"] <= MAX_TEXT_BYTES):
+                    raise IntegrityViolation("PROVIDER_TEXT_CAPTURE_LIMIT")
+                rows = self._conn.execute("SELECT seq,record_json FROM provider_text_capture_parts WHERE driver_run_id=? AND attempt=? ORDER BY seq LIMIT ?",
+                                          (driver_run_id, attempt, MAX_CAPTURES+1)).fetchall()
+                if len(rows) != head["fragments"]:
+                    raise IntegrityViolation("PROVIDER_TEXT_CAPTURE_HEAD")
+                pieces = []
+                size = 0
+                chain = "sha256:" + "0"*64
+                hasher = hashlib.sha256()
+                for seq, row in enumerate(rows, 1):
+                    if row["seq"] != seq:
+                        raise IntegrityViolation("PROVIDER_TEXT_CAPTURE_SEQUENCE")
+                    part = self._open_json(row["record_json"], table="provider_text_capture_parts",
+                                           column="record_json", key=key + ":" + str(seq))
+                    raw = part["text"].encode("utf-8")
+                    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+                    if digest != part["digest"]:
+                        raise IntegrityViolation("PROVIDER_TEXT_CAPTURE_DIGEST")
+                    size += len(raw)
+                    if size > MAX_TEXT_BYTES:
+                        raise IntegrityViolation("PROVIDER_TEXT_CAPTURE_LIMIT")
+                    hasher.update(raw)
+                    chain = chain_next(chain, digest, key + ":" + str(seq))
+                    pieces.append(part["text"])
+                if head != {"fragments": len(rows), "bytes": size, "chainDigest": chain}:
+                    raise IntegrityViolation("PROVIDER_TEXT_CAPTURE_HEAD")
+                return {"driverRunId": driver_run_id, "attempt": attempt, **head,
+                        "text": "".join(pieces), "textDigest": "sha256:" + hasher.hexdigest(),
+                        "classification": "quarantined_unverified", "completionProven": False}
+            finally:
+                self._conn.execute("ROLLBACK")
+
+    def get_provider_text_capture_status(self, driver_run_id: str, attempt: int) -> Optional[Dict[str, Any]]:
+        """Verified retained-fragment metadata, never response text."""
+        record = self.get_provider_text_capture(driver_run_id, attempt)
+        return {k: v for k, v in record.items() if k != "text"} if record is not None else None
 
     def get_provider_attempt_usage(self, driver_run_id: str) -> Optional[Dict[str, Any]]:
         from .provider_attempts import summarize
