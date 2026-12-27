@@ -27,8 +27,18 @@ from .continuation_context import select_continuation_context
 from .cohort_contract import compile_cohort_objective, normalize_cohort_spec
 
 
+# How long a model-run approval request stays open for the operator's decision.
+# The 15 minutes it replaced had no measured basis; on 2026-12-27 the operator
+# missed it four times (decisions arrived 5 to 60 minutes after filing, and
+# batches of three outlived their own approvals). Raised to 60 at the
+# operator's choice. Each approval stays bound to its exact prompt, model,
+# folder and tool authority, so a longer window widens only how long an
+# approved run may wait before it is dispatched.
+MODEL_APPROVAL_WINDOW_MINUTES = 60
+
+
 def _expiry_from(issued_at: str) -> str:
-    """Return a deterministic 15-minute approval window from command issuance."""
+    """Return a deterministic approval window from command issuance."""
     try:
         stamp = issued_at.replace("Z", "+00:00")
         dt = datetime.fromisoformat(stamp)
@@ -36,7 +46,7 @@ def _expiry_from(issued_at: str) -> str:
             dt = dt.replace(tzinfo=timezone.utc)
     except Exception:
         dt = datetime.now(timezone.utc)
-    return (dt + timedelta(minutes=15)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (dt + timedelta(minutes=MODEL_APPROVAL_WINDOW_MINUTES)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _attempt_suffix(idempotency_key: str) -> str:

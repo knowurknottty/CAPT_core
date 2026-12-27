@@ -253,3 +253,12 @@ def test_nonpreset_context_capacity_binds_without_forcing_large_memory_pack(tmp_
         assert receipt["promptAssemblyDigest"]
     finally:
         store.close()
+
+
+def test_model_approval_window_is_sixty_minutes_from_issuance():
+    """Operator chose 60 minutes on 2026-12-27; the old 15 was unmeasured."""
+    from capt_runtime.prompt_approval import MODEL_APPROVAL_WINDOW_MINUTES, _expiry_from
+
+    assert MODEL_APPROVAL_WINDOW_MINUTES == 60
+    assert _expiry_from("2026-12-27T16:00:00Z") == "2026-12-27T17:00:00Z"
+    assert _expiry_from("2026-12-27T23:30:00+00:00") == "2026-12-28T00:30:00Z"
