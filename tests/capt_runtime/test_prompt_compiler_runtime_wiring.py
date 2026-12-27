@@ -112,8 +112,8 @@ def test_prompt_compiler_timeout_defaults_follow_endpoint_class():
         api_key="synthetic-test-key",
     )
 
-    assert local.timeout_seconds == 600
-    assert remote.timeout_seconds == 120
+    assert local.timeout_seconds == 2400
+    assert remote.timeout_seconds == 480
 
 
 def test_prompt_compiler_rejects_nonpositive_explicit_timeout():

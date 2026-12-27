@@ -15,7 +15,11 @@ from typing import Any, Dict, Optional
 
 from ..approval_dispatch import require_expected_prompt_digest
 from ..provider_endpoint import endpoint_class
-from ..provider_model_preflight import ProviderModelPreflightError, verify_openrouter_model
+from ..provider_model_preflight import (
+    PREFLIGHT_TIMEOUT_SECONDS,
+    ProviderModelPreflightError,
+    verify_openrouter_model,
+)
 from ..resource_governor import BudgetCeilingExceeded, TokenCostGovernor
 from ..reasoning import normalize_reasoning_effort, openai_reasoning_fields
 from .. import http_client, provider_attempts
@@ -58,6 +62,18 @@ class DispatchBoundaryError(ProviderDriverFailure):
             message, diagnostic_code="PROVIDER_BOUNDARY_RECORDING_FAILURE",
             diagnostic_phase="unknown",
         )
+
+
+# Wall-clock bounds for one provider DriverRun. Raised 4x on 2026-12-27
+# (120 -> 480 fallback, 3600 -> 14400 clamp): neither had a measured basis.
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 480.0
+MAX_REQUEST_TIMEOUT_SECONDS = 14_400.0
+
+
+def _positive_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
 
 
 class ProviderDriver:
@@ -241,13 +257,13 @@ class ProviderDriver:
         budgets = context.get("budgets") if isinstance(context, dict) else None
         value = budgets.get("maxSeconds") if isinstance(budgets, dict) else None
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-            return 120.0
-        return min(float(value), 3600.0)
+            return DEFAULT_REQUEST_TIMEOUT_SECONDS
+        return min(float(value), MAX_REQUEST_TIMEOUT_SECONDS)
 
     def _remaining_request_timeout(self, rid: str) -> float:
         deadline = self._request_deadlines.get(rid)
         if deadline is None:
-            return 120.0
+            return DEFAULT_REQUEST_TIMEOUT_SECONDS
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("provider DriverRun wall-clock budget exhausted")
@@ -381,14 +397,35 @@ class ProviderDriver:
         structural_tokens = 1024
         return candidate_tokens + vessel_tokens + synthesis_tokens + structural_tokens
 
-    def _final_answer_reserve_tokens(self, context_budget: int) -> int:
+    def _output_token_cap(self, rid: Optional[str] = None) -> int:
+        """Per-request output ceiling actually sent to the provider.
+
+        The governor ceiling is CAPT's own bound. When the provider catalog
+        reports a smaller completion limit for this exact model, the smaller
+        value is sent: asking for more than the model can produce makes some
+        providers reject the request and makes OpenRouter reserve credit for
+        output that can never be generated.
+        """
+        cap = int(self.governor.max_output_tokens_per_request)
+        if rid is not None:
+            with self._lock:
+                model_cap = _positive_int(
+                    (self.runs.get(rid) or {}).get("modelMaxCompletionTokens")
+                )
+            if model_cap is not None and model_cap < cap:
+                return model_cap
+        return cap
+
+    def _final_answer_reserve_tokens(
+        self, context_budget: int, rid: Optional[str] = None
+    ) -> int:
         fraction_reserve = (
             context_budget // 2
             if self._strict_charter_policy() is not None
             else context_budget // 3
         )
         reserve = max(1024, fraction_reserve, self._charter_minimum_output_tokens())
-        reserve = min(reserve, int(self.governor.max_output_tokens_per_request))
+        reserve = min(reserve, self._output_token_cap(rid))
         return min(reserve, max(1, context_budget - 1))
 
     def _post_json(
@@ -605,7 +642,7 @@ class ProviderDriver:
                 "model": self.model,
                 "messages": messages,
                 "stream": False,
-                "max_tokens": self.governor.max_output_tokens_per_request,
+                "max_tokens": self._output_token_cap(rid),
                 "tools": tools,
                 **self._reasoning_fields,
             }
@@ -643,7 +680,7 @@ class ProviderDriver:
                 raise ProviderDriverFailure("provider returned malformed tool_calls")
 
             if context_budget_tokens is not None and p_tokens is not None:
-                reserve = self._final_answer_reserve_tokens(context_budget_tokens)
+                reserve = self._final_answer_reserve_tokens(context_budget_tokens, rid)
                 if p_tokens >= context_budget_tokens - reserve:
                     with self._lock:
                         self.runs[rid]["toolClosureReason"] = "context_headroom"
@@ -778,9 +815,9 @@ class ProviderDriver:
             )
         final_messages.append({"role": "user", "content": closure_instruction})
         final_output_tokens = (
-            self._final_answer_reserve_tokens(context_budget_tokens)
+            self._final_answer_reserve_tokens(context_budget_tokens, rid)
             if context_budget_tokens is not None
-            else int(self.governor.max_output_tokens_per_request)
+            else self._output_token_cap(rid)
         )
         body = {
             "model": self.model,
@@ -840,7 +877,7 @@ class ProviderDriver:
                 "messages": messages,
                 "tools": tools,
                 "stream": False,
-                "options": {"num_predict": self.governor.max_output_tokens_per_request},
+                "options": {"num_predict": self._output_token_cap(rid)},
             }
             data = self._post_json(rid, url, body, headers)
             prompt_value = data.get("prompt_eval_count")
@@ -1018,7 +1055,40 @@ class ProviderDriver:
             },
         }
 
+    def _usage_vs_limits(
+        self,
+        rid: str,
+        execute_started: float,
+        prompt_tokens: int,
+        completion_tokens: int,
+        resource_receipt: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Actual use of this run next to every ceiling that bounded it.
+
+        Recorded on every completed text run so the raised ceilings can be
+        compared with real averages and peaks and tightened where the gap is
+        large. Values are counts and seconds only; no content.
+        """
+        with self._lock:
+            run = dict(self.runs.get(rid) or {})
+        return {
+            "schemaVersion": "1.0.0",
+            "promptTokens": int(prompt_tokens),
+            "completionTokens": int(completion_tokens),
+            "outputTokenCapSent": self._output_token_cap(rid),
+            "governorMaxOutputTokens": int(self.governor.max_output_tokens_per_request),
+            "modelMaxCompletionTokens": run.get("modelMaxCompletionTokens"),
+            "modelContextLength": run.get("modelContextLength"),
+            "sessionTokensUsed": resource_receipt.get("consumedTokens"),
+            "sessionTokenCeiling": resource_receipt.get("maxTokens"),
+            "elapsedSeconds": round(time.monotonic() - execute_started, 3),
+            "requestTimeoutBudgetSeconds": run.get("requestTimeoutBudgetSeconds"),
+            "preflightSeconds": run.get("preflightSeconds"),
+            "preflightTimeoutSeconds": PREFLIGHT_TIMEOUT_SECONDS,
+        }
+
     def _execute(self, rid, wo):
+        execute_started = time.monotonic()
         timeout_seconds = self._work_order_timeout_seconds(wo)
         self._request_deadlines[rid] = time.monotonic() + timeout_seconds
         with self._lock:
@@ -1047,8 +1117,9 @@ class ProviderDriver:
         # Exact official OpenRouter routing only: never forward credentials
         # to arbitrary OpenAI-compatible or local endpoints.
         if self.provider_id == "openrouter" and self.base_url == "https://openrouter.ai/api/v1":
+            preflight_started = time.monotonic()
             try:
-                verify_openrouter_model(
+                preflight = verify_openrouter_model(
                     self.model, api_key=self.api_key, modality=self.output_modality
                 )
             except ProviderModelPreflightError as exc:
@@ -1061,6 +1132,26 @@ class ProviderDriver:
                     diagnostic_phase="pre_dispatch",
                     http_status=exc.http_status,
                 ) from exc
+            preflight = preflight if isinstance(preflight, dict) else {}
+            model_max_completion = _positive_int(preflight.get("maxCompletionTokens"))
+            with self._lock:
+                self.runs[rid]["preflightSeconds"] = round(
+                    time.monotonic() - preflight_started, 3
+                )
+                if model_max_completion is not None:
+                    self.runs[rid]["modelMaxCompletionTokens"] = model_max_completion
+                model_context = _positive_int(preflight.get("contextLength"))
+                if model_context is not None:
+                    self.runs[rid]["modelContextLength"] = model_context
+            if minimum > self._output_token_cap(rid):
+                with self._lock:
+                    self.runs[rid]["state"] = "failed"
+                self._note_dispatch_boundary(rid, "budget_rejected")
+                raise ProviderDriverFailure(
+                    "strict charter cannot fit this model's own output-token limit",
+                    diagnostic_code="PROVIDER_BUDGET_EXCEEDED",
+                    diagnostic_phase="pre_dispatch",
+                )
         try:
             self.governor.check_pre_dispatch(
                 estimated_prompt_tokens=estimated_prompt_tokens
@@ -1104,7 +1195,7 @@ class ProviderDriver:
                 url = self.base_url.replace("/v1", "") + "/api/generate"
                 body = {
                     "model": self.model, "prompt": prompt, "stream": False,
-                    "options": {"num_predict": self.governor.max_output_tokens_per_request},
+                    "options": {"num_predict": self._output_token_cap(rid)},
                 }
             else:
                 url = self.base_url + "/chat/completions"
@@ -1112,7 +1203,7 @@ class ProviderDriver:
                     "model": self.model,
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
-                    "max_tokens": self.governor.max_output_tokens_per_request,
+                    "max_tokens": self._output_token_cap(rid),
                     **self._reasoning_fields,
                 }
             data = self._post_json(rid, url, body, headers)
@@ -1231,5 +1322,8 @@ class ProviderDriver:
                 "providerOutputLengthLimited": self.runs[rid].get("providerFinishReason") == "length",
                 "resourceUsage": resource_receipt,
                 "runResourceUsage": self._run_usage(rid),
+                "usageVsLimits": self._usage_vs_limits(
+                    rid, execute_started, prompt_tokens, completion_tokens, resource_receipt
+                ),
             },
         }

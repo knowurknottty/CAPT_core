@@ -14,6 +14,9 @@ import urllib.request
 
 from . import http_client
 
+# Raised 4x on 2026-12-27 (6 s -> 24 s); the earlier value had no measured basis.
+PREFLIGHT_TIMEOUT_SECONDS = 24.0
+
 _ID = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.:-]+$")
 
 
@@ -46,7 +49,7 @@ def verify_openrouter_model(model: str, *, api_key: str, modality: str = "text")
         "Authorization": "Bearer " + api_key,
     })
     try:
-        with http_client.open_url(req, timeout=6.0) as response:
+        with http_client.open_url(req, timeout=PREFLIGHT_TIMEOUT_SECONDS) as response:
             data = json.loads(http_client.read_bounded(response, limit=2_000_000))
     except urllib.error.HTTPError as exc:
         status = int(exc.code)
@@ -92,7 +95,7 @@ def verify_openrouter_model(model: str, *, api_key: str, modality: str = "text")
         "Authorization": "Bearer " + api_key,
     })
     try:
-        with http_client.open_url(request, timeout=6.0) as response:
+        with http_client.open_url(request, timeout=PREFLIGHT_TIMEOUT_SECONDS) as response:
             endpoints_data = json.loads(http_client.read_bounded(response, limit=2_000_000))
     except urllib.error.HTTPError as exc:
         status = int(exc.code)
@@ -115,4 +118,15 @@ def verify_openrouter_model(model: str, *, api_key: str, modality: str = "text")
         raise ProviderModelPreflightError("PROVIDER_ENDPOINT_UNAVAILABLE")
     if any(not isinstance(value, dict) for value in endpoints):
         raise ProviderModelPreflightError("PROVIDER_MODEL_PREFLIGHT_INVALID")
-    return {"model":model, "modality":"text", "available":True}
+    receipt = {"model": model, "modality": "text", "available": True}
+    # Catalog limits for this exact model, when the catalog states them. The
+    # driver uses maxCompletionTokens to avoid asking for more output than the
+    # model can produce; both are recorded next to actual use.
+    top = record.get("top_provider") if isinstance(record.get("top_provider"), dict) else {}
+    max_completion = top.get("max_completion_tokens")
+    if isinstance(max_completion, int) and not isinstance(max_completion, bool) and max_completion > 0:
+        receipt["maxCompletionTokens"] = max_completion
+    context_length = record.get("context_length")
+    if isinstance(context_length, int) and not isinstance(context_length, bool) and context_length > 0:
+        receipt["contextLength"] = context_length
+    return receipt

@@ -1730,9 +1730,9 @@ def serve(
                     raise AuthorityViolation(str(exc)) from exc
                 context_pack_digest = continuation["contextPackDigest"]
                 requested_execution_seconds = int(
-                    approval_binding.get("requestedExecutionSeconds", 600)
+                    approval_binding.get("requestedExecutionSeconds", 2400)
                 )
-                if requested_execution_seconds < 60 or requested_execution_seconds > 3600:
+                if requested_execution_seconds < 60 or requested_execution_seconds > 14_400:
                     raise AuthorityViolation("MODEL_EXECUTION_SECONDS_OUT_OF_RANGE")
                 frozen_authority = approval_binding.get("authorityProfile")
                 authority_profile = (

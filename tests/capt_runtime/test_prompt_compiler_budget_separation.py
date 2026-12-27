@@ -87,7 +87,7 @@ def test_core_transport_builder_uses_separate_limits(monkeypatch):
     )
     compiler = _compiler_from_selection(sel)
     governor = compiler._runner._governor
-    assert governor.max_tokens_per_session == 1_000_000
+    assert governor.max_tokens_per_session == 4_000_000
     assert governor.max_cost_usd_per_session == 0.01
     assert governor.max_requests_per_session == 32
     assert compiler._runner._max_prompt_tokens == _COMPILER_MAX_ESTIMATED_INPUT_TOKENS

@@ -93,8 +93,9 @@ def request_model_prompt_approval(
     if not valid_requested_context_budget(raw_context_budget):
         raise AuthorityViolation("REQUESTED_CONTEXT_BUDGET_INVALID")
     requested_context_budget = raw_context_budget
-    requested_execution_seconds = int(intent.get("requestedExecutionSeconds", 600))
-    if requested_execution_seconds < 60 or requested_execution_seconds > 3600:
+    # Raised 4x on 2026-12-27 (600 -> 2400 default, 3600 -> 14400 max).
+    requested_execution_seconds = int(intent.get("requestedExecutionSeconds", 2400))
+    if requested_execution_seconds < 60 or requested_execution_seconds > 14_400:
         raise AuthorityViolation("MODEL_EXECUTION_SECONDS_OUT_OF_RANGE")
     human_verification_required = bool(intent.get("humanVerificationRequired", True))
     executable = str(intent.get("executable", "") or "")

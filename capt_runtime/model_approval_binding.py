@@ -55,7 +55,7 @@ def build_bound_model_operator_approval(
     human_verification_required: bool,
     executable: str,
     staging_root: str,
-    requested_execution_seconds: int = 600,
+    requested_execution_seconds: int = 2400,
     context_pack_digest: str = "",
     continuation_context: Optional[List[Dict[str, Any]]] = None,
     authored_skill_context: Optional[Dict[str, Any]] = None,

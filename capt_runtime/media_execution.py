@@ -25,6 +25,9 @@ from .errors import AuthorityViolation
 from .media_adapter_contract import MediaAdapterContract
 
 
+# Raised 4x on 2026-12-27 (90 s -> 360 s); 90 s had no measured basis.
+MEDIA_REQUEST_TIMEOUT_SECONDS = 360
+
 MAX_INPUT_FILES = 8
 MAX_INLINE_BYTES = 12 * 1024 * 1024
 MAX_PROMPT_LENGTH = 32_768
@@ -375,7 +378,7 @@ class MediaHTTPTransport:
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
         opener = urllib.request.build_opener(NoRedirectHandler())
         try:
-            with opener.open(request, timeout=90) as response:
+            with opener.open(request, timeout=MEDIA_REQUEST_TIMEOUT_SECONDS) as response:
                 if response.status not in (200, 201, 202):
                     raise AuthorityViolation("MEDIA_PROVIDER_HTTP_REJECTED")
                 chunks = []
@@ -1056,7 +1059,7 @@ def _download_video_streaming(
     first = b""
     try:
         opener = urllib.request.build_opener(NoRedirectHandler())
-        with opener.open(request, timeout=90) as response:
+        with opener.open(request, timeout=MEDIA_REQUEST_TIMEOUT_SECONDS) as response:
             if response.status != 200:
                 raise AuthorityViolation("MEDIA_VIDEO_DOWNLOAD_HTTP_REJECTED")
             kind = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()

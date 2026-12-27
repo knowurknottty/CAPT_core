@@ -87,7 +87,7 @@ class CouncilWorkflow:
     cohorts: tuple[CohortWorkflow, ...]
     max_concurrent_cohorts: int = 1
     requested_context_budget: int = 128_000
-    requested_execution_seconds: int = 900
+    requested_execution_seconds: int = 3600
     response_mode: str = "SPOCK"
     prompt_enhancement: str = "OFF"
     human_verification_required: bool = True
@@ -117,7 +117,7 @@ class CouncilWorkflow:
             raise CouncilWorkflowError("COUNCIL_CONCURRENCY_RANGE")
         if not 1 <= self.requested_context_budget <= 10_000_000:
             raise CouncilWorkflowError("COUNCIL_CONTEXT_BUDGET_RANGE")
-        if not 60 <= self.requested_execution_seconds <= 3600:
+        if not 60 <= self.requested_execution_seconds <= 14_400:
             raise CouncilWorkflowError("COUNCIL_EXECUTION_SECONDS_RANGE")
         ids = []
         counts = set()
@@ -202,7 +202,7 @@ class CouncilWorkflow:
             cohorts=tuple(CohortWorkflow.from_mapping(x) for x in value.get("cohorts") or ()),
             max_concurrent_cohorts=int(value.get("maxConcurrentCohorts", 1)),
             requested_context_budget=int(value.get("requestedContextBudget", 128_000)),
-            requested_execution_seconds=int(value.get("requestedExecutionSeconds", 900)),
+            requested_execution_seconds=int(value.get("requestedExecutionSeconds", 3600)),
             response_mode=str(value.get("responseMode") or "SPOCK"),
             prompt_enhancement=str(value.get("promptEnhancement") or "OFF"),
             human_verification_required=bool(value.get("humanVerificationRequired", True)),
@@ -290,5 +290,5 @@ def donor_convergence_workflow(target_root: str) -> CouncilWorkflow:
         cohorts=cohorts,
         max_concurrent_cohorts=1,
         requested_context_budget=128_000,
-        requested_execution_seconds=1800,
+        requested_execution_seconds=7200,
     ).validate()
