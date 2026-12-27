@@ -141,7 +141,7 @@ class AppendRequest(object):
 class EventStore(object):
     """Transactional aggregate + ledger + outbox store."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, explicit_state_key: bytes | None = None) -> None:
         self.path = path
         if path != ":memory:":
             parent = Path(path).parent
@@ -152,7 +152,7 @@ class EventStore(object):
                 except OSError:
                     pass
         self._lock = threading.RLock()
-        self._protector = AtRestProtector.for_path(path)
+        self._protector = AtRestProtector.for_path(path, explicit_key=explicit_state_key)
         self._conn = sqlite3.connect(
             path, isolation_level=None, check_same_thread=False, timeout=5.0
         )

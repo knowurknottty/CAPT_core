@@ -90,3 +90,43 @@ def test_j2_paused_during_prestart_no_bytes_sent(monkeypatch):
         for p in peers:
             p.close()
         store.close()
+
+
+def test_j14_one_worker_storage_failure_preserves_other_results(monkeypatch):
+    from test_manifest_probe_runtime import GOV
+    from capt_runtime.manifest_execution_contract import Liability
+    store=EventStore(":memory:")
+    peers=[]
+    try:
+        h=Harness(store);h.probes()
+        for n in range(4,100):
+            h.reserve(n)
+            def chunks(n=n):
+                identity={"id":f"j14-{n}","model":h.plan.model,"provider":h.plan.endpoint}
+                yield frame({**identity,"choices":[{"delta":{"content":"x"},"finish_reason":"stop"}]})
+                yield frame({"choices":[],"usage":{"prompt_tokens":70,"completion_tokens":1,
+                             "total_tokens":71,"cost":0}})
+                yield b"data: [DONE]\n\n"
+            peers.append(Peer(chunks()))
+        original=h.runtime._apply
+        def fail_one(action,actor,command_id,event):
+            if action=="offline_probe_wire_chunk" and event["attemptId"]=="fixture-4":
+                raise OSError("synthetic storage failure")
+            return original(action,actor,command_id,event)
+        monkeypatch.setattr(h.runtime,"_apply",fail_one)
+        entries=[(f"fixture-{n}",h.body(n),p.transport) for n,p in zip(range(4,100),peers)]
+        results=h.runtime.execute_burst_streams(h.key,requests=entries,actor=EXEC,command_id="j14")
+        assert len(results)==96 and results[0]["status"]=="worker_fault"
+        assert results[0]["receipt"] is None and results[0]["errorType"]=="OSError"
+        assert results[0]["pauseRecorded"] and h.phase()["paused"]
+        assert h.phase()["attempts"]["fixture-4"]["state"]=="started"
+        assert all(r.get("attemptId")==f"fixture-{n}" for n,r in zip(range(4,100),results))
+        assert all(h.phase()["attempts"][f"fixture-{n}"]["receipt"] is not None for n in range(5,100))
+        assert len(h.phase()["dispositions"])==98
+        h.runtime.recover_abandoned(h.key,"fixture-4",actor=GOV,command_id="j14-recovery")
+        assert h.phase()["attempts"]["fixture-4"]["state"]=="indeterminate"
+        assert len(h.phase()["dispositions"])==99
+        assert full_replay(store).aggregates[STREAM]==h.state()
+    finally:
+        for p in peers:p.close()
+        store.close()

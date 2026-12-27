@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from threading import Barrier
+from threading import Barrier, Event, Lock
+import sys
 import time
 
 from . import offline_probe_sse as wire
@@ -45,6 +46,7 @@ def validate_context(current, envelope, load_state, load_version):
         "OfflineProbeStarted": "offline_probe_start",
         "OfflineProbeWireChunk": "offline_probe_wire_chunk",
         "OfflineProbePaused": ("offline_probe_pause" if event.get("reason") == "operator_pause"
+                               else "offline_probe_worker_stop" if event.get("reason") == "worker_fault"
                                else "offline_probe_observe_stop"),
         "OfflineProbeSettled": ("offline_probe_recover" if event.get("reason") in {"worker_lost", "reserved_without_start"} or event.get("recovered") is True
                                 else "offline_probe_settle"),
@@ -57,7 +59,7 @@ def validate_context(current, envelope, load_state, load_version):
     phase = event if typ == "OfflineProbePhaseAttached" else current["phases"][event["grantId"]]
     if actor["kind"] == "execution_plane":
         _require(actor["actorId"] == phase["actorId"], "R0_EXECUTION_SUBJECT")
-    if typ == "OfflineProbePaused" and event["reason"] != "operator_pause":
+    if typ == "OfflineProbePaused" and event["reason"] in {"grant_expired", "grant_revoked"}:
         grant = load_state(CapabilityAggregate.stream_id(event["grantId"]))
         m, _ = project(phase["manifestRaw"])
         _require(grant is not None and (
@@ -174,7 +176,7 @@ class OfflineProbeRuntime:
                                  grantStateAtSettlement=grant["grantState"],
                                  grantExpiredAtSettlement=now >= manifest["expires_at_epoch"])
                     guards = {stream: v}
-                elif typ == "OfflineProbePaused" and event["reason"] != "operator_pause":
+                elif typ == "OfflineProbePaused" and event["reason"] in {"grant_expired", "grant_revoked"}:
                     stream = CapabilityAggregate.stream_id(event["grantId"])
                     guards = {stream: self.store.aggregate_version(stream)}
             if guards and typ in {"OfflineProbePhaseAttached", "OfflineProbeReserved", "OfflineProbeStarted"}:
@@ -342,12 +344,41 @@ class OfflineProbeRuntime:
             # All durable starts are now committed. Start all workers before
             # letting any perform the final authority check / one-shot send.
             release = Barrier(len(entries), timeout=30)
+            stopped = Event()
+            stop_lock = Lock()
             def worker(entry, call):
                 i, body, transport = entry
-                release.wait()
-                return self._execute_started_stream(
-                    grant_id, i, body=body, transport=transport, actor=actor,
-                    command_id=command_id+"-"+str(call.sequence), timeout=call.execution_seconds)
+                try:
+                    release.wait()
+                    return self._execute_started_stream(
+                        grant_id, i, body=body, transport=transport, actor=actor,
+                        command_id=command_id+"-"+str(call.sequence), timeout=call.execution_seconds,
+                        local_stop=stopped)
+                except Exception as primary:
+                    # Keep every sibling result. Never convert a worker error
+                    # into a terminal ledger receipt or release possible-send
+                    # liability. Fence new sends even if pause persistence fails.
+                    stopped.set()
+                    secondary = None
+                    paused = False
+                    receipt = None
+                    with stop_lock:
+                        try:
+                            phase = self.store.require_state(STREAM)["phases"][grant_id]
+                            if not phase["paused"]:
+                                self._apply("offline_probe_worker_stop", actor,
+                                    command_id+"-worker-stop-"+str(call.sequence), {
+                                        "eventType":"OfflineProbePaused", "grantId":grant_id,
+                                        "reason":"worker_fault", "nowEpoch":self._now()})
+                            paused = True
+                            receipt = self.store.require_state(STREAM)["phases"][grant_id]["attempts"][i]["receipt"]
+                        except Exception as exc:
+                            secondary = type(exc).__name__
+                    return {"attemptId":i, "status":"worker_fault", "probePassed":False,
+                            "receipt":receipt, "errorType":type(primary).__name__,
+                            "pauseRecorded":paused, "secondaryErrorType":secondary,
+                            "cleanupErrorTypes":list(getattr(primary,"_r0_cleanup_errors",()))}
+
             with ThreadPoolExecutor(max_workers=len(entries)) as pool:
                 try:
                     tasks = [pool.submit(worker, entry, call) for entry, call in zip(entries, expected)]
@@ -359,7 +390,8 @@ class OfflineProbeRuntime:
             for _, _, transport in entries:
                 transport.close()
 
-    def _execute_started_stream(self, grant_id, attempt_id, *, body, transport, actor, command_id, timeout):
+    def _execute_started_stream(self, grant_id, attempt_id, *, body, transport, actor, command_id, timeout,
+                                local_stop=None):
         """Private single-owner continuation; never a public resume/send API."""
         try:
             phase = self.store.require_state(STREAM)["phases"][grant_id]
@@ -376,6 +408,8 @@ class OfflineProbeRuntime:
                 _require(fresh >= phase["lastEpoch"] and not phase["paused"] and phase["attempts"][attempt_id]["state"] == "started",
                          "R0_DISPATCH_FENCED")
             except Exception:
+                fault = "dispatch_fenced"
+            if fault is None and local_stop is not None and local_stop.is_set():
                 fault = "dispatch_fenced"
             if fault is None:
                 try:
@@ -414,7 +448,13 @@ class OfflineProbeRuntime:
             return self._settle_wire(grant_id, attempt_id, wire.decision(state,m,call,fault),
                                      actor, command_id+"-settle")
         finally:
-            transport.close()
+            primary = sys.exc_info()[1]
+            try:
+                transport.close()
+            except Exception as cleanup:
+                if primary is None:
+                    raise
+                primary._r0_cleanup_errors = (*getattr(primary,"_r0_cleanup_errors",()), type(cleanup).__name__)
 
     def execute(self, grant_id, attempt_id, *, body, provider, actor, command_id):
         """Invoke exactly one synthetic provider callback after a fresh durable start.

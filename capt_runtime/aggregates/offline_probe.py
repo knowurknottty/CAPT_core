@@ -141,7 +141,7 @@ def reduce_event(current, event):
     p = state["phases"][key]
     m, plan = project(p["manifestRaw"])
     if typ == "OfflineProbePaused":
-        _require(event["reason"] in {"operator_pause", "grant_expired", "grant_revoked"} and not p["paused"], "R0_PAUSE")
+        _require(event["reason"] in {"operator_pause", "grant_expired", "grant_revoked", "worker_fault"} and not p["paused"], "R0_PAUSE")
         _stop_phase(p, plan, event["reason"])
         p["lastEpoch"] = max(now, p["lastEpoch"])
         return state
