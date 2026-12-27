@@ -258,20 +258,13 @@ class OfflineProbeRuntime:
                 state = self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["wire"]
                 if state["terminal"] is not None:
                     break
-                remaining = wire.WIRE_LIMIT - state["bytes"]
-                if state["sequence"] >= wire.CHUNK_COUNT_LIMIT or remaining <= 0:
+                remaining = state["byteLimit"] - state["bytes"]
+                if state["sequence"] >= state["chunkLimit"] or remaining <= 0:
                     fault = "wire_bound"
                     break
-                try:
-                    raw = transport.read(deadline, min(wire.CHUNK_LIMIT, remaining))
-                except PipeDeadline:
-                    fault = "deadline"
-                    break
-                except OSError:
-                    fault = "connection_lost"
-                    break
+                raw, pending_fault = transport.read_batch(deadline, min(wire.CHUNK_LIMIT, remaining))
                 if not raw:
-                    fault = "connection_lost"
+                    fault = pending_fault or "connection_lost"
                     break
                 seq = state["sequence"] + 1
                 # A storage exception propagates: possible-send hold remains for
@@ -279,6 +272,11 @@ class OfflineProbeRuntime:
                 self._apply("offline_probe_wire_chunk", actor, command_id+"-chunk-"+str(seq), {
                     "eventType":"OfflineProbeWireChunk", "grantId":grant_id, "attemptId":attempt_id,
                     "nowEpoch":self._now(), "sequence":seq, "dataBase64":wire.encode(raw)})
+                # A terminal event in the bytes already received beats a later
+                # EOF or flush timeout. Decide only from durable parser state.
+                state = self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["wire"]
+                if state["terminal"] is None:
+                    fault = pending_fault
             phase = self.store.require_state(STREAM)["phases"][grant_id]
             state = phase["attempts"][attempt_id]["wire"]
             if self._now() < phase["lastEpoch"]:

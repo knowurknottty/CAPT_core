@@ -34,8 +34,20 @@ def decode(encoded):
     return raw
 
 
-def initial():
+def wire_bounds(token_limit):
+    """Deterministic per-call resource envelope, not a provider guarantee.
+
+    Count is for durable batches, not individual reads or SSE events. Byte
+    allowance scales with the approved token envelope and remains finite.
+    """
+    n = _integer(token_limit, 1, SAFE_INT)
+    return max(CHUNK_COUNT_LIMIT, 4 * n + 1024), max(WIRE_LIMIT, n * 2048 + EVENT_LIMIT)
+
+
+def initial(token_limit=None):
+    chunks, size = (CHUNK_COUNT_LIMIT, WIRE_LIMIT) if token_limit is None else wire_bounds(token_limit)
     return {"sequence": 0, "bytes": 0, "chain": digest(b""),
+            "chunkLimit": chunks, "byteLimit": size,
             "pending": "", "data": [], "dataBytes": 0,
             "generationId": None, "model": None, "provider": None,
             "finish": None, "contentBytes": 0, "reasoningBytes": 0, "usage": None,
@@ -155,7 +167,7 @@ def ingest(previous, raw, sequence):
     _require(type(raw) is bytes and 0 < len(raw) <= CHUNK_LIMIT, "WIRE_CHUNK")
     w = deepcopy(previous)
     _require(w["terminal"] is None and sequence == w["sequence"] + 1
-             and sequence <= CHUNK_COUNT_LIMIT and w["bytes"] + len(raw) <= WIRE_LIMIT, "WIRE_BOUND")
+             and sequence <= w["chunkLimit"] and w["bytes"] + len(raw) <= w["byteLimit"], "WIRE_BOUND")
     w["chain"] = digest(w["chain"].encode("ascii") + raw)
     w["sequence"], w["bytes"] = sequence, w["bytes"] + len(raw)
     buf = decode(w["pending"]) + raw

@@ -13,6 +13,8 @@ import time
 from .manifest_execution_contract import _require
 from .offline_probe_sse import CHUNK_LIMIT
 
+BATCH_WINDOW_SECONDS = 0.02
+
 
 class PipeDeadline(TimeoutError):
     pass
@@ -62,6 +64,40 @@ class OfflinePipe:
                 return os.read(self.response_fd, limit)
             except BlockingIOError:
                 continue
+
+    def read_batch(self, deadline, limit=CHUNK_LIMIT):
+        """Collect bounded raw bytes; a short flush window never resets deadline.
+
+        Return a pending fault alongside bytes already read so the caller must
+        persist those bytes before resolving timeout/EOF. No bytes are discarded
+        when a peer closes after the last fragment.
+        """
+        try:
+            first = self.read(deadline, limit)
+        except PipeDeadline:
+            return b"", "deadline"
+        except OSError:
+            return b"", "connection_lost"
+        if not first:
+            return b"", "connection_lost"
+        data = bytearray(first)
+        flush_at = min(deadline, time.monotonic() + BATCH_WINDOW_SECONDS)
+        fault = None
+        while len(data) < limit:
+            try:
+                chunk = self.read(flush_at, limit - len(data))
+            except PipeDeadline:
+                if time.monotonic() >= deadline:
+                    fault = "deadline"
+                break
+            except OSError:
+                fault = "connection_lost"
+                break
+            if not chunk:
+                fault = "connection_lost"
+                break
+            data.extend(chunk)
+        return bytes(data), fault
 
     def close(self):
         if not self.closed:

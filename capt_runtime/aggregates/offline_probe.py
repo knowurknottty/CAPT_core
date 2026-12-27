@@ -164,7 +164,7 @@ def reduce_event(current, event):
             attempt.update(state="started", startedEpoch=now)
             if event.get("streamMode") is not None:
                 _require(event["streamMode"] == "offline_pipe_sse", "WIRE_MODE")
-                attempt["wire"] = wire.initial()
+                attempt["wire"] = wire.initial(c.token_limit)
         elif typ == "OfflineProbeWireChunk":
             _require(attempt["state"] == "started" and "wire" in attempt, "WIRE_NOT_STARTED")
             _require(now >= p["lastEpoch"], "R0_CLOCK_BACKWARD")
