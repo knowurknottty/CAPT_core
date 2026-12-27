@@ -435,17 +435,11 @@ class OfflineProbeRuntime:
                          and phase["attempts"].get(i, {}).get("state") == "reserved"
                          and not t.started and not t.closed
                          for (i, body, t), c in zip(entries, expected)), "R0_BURST_BINDING")
-            try:
-                for (i, body, transport), c in zip(entries, expected):
-                    self.start(grant_id, i, body=body, actor=actor,
-                               command_id=command_id+"-"+str(c.sequence)+"-start",
-                               stream_mode="offline_pipe_sse_v2")
-                    with self._owned_streams_lock:
-                        self._owned_streams[(grant_id, i)] = transport
-                    owned_starts.add(i)
-            except Exception as primary:
-                # No worker has been created; no send can have occurred.
-                self._record_worker_fault(grant_id, actor, command_id+"-prestart", primary)
+            def fail_before_release(primary, stage):
+                # Only the coordinator can release the barrier. Before release,
+                # no worker can enter the send continuation, including a worker
+                # queued by a submit() that itself raised.
+                self._record_worker_fault(grant_id, actor, command_id+"-"+stage, primary)
                 for (i, _, transport), c in zip(entries, expected):
                     if i not in owned_starts:
                         continue
@@ -456,10 +450,21 @@ class OfflineProbeRuntime:
                                                 command_id+"-unsent-"+str(c.sequence))
                     except Exception as secondary:
                         primary._r0_cleanup_errors = (*getattr(primary, "_r0_cleanup_errors", ()), type(secondary).__name__)
+
+            try:
+                for (i, body, transport), c in zip(entries, expected):
+                    self.start(grant_id, i, body=body, actor=actor,
+                               command_id=command_id+"-"+str(c.sequence)+"-start",
+                               stream_mode="offline_pipe_sse_v2")
+                    with self._owned_streams_lock:
+                        self._owned_streams[(grant_id, i)] = transport
+                    owned_starts.add(i)
+            except Exception as primary:
+                fail_before_release(primary, "prestart")
                 raise
-            # All durable starts are now committed. Start all workers before
-            # letting any perform the final authority check / one-shot send.
-            release = Barrier(len(entries), timeout=30)
+            # Include the coordinator as a participant: even if a submit
+            # enqueues work and then raises, the workers cannot send.
+            release = Barrier(len(entries) + 1, timeout=30)
             stopped = Event()
             stop_lock = Lock()
             def worker(entry, call):
@@ -501,13 +506,30 @@ class OfflineProbeRuntime:
                             "pauseRecorded":paused, "secondaryErrorType":secondary,
                             "cleanupErrorTypes":list(getattr(primary,"_r0_cleanup_errors",()))}
 
-            with ThreadPoolExecutor(max_workers=len(entries)) as pool:
-                try:
-                    tasks = [pool.submit(worker, entry, call) for entry, call in zip(entries, expected)]
-                except BaseException:
+            launched = False
+            try:
+                with ThreadPoolExecutor(max_workers=len(entries)) as pool:
+                    try:
+                        tasks = [pool.submit(worker, entry, call) for entry, call in zip(entries, expected)]
+                        # After this succeeds workers may send. Never use
+                        # coordinator-level unsent proof beyond this boundary.
+                        release.wait()
+                        launched = True
+                    except BaseException:
+                        stopped.set()
+                        self._storage_fenced.set()
+                        release.abort()
+                        raise
+                    return tuple(task.result() for task in tasks)
+            except Exception as primary:
+                if not launched:
+                    # Also covers executor construction failure, before any
+                    # worker existed. Aborting is safe and idempotent.
                     release.abort()
-                    raise
-                return tuple(task.result() for task in tasks)
+                    fail_before_release(primary, "launch")
+                else:
+                    self._record_worker_fault(grant_id, actor, command_id+"-pool", primary)
+                raise
         finally:
             with self._owned_streams_lock:
                 for i in owned_starts:
