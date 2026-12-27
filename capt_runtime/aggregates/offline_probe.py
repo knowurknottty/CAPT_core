@@ -22,7 +22,7 @@ REASONS = frozenset({
     "complete", "invalid_response", "terminal_error", "deadline", "connection_lost",
     "price_or_route_refusal", "worker_lost", "clock_disagreement", "operator_pause",
     "unknown_usage", "dispatch_fenced", "wire_malformed", "wire_bound",
-    "route_mismatch", "cutoff_below_limit", "zero_usage", "price_overrun", "provider_cutoff", "reserved_without_start", "usage_content_conflict",
+    "route_mismatch", "cutoff_below_limit", "zero_usage", "price_overrun", "provider_cutoff", "reserved_without_start", "usage_content_conflict", "send_not_attempted",
 })
 
 
@@ -141,7 +141,7 @@ def reduce_event(current, event):
     p = state["phases"][key]
     m, plan = project(p["manifestRaw"])
     if typ == "OfflineProbePaused":
-        _require(event["reason"] in {"operator_pause", "grant_expired", "grant_revoked", "worker_fault"} and not p["paused"], "R0_PAUSE")
+        _require(event["reason"] in {"operator_pause", "grant_expired", "grant_revoked", "worker_fault", "startup_recovery"} and not p["paused"], "R0_PAUSE")
         _stop_phase(p, plan, event["reason"])
         p["lastEpoch"] = max(now, p["lastEpoch"])
         return state
@@ -179,8 +179,8 @@ def reduce_event(current, event):
                      "R0_SEND_ORDER")
             attempt.update(state="started", startedEpoch=now)
             if event.get("streamMode") is not None:
-                _require(event["streamMode"] == "offline_pipe_sse", "WIRE_MODE")
-                attempt["wire"] = wire.initial(c.token_limit)
+                _require(event["streamMode"] in {"offline_pipe_sse", "offline_pipe_sse_v2"}, "WIRE_MODE")
+                attempt["wire"] = wire.initial(c.token_limit, normalize_cost=event["streamMode"] == "offline_pipe_sse_v2")
         elif typ == "OfflineProbeWireChunk":
             _require(attempt["state"] == "started" and "wire" in attempt, "WIRE_NOT_STARTED")
             _require(now >= p["lastEpoch"], "R0_CLOCK_BACKWARD")
@@ -240,7 +240,8 @@ def reduce_event(current, event):
                          and reason == "complete", "R0_PASS_EVIDENCE")
             if outcome == "reissue_exhausted":
                 _require((never_started and reason == "reserved_without_start") or
-                         ("wire" in attempt and tokens == cost == 0 and evidence is not None),
+                         ("wire" in attempt and tokens == cost == 0 and
+                          (evidence is not None or reason == "send_not_attempted")),
                          "R0_ZERO_PROOF")
             if reason in {"unknown_usage", "invalid_response", "route_mismatch", "cutoff_below_limit",
                           "zero_usage", "price_overrun", "provider_cutoff", "usage_content_conflict"}:
@@ -250,7 +251,7 @@ def reduce_event(current, event):
                          or wire.complete_usage(attempt["wire"])), "WIRE_RECOVERY_MODE")
             if "wire" in attempt:
                 faults = {"deadline", "connection_lost", "dispatch_fenced", "clock_disagreement",
-                          "worker_lost", "wire_bound"}
+                          "worker_lost", "wire_bound", "send_not_attempted"}
                 fault = reason if reason in faults else None
                 if attempt["wire"]["terminal"] is not None:
                     _require(fault is None or fault in {"worker_lost", "clock_disagreement"},
@@ -259,6 +260,8 @@ def reduce_event(current, event):
                     _require(fault != "worker_lost", "WIRE_RECOVER_TERMINAL")
                 expected = wire.decision(attempt["wire"], m, c, fault)
                 _require((outcome, tokens, cost, evidence, reason) == expected, "WIRE_SETTLEMENT_EVIDENCE")
+            elif reason == "send_not_attempted":
+                _require(False, "WIRE_UNSENT_PROOF")
             elif reason == "unknown_usage":
                 _require(tokens != 0 or cost != 0, "R0_UNKNOWN_ZERO_PROOF")
             elif reason == "worker_lost":
