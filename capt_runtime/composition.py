@@ -179,6 +179,7 @@ class RuntimeComposition:
             boundary_recorder=boundary_recorder,
             durable_boundary_reader=durable_boundary_reader,
             attempt_observer=attempt_observer,
+            text_capture_writer=self.store.append_provider_text_capture if self.store.supports_provider_text_capture() else None,
         ))
         return host
 
