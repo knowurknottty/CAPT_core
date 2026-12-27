@@ -32,6 +32,7 @@ _PERMITTED: Dict[str, FrozenSet[str]] = {
     "offline_probe_attach": frozenset({GOVERNANCE}),
     "offline_probe_reserve": frozenset({EXECUTION}),
     "offline_probe_start": frozenset({EXECUTION}),
+    "offline_probe_wire_chunk": frozenset({EXECUTION}),
     "offline_probe_settle": frozenset({EXECUTION}),
     "offline_probe_pause": frozenset({GOVERNANCE, HUMAN}),
     "offline_probe_recover": frozenset({GOVERNANCE}),

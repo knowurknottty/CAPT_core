@@ -8,6 +8,10 @@ scratch budget, not an attestation of a real provider account.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import time
+
+from . import offline_probe_sse as wire
+from .offline_probe_pipe import OfflinePipe, PipeDeadline
 
 from . import commands, contracts
 from .aggregates import CapabilityAggregate, HumanApprovalAggregate
@@ -37,8 +41,9 @@ def validate_context(current, envelope, load_state):
         "OfflineProbePhaseAttached": "offline_probe_attach",
         "OfflineProbeReserved": "offline_probe_reserve",
         "OfflineProbeStarted": "offline_probe_start",
+        "OfflineProbeWireChunk": "offline_probe_wire_chunk",
         "OfflineProbePaused": "offline_probe_pause",
-        "OfflineProbeSettled": ("offline_probe_recover" if event.get("reason") == "worker_lost"
+        "OfflineProbeSettled": ("offline_probe_recover" if event.get("reason") == "worker_lost" or event.get("recovered") is True
                                 else "offline_probe_settle"),
     }
     require_authority(actions[typ], actor["kind"])
@@ -172,11 +177,12 @@ class OfflineProbeRuntime:
             "eventType":"OfflineProbeReserved", "grantId":grant_id,
             "attemptId":attempt_id, "nowEpoch":self._now()})
 
-    def start(self, grant_id, attempt_id, *, body, actor, command_id):
+    def start(self, grant_id, attempt_id, *, body, actor, command_id, stream_mode=None):
         _require(type(body) is bytes, "R0_REQUEST_BYTES")
         return self._apply("offline_probe_start", actor, command_id, {
             "eventType":"OfflineProbeStarted", "grantId":grant_id, "attemptId":attempt_id,
-            "requestDigest":digest(body), "nowEpoch":self._now()})
+            "requestDigest":digest(body), "nowEpoch":self._now(),
+            **({"streamMode": stream_mode} if stream_mode is not None else {})})
 
     def pause(self, grant_id, *, actor, command_id):
         return self._apply("offline_probe_pause", actor, command_id, {
@@ -189,13 +195,96 @@ class OfflineProbeRuntime:
                            actor, command_id, {
             "eventType":"OfflineProbeSettled", "grantId":grant_id, "attemptId":attempt_id,
             "nowEpoch":self._now(), "outcome":outcome, "reportedTokens":tokens,
-            "reportedCostUnits":cost, "evidenceDigest":evidence, "reason":reason})
+            "reportedCostUnits":cost, "evidenceDigest":evidence, "reason":reason,
+            **({"recovered":True} if recovery and reason != "worker_lost" else {})})
 
     def recover_abandoned(self, grant_id, attempt_id, *, actor, command_id):
         """Governance must establish that the scratch worker is no longer running."""
+        phase = self.store.require_state(STREAM)["phases"][grant_id]
+        attempt = phase["attempts"][attempt_id]
+        if "wire" in attempt:
+            m, plan = project(phase["manifestRaw"])
+            result = wire.decision(attempt["wire"], m, plan.calls[attempt_id],
+                                   None if attempt["wire"]["terminal"] is not None else "worker_lost")
+            return self._settle_wire(grant_id, attempt_id, result, actor, command_id, recovery=True)
         return self._settle(grant_id, attempt_id, outcome="indeterminate", tokens=None,
                             cost=None, evidence=None, reason="worker_lost", actor=actor,
                             command_id=command_id, recovery=True)
+
+    def _settle_wire(self, grant_id, attempt_id, result, actor, command_id, recovery=False):
+        outcome, tokens, cost, evidence, reason = result
+        self._settle(grant_id, attempt_id, outcome=outcome, tokens=tokens, cost=cost,
+                     evidence=evidence, reason=reason, actor=actor, command_id=command_id,
+                     recovery=recovery)
+        return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
+
+    def execute_stream(self, grant_id, attempt_id, *, body, transport, actor, command_id,
+                       local_timeout=None):
+        """One offline pipe request; parser decisions are folded from durable raw bytes.
+
+        local_timeout can only shorten the manifest deadline. Pipe I/O is bounded,
+        but storage commit latency is a separate failure domain.
+        """
+        _require(type(transport) is OfflinePipe, "WIRE_TRANSPORT_ONLY")
+        try:
+            phase = self.store.require_state(STREAM)["phases"][grant_id]
+            m, plan = project(phase["manifestRaw"])
+            call = plan.calls[attempt_id]
+            if local_timeout is not None:
+                _require(type(local_timeout) in {int, float} and 0 < local_timeout <= call.execution_seconds,
+                         "WIRE_TIMEOUT")
+            deadline = time.monotonic() + (local_timeout if local_timeout is not None else call.execution_seconds)
+            self.start(grant_id, attempt_id, body=body, actor=actor, command_id=command_id+"-start",
+                       stream_mode="offline_pipe_sse")
+            fault = None
+            try:
+                phase = self.store.require_state(STREAM)["phases"][grant_id]
+                fresh = self._now()
+                self._guard_grant(grant_id, phase, fresh)
+                _require(not phase["paused"] and phase["attempts"][attempt_id]["state"] == "started",
+                         "R0_DISPATCH_FENCED")
+            except Exception:
+                fault = "dispatch_fenced"
+            if fault is None:
+                try:
+                    transport.send(body, deadline)
+                except PipeDeadline:
+                    fault = "deadline"
+                except OSError:
+                    fault = "connection_lost"
+            while fault is None:
+                state = self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["wire"]
+                if state["terminal"] is not None:
+                    break
+                remaining = wire.WIRE_LIMIT - state["bytes"]
+                if state["sequence"] >= wire.CHUNK_COUNT_LIMIT or remaining <= 0:
+                    fault = "wire_bound"
+                    break
+                try:
+                    raw = transport.read(deadline, min(wire.CHUNK_LIMIT, remaining))
+                except PipeDeadline:
+                    fault = "deadline"
+                    break
+                except OSError:
+                    fault = "connection_lost"
+                    break
+                if not raw:
+                    fault = "connection_lost"
+                    break
+                seq = state["sequence"] + 1
+                # A storage exception propagates: possible-send hold remains for
+                # recovery; never synthesize a terminal record on failed persistence.
+                self._apply("offline_probe_wire_chunk", actor, command_id+"-chunk-"+str(seq), {
+                    "eventType":"OfflineProbeWireChunk", "grantId":grant_id, "attemptId":attempt_id,
+                    "nowEpoch":self._now(), "sequence":seq, "dataBase64":wire.encode(raw)})
+            phase = self.store.require_state(STREAM)["phases"][grant_id]
+            state = phase["attempts"][attempt_id]["wire"]
+            if self._now() < phase["lastEpoch"]:
+                fault = "clock_disagreement"
+            return self._settle_wire(grant_id, attempt_id, wire.decision(state,m,call,fault),
+                                     actor, command_id+"-settle")
+        finally:
+            transport.close()
 
     def execute(self, grant_id, attempt_id, *, body, provider, actor, command_id):
         """Invoke exactly one synthetic provider callback after a fresh durable start.

@@ -8,19 +8,20 @@ from types import MappingProxyType
 from ..manifest_execution_contract import Liability, _SHA, _integer, _require, _string
 from ..manifest_probe_authority import manifest_bytes
 from ..manifest_route_probe import ProbeAttempt, ProbeCall, ProbePlan, probe_eligible
+from .. import offline_probe_sse as wire
 
 STREAM = "offline_probe-manhattan-r0"
 KIND_STREAM = "offline_manifest_probe"
 OPEN = {"reserved", "started"}
 EVENTS = frozenset({
     "OfflineProbeAccountOpened", "OfflineProbePhaseAttached", "OfflineProbeReserved",
-    "OfflineProbeStarted", "OfflineProbeSettled", "OfflineProbePaused",
+    "OfflineProbeStarted", "OfflineProbeSettled", "OfflineProbePaused", "OfflineProbeWireChunk",
 })
 # Fixed codes, not provider exception strings (which may contain credentials).
 REASONS = frozenset({
     "complete", "invalid_response", "terminal_error", "deadline", "connection_lost",
     "price_or_route_refusal", "worker_lost", "clock_disagreement", "operator_pause",
-    "unknown_usage", "dispatch_fenced",
+    "unknown_usage", "dispatch_fenced", "wire_malformed", "wire_bound",
 })
 
 
@@ -61,6 +62,9 @@ def phase_liability(phase) -> Liability:
         else:
             tokens = c.token_limit if tokens is None else tokens
             cost = c.max_cost_units if cost is None else cost
+        if "wire" in a:
+            tokens = max(tokens, a["wire"]["observedTokens"] or 0)
+            cost = max(cost, a["wire"]["observedCostUnits"] or 0)
         t += tokens
         u += cost
     return Liability(t, u)
@@ -146,6 +150,24 @@ def reduce_event(current, event):
                          for x in plan.calls.values() if x.wave == c.wave and x.sequence < c.sequence),
                      "R0_SEND_ORDER")
             attempt.update(state="started", startedEpoch=now)
+            if event.get("streamMode") is not None:
+                _require(event["streamMode"] == "offline_pipe_sse", "WIRE_MODE")
+                attempt["wire"] = wire.initial()
+        elif typ == "OfflineProbeWireChunk":
+            _require(attempt["state"] == "started" and "wire" in attempt, "WIRE_NOT_STARTED")
+            _require(now >= p["lastEpoch"], "R0_CLOCK_BACKWARD")
+            attempt["wire"] = wire.ingest(attempt["wire"], wire.decode(event["dataBase64"]), event["sequence"])
+            observed = attempt["wire"]
+            generation = observed["generationId"]
+            if generation is not None and any(
+                    other.get("wire", {}).get("generationId") == generation
+                    for other_phase in state["phases"].values()
+                    for other in other_phase["attempts"].values()
+                    if other is not attempt):
+                observed["terminal"] = "malformed"
+            if (observed["unboundedUsage"] or (observed["observedTokens"] or 0) > c.token_limit
+                    or (observed["observedCostUnits"] or 0) > c.max_cost_units):
+                p["overrun"] = True
         elif typ == "OfflineProbeSettled":
             outcome = event["outcome"]
             reason = event["reason"]
@@ -165,7 +187,20 @@ def reduce_event(current, event):
             if outcome == "passed":
                 _require(tokens is not None and cost is not None and evidence is not None
                          and reason == "complete", "R0_PASS_EVIDENCE")
-            if reason == "worker_lost":
+            if event.get("recovered") is True:
+                _require("wire" in attempt and attempt["wire"]["terminal"] is not None, "WIRE_RECOVERY_MODE")
+            if "wire" in attempt:
+                faults = {"deadline", "connection_lost", "dispatch_fenced", "clock_disagreement",
+                          "worker_lost", "wire_bound"}
+                fault = reason if reason in faults else None
+                if attempt["wire"]["terminal"] is not None:
+                    _require(fault is None or fault in {"worker_lost", "clock_disagreement"},
+                             "WIRE_TERMINAL_ALREADY_RECORDED")
+                    # Recovery of a terminal stream must reconstruct its actual verdict.
+                    _require(fault != "worker_lost", "WIRE_RECOVER_TERMINAL")
+                expected = wire.decision(attempt["wire"], m, c, fault)
+                _require((outcome, tokens, cost, evidence, reason) == expected, "WIRE_SETTLEMENT_EVIDENCE")
+            elif reason == "worker_lost":
                 _require(outcome == "indeterminate" and tokens is None and cost is None
                          and evidence is None, "R0_RECOVERY_EVIDENCE")
             if reason in {"terminal_error", "deadline", "connection_lost", "clock_disagreement"}:
