@@ -20,7 +20,7 @@ from . import commands, contracts
 from .aggregates import CapabilityAggregate, HumanApprovalAggregate
 from .authority import require_authority
 from .manifest_execution_contract import (
-    _COMMIT, _integer, _require, _string, digest,
+    ManifestDenied, _COMMIT, _integer, _require, _string, digest,
 )
 from .manifest_probe_authority import (
     CAPABILITY, OPERATION, SCOPE, commitment, utc_timestamp,
@@ -47,6 +47,7 @@ def validate_context(current, envelope, load_state, load_version):
         "OfflineProbeWireChunk": "offline_probe_wire_chunk",
         "OfflineProbePaused": ("offline_probe_pause" if event.get("reason") == "operator_pause"
                                else "offline_probe_worker_stop" if event.get("reason") == "worker_fault"
+                               else "offline_probe_recover" if event.get("reason") == "startup_recovery"
                                else "offline_probe_observe_stop"),
         "OfflineProbeSettled": ("offline_probe_recover" if event.get("reason") in {"worker_lost", "reserved_without_start"} or event.get("recovered") is True
                                 else "offline_probe_settle"),
@@ -111,12 +112,33 @@ class SyntheticResult:
     reported_cost_units: int | None = None
 
 
+def close_transports(transports):
+    """Attempt every cleanup; preserve the first failure and its secondary types."""
+    primary = sys.exc_info()[1]
+    first = primary
+    for transport in transports:
+        if transport.closed:
+            continue
+        try:
+            transport.close()
+        except Exception as cleanup:
+            if first is None:
+                first = cleanup
+            else:
+                first._r0_cleanup_errors = (*getattr(first, "_r0_cleanup_errors", ()), type(cleanup).__name__)
+    if primary is None and first is not None:
+        raise first
+
+
 class OfflineProbeRuntime:
     def __init__(self, service, *, running_commit, clock):
         self.service = service
         self.store = service.store
         self.running_commit = _string(running_commit, _COMMIT)
         self.clock = clock
+        self._storage_fenced = Event()
+        self._owned_streams = {}
+        self._owned_streams_lock = Lock()
 
     def _now(self):
         return _integer(self.clock(), 1)
@@ -155,6 +177,7 @@ class OfflineProbeRuntime:
                 if kind == "execution_plane":
                     _require(actor_id == phase["actorId"], "R0_EXECUTION_SUBJECT")
                 if typ in {"OfflineProbeReserved", "OfflineProbeStarted"}:
+                    _require(not self._storage_fenced.is_set(), "R0_STORAGE_FENCED")
                     manifest, _ = project(phase["manifestRaw"])
                     _require(manifest["code_commit"] == self.running_commit, "R0_RUNNING_COMMIT")
                     grant = self.store.require_state(CapabilityAggregate.stream_id(event["grantId"]))
@@ -247,6 +270,37 @@ class OfflineProbeRuntime:
                     closed.append(grant_id)
             return tuple(closed)
 
+    def reconcile_startup(self, *, actor, command_id):
+        """Exclusive-host startup recovery, before listening or creating workers.
+
+        Caller must establish that the previous process is gone and that no
+        other worker can own this ledger. Never infer no-send from empty wire
+        data after restart. A recovery failure must prevent listener startup.
+        """
+        _require(actor[0] == "governance_kernel", "R0_STARTUP_AUTHORITY")
+        with self.store.authority_section():
+            state = self.store.load_state(STREAM)
+            reconciled = []
+            for gid, phase in (state or {"phases": {}})["phases"].items():
+                pending = [i for i, a in phase["attempts"].items()
+                           if a["state"] in {"reserved", "started"}]
+                if not pending:
+                    continue
+                m, _ = project(phase["manifestRaw"])
+                _require(m["code_commit"] == self.running_commit, "R0_RUNNING_COMMIT")
+                if not phase["paused"]:
+                    self._apply("offline_probe_recover", actor, command_id+"-pause-"+str(len(reconciled)), {
+                        "eventType": "OfflineProbePaused", "grantId": gid,
+                        "reason": "startup_recovery", "nowEpoch": self._now()})
+                for i in pending:
+                    latest = self.store.require_state(STREAM)["phases"][gid]["attempts"][i]
+                    if latest["state"] in {"reserved", "started"}:
+                        self.recover_abandoned(gid, i, actor=actor,
+                            command_id=command_id+"-recover-"+str(len(reconciled)))
+                    reconciled.append((gid, i))
+            self.reconcile_phase_ends(actor=actor, command_id=command_id+"-expiry")
+            return tuple(reconciled)
+
     def reserve(self, grant_id, attempt_id, *, actor, command_id):
         return self._apply("offline_probe_reserve", actor, command_id, {
             "eventType":"OfflineProbeReserved", "grantId":grant_id,
@@ -266,6 +320,11 @@ class OfflineProbeRuntime:
 
     def _settle(self, grant_id, attempt_id, *, outcome, tokens, cost, evidence, reason,
                 actor, command_id, recovery=False):
+        if reason == "send_not_attempted":
+            with self._owned_streams_lock:
+                transport = self._owned_streams.get((grant_id, attempt_id))
+                _require(not recovery and transport is not None and not transport.started,
+                         "WIRE_UNSENT_PROOF")
         return self._apply("offline_probe_recover" if recovery else "offline_probe_settle",
                            actor, command_id, {
             "eventType":"OfflineProbeSettled", "grantId":grant_id, "attemptId":attempt_id,
@@ -302,7 +361,9 @@ class OfflineProbeRuntime:
     def execute_stream(self, grant_id, attempt_id, *, body, transport, actor, command_id,
                        local_timeout=None):
         """One offline pipe request, admitted before this worker can send."""
-        _require(type(transport) is OfflinePipe, "WIRE_TRANSPORT_ONLY")
+        _require(type(transport) is OfflinePipe and not transport.started and not transport.closed,
+                 "WIRE_TRANSPORT_ONLY")
+        owned = False
         try:
             phase = self.store.require_state(STREAM)["phases"][grant_id]
             _, plan = project(phase["manifestRaw"])
@@ -311,11 +372,47 @@ class OfflineProbeRuntime:
                 _require(type(local_timeout) in {int, float} and 0 < local_timeout <= call.execution_seconds,
                          "WIRE_TIMEOUT")
             self.start(grant_id, attempt_id, body=body, actor=actor, command_id=command_id+"-start",
-                       stream_mode="offline_pipe_sse")
+                       stream_mode="offline_pipe_sse_v2")
+            with self._owned_streams_lock:
+                self._owned_streams[(grant_id, attempt_id)] = transport
+            owned = True
             return self._execute_started_stream(grant_id, attempt_id, body=body, transport=transport,
                 actor=actor, command_id=command_id, timeout=local_timeout or call.execution_seconds)
+        except Exception as primary:
+            if not isinstance(primary, ManifestDenied):
+                self._record_worker_fault(grant_id, actor, command_id, primary)
+            raise
         finally:
-            transport.close()
+            if owned:
+                with self._owned_streams_lock:
+                    self._owned_streams.pop((grant_id, attempt_id), None)
+            close_transports((transport,))
+
+    def _record_worker_fault(self, grant_id, actor, command_id, primary):
+        self._storage_fenced.set()
+        try:
+            phase = self.store.require_state(STREAM)["phases"][grant_id]
+            if not phase["paused"]:
+                self._apply("offline_probe_worker_stop", actor, command_id+"-worker-stop", {
+                    "eventType": "OfflineProbePaused", "grantId": grant_id,
+                    "reason": "worker_fault", "nowEpoch": self._now()})
+        except Exception as secondary:
+            primary._r0_cleanup_errors = (*getattr(primary, "_r0_cleanup_errors", ()), type(secondary).__name__)
+            return False
+        return True
+
+    def _settle_unsent(self, grant_id, attempt_id, transport, actor, command_id):
+        # Only the original owner of this one-shot transport can assert this.
+        # No restart path may use this witness; a failed send remains possible-send.
+        with self._owned_streams_lock:
+            _require(self._owned_streams.get((grant_id, attempt_id)) is transport
+                     and not transport.started, "WIRE_UNSENT_PROOF")
+        phase = self.store.require_state(STREAM)["phases"][grant_id]
+        m, plan = project(phase["manifestRaw"])
+        state = phase["attempts"][attempt_id]["wire"]
+        return self._settle_wire(grant_id, attempt_id,
+            wire.decision(state, m, plan.calls[attempt_id], "send_not_attempted"),
+            actor, command_id)
 
     def execute_burst_streams(self, grant_id, *, requests, actor, command_id):
         """Prestart the entire exact R0 burst before any peer can receive bytes.
@@ -332,15 +429,34 @@ class OfflineProbeRuntime:
         _require(all(type(entry) is tuple and len(entry) == 3 for entry in entries), "R0_BURST_ENTRY")
         _require(all(type(t) is OfflinePipe for _, _, t in entries)
                  and len({id(t) for _, _, t in entries}) == len(entries), "WIRE_TRANSPORT_ONLY")
+        owned_starts = set()
         try:
             _require(all(i == c.invocation_id and type(body) is bytes and digest(body) == c.request_hash
                          and phase["attempts"].get(i, {}).get("state") == "reserved"
                          and not t.started and not t.closed
                          for (i, body, t), c in zip(entries, expected)), "R0_BURST_BINDING")
-            for (i, body, _), c in zip(entries, expected):
-                self.start(grant_id, i, body=body, actor=actor,
-                           command_id=command_id+"-"+str(c.sequence)+"-start",
-                           stream_mode="offline_pipe_sse")
+            try:
+                for (i, body, transport), c in zip(entries, expected):
+                    self.start(grant_id, i, body=body, actor=actor,
+                               command_id=command_id+"-"+str(c.sequence)+"-start",
+                               stream_mode="offline_pipe_sse_v2")
+                    with self._owned_streams_lock:
+                        self._owned_streams[(grant_id, i)] = transport
+                    owned_starts.add(i)
+            except Exception as primary:
+                # No worker has been created; no send can have occurred.
+                self._record_worker_fault(grant_id, actor, command_id+"-prestart", primary)
+                for (i, _, transport), c in zip(entries, expected):
+                    if i not in owned_starts:
+                        continue
+                    try:
+                        attempt = self.store.require_state(STREAM)["phases"][grant_id]["attempts"][i]
+                        if attempt["state"] == "started":
+                            self._settle_unsent(grant_id, i, transport, actor,
+                                                command_id+"-unsent-"+str(c.sequence))
+                    except Exception as secondary:
+                        primary._r0_cleanup_errors = (*getattr(primary, "_r0_cleanup_errors", ()), type(secondary).__name__)
+                raise
             # All durable starts are now committed. Start all workers before
             # letting any perform the final authority check / one-shot send.
             release = Barrier(len(entries), timeout=30)
@@ -359,6 +475,7 @@ class OfflineProbeRuntime:
                     # into a terminal ledger receipt or release possible-send
                     # liability. Fence new sends even if pause persistence fails.
                     stopped.set()
+                    self._storage_fenced.set()
                     secondary = None
                     paused = False
                     receipt = None
@@ -371,7 +488,12 @@ class OfflineProbeRuntime:
                                         "eventType":"OfflineProbePaused", "grantId":grant_id,
                                         "reason":"worker_fault", "nowEpoch":self._now()})
                             paused = True
-                            receipt = self.store.require_state(STREAM)["phases"][grant_id]["attempts"][i]["receipt"]
+                            attempt = self.store.require_state(STREAM)["phases"][grant_id]["attempts"][i]
+                            if not transport.started and attempt["state"] == "started":
+                                receipt = self._settle_unsent(grant_id, i, transport, actor,
+                                    command_id+"-unsent-"+str(call.sequence))
+                            else:
+                                receipt = attempt["receipt"]
                         except Exception as exc:
                             secondary = type(exc).__name__
                     return {"attemptId":i, "status":"worker_fault", "probePassed":False,
@@ -387,8 +509,10 @@ class OfflineProbeRuntime:
                     raise
                 return tuple(task.result() for task in tasks)
         finally:
-            for _, _, transport in entries:
-                transport.close()
+            with self._owned_streams_lock:
+                for i in owned_starts:
+                    self._owned_streams.pop((grant_id, i), None)
+            close_transports(t for _, _, t in entries)
 
     def _execute_started_stream(self, grant_id, attempt_id, *, body, transport, actor, command_id, timeout,
                                 local_stop=None):
@@ -407,10 +531,10 @@ class OfflineProbeRuntime:
                 _require(not _account_fenced(state, phase["accountId"]), "R0_ACCOUNT_FENCED")
                 _require(fresh >= phase["lastEpoch"] and not phase["paused"] and phase["attempts"][attempt_id]["state"] == "started",
                          "R0_DISPATCH_FENCED")
-            except Exception:
+            except ManifestDenied:
                 fault = "dispatch_fenced"
-            if fault is None and local_stop is not None and local_stop.is_set():
-                fault = "dispatch_fenced"
+            if self._storage_fenced.is_set() or (local_stop is not None and local_stop.is_set()):
+                return self._settle_unsent(grant_id, attempt_id, transport, actor, command_id+"-unsent")
             if fault is None:
                 try:
                     transport.send(body, deadline)
@@ -448,13 +572,7 @@ class OfflineProbeRuntime:
             return self._settle_wire(grant_id, attempt_id, wire.decision(state,m,call,fault),
                                      actor, command_id+"-settle")
         finally:
-            primary = sys.exc_info()[1]
-            try:
-                transport.close()
-            except Exception as cleanup:
-                if primary is None:
-                    raise
-                primary._r0_cleanup_errors = (*getattr(primary,"_r0_cleanup_errors",()), type(cleanup).__name__)
+            close_transports((transport,))
 
     def execute(self, grant_id, attempt_id, *, body, provider, actor, command_id):
         """Invoke exactly one synthetic provider callback after a fresh durable start.

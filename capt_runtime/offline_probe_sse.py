@@ -9,7 +9,7 @@ import re
 
 import base64
 from copy import deepcopy
-from decimal import Decimal, DecimalException, ROUND_CEILING, localcontext
+from decimal import Decimal, DecimalException, ROUND_CEILING, ROUND_HALF_EVEN, localcontext
 import json
 
 from .manifest_execution_contract import ManifestDenied, _integer, _require, _string, _unique_object, digest
@@ -46,9 +46,9 @@ def wire_bounds(token_limit):
     return max(CHUNK_COUNT_LIMIT, 4 * n + 1024), max(WIRE_LIMIT, n * 2048 + EVENT_LIMIT)
 
 
-def initial(token_limit=None):
+def initial(token_limit=None, *, normalize_cost=False):
     chunks, size = (CHUNK_COUNT_LIMIT, WIRE_LIMIT) if token_limit is None else wire_bounds(token_limit)
-    return {"sequence": 0, "bytes": 0, "chain": digest(b""),
+    return {**({"costNormalization": "r12"} if normalize_cost else {}), "sequence": 0, "bytes": 0, "chain": digest(b""),
             "chunkLimit": chunks, "byteLimit": size,
             "pending": "", "data": [], "dataBytes": 0,
             "generationId": None, "model": None, "provider": None,
@@ -56,7 +56,7 @@ def initial(token_limit=None):
             "refusal": None, "observedTokens": None, "observedCostUnits": None, "unboundedUsage": False, "terminal": None}
 
 
-def _cost_units(value):
+def _cost_units(value, *, normalize=False):
     _require(type(value) in (int, Decimal), "WIRE_COST")
     d = Decimal(value)
     _require(d.is_finite() and d >= 0 and d <= Decimal(SAFE_INT) / MONEY_SCALE, "WIRE_COST")
@@ -64,7 +64,12 @@ def _cost_units(value):
     # Round only upward, with sufficient precision not to erase fractional units.
     with localcontext() as ctx:
         ctx.prec = max(40, len(d.as_tuple().digits) + 12)
-        units = int((d * MONEY_SCALE).to_integral_value(rounding=ROUND_CEILING))
+        scaled = d * MONEY_SCALE
+        if normalize:
+            # R12: remove sub-0.0001-unit floating point billing noise,
+            # then round upward. A full unit over remains an overrun.
+            scaled = scaled.quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
+        units = int(scaled.to_integral_value(rounding=ROUND_CEILING))
     return _integer(units, 0, SAFE_INT)
 
 
@@ -86,7 +91,7 @@ def _usage(w, usage):
     except ManifestDenied:
         pass
     try:
-        cost = _cost_units(usage.get("cost"))
+        cost = _cost_units(usage.get("cost"), normalize=w.get("costNormalization") == "r12")
         w["observedCostUnits"] = max(w["observedCostUnits"] or 0, cost)
     except (ManifestDenied, DecimalException):
         pass
@@ -254,6 +259,10 @@ def complete_usage(w):
 def decision(w, manifest, call, fault=None):
     """Derive scores and accounting from persisted parser state, not callback claims."""
     evidence = w["chain"] if w["sequence"] else None
+    if fault == "send_not_attempted":
+        _require(w.get("costNormalization") == "r12" and w["sequence"] == 0
+                 and w["bytes"] == 0, "WIRE_UNSENT_PROOF")
+        return "reissue_exhausted", 0, 0, None, fault
     if complete_usage(w) and fault in {"connection_lost", "deadline", "worker_lost"}:
         # The full durable response arrived before the subsequent fault.
         fault = None

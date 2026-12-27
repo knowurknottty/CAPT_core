@@ -222,7 +222,7 @@
             },
             "streamMode": {
               "type": "string",
-              "const": "offline_pipe_sse"
+              "enum": ["offline_pipe_sse", "offline_pipe_sse_v2"]
             },
             "requestDigest": {
               "$ref": "common.schema.json#/$defs/Digest"

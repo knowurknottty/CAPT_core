@@ -7,6 +7,7 @@ are prerequisites, not effects of Python code. No installation is performed.
 """
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 import socket
@@ -21,7 +22,10 @@ from .manifest_probe_authority import manifest_bytes
 from .manifest_probe_driver import REQUEST_LIMIT, RESPONSE_LIMIT, read_frame, write_frame
 from .node.service import peer_uid
 from .offline_probe_pipe import OfflinePipe
+from .manifest_probe_runtime import close_transports
 from .store import EventStore
+
+_LOG = logging.getLogger(__name__)
 
 # No remote transport is reachable through this interface.
 DENIED = {"status": "denied", "reason": "R0_IPC_DENIED"}
@@ -97,6 +101,11 @@ class ProbeCommandBoundary:
         for c in compiled_plan.calls.values():
             _require(type(c.request_bytes) is bytes and digest(c.request_bytes) == c.request_hash,
                      "R0_IPC_BODY_BINDING")
+        # This boundary may only be instantiated before any calls are admitted,
+        # or after an exclusive startup recovery has reconciled abandoned work.
+        _require(not any(a["state"] in {"reserved", "started"}
+                         for p in runtime.store.require_state(STREAM)["phases"].values()
+                         for a in p["attempts"].values()), "R0_IPC_RECOVERY_REQUIRED")
         self.calls = MappingProxyType(dict(compiled_plan.calls))
 
     def dispatch(self, request):
@@ -120,16 +129,21 @@ class ProbeCommandBoundary:
         # The reservation is the one-shot admission. No caller-supplied
         # command ID; disconnects and errors do not permit retry.
         command = "ipc-" + uuid.uuid4().hex
-        self.runtime.reserve(grant, call_id, actor=self.actor, command_id=command+"-reserve")
+        _require(call_id not in phase["attempts"] and call_id not in phase["dispositions"],
+                 "R0_IPC_ALREADY_USED")
+        _require(not phase["paused"], "PROBE_STOPPED")
+        # Factory construction cannot send request bytes. A construction
+        # failure leaves no reservation or charge instead of stranding a call.
         transport = self.transport_factory(c)
         _require(type(transport) is OfflinePipe, "WIRE_TRANSPORT_ONLY")
         try:
+            self.runtime.reserve(grant, call_id, actor=self.actor, command_id=command+"-reserve")
             receipt = self.runtime.execute_stream(grant, call_id, body=c.request_bytes,
                 transport=transport, actor=self.actor, command_id=command)
             return {"status": "recorded", "receipt": receipt,
                     "disposition": receipt["ending"]}
         finally:
-            transport.close()
+            close_transports((transport,))
 
 
 def serve_connection(conn, boundary, *, driver_uid):
@@ -144,13 +158,24 @@ def serve_connection(conn, boundary, *, driver_uid):
             try:
                 req = read_frame(conn, REQUEST_LIMIT, time.monotonic()+5)
                 result = boundary.dispatch(req)
-            except (ManifestDenied, ValueError, TypeError, EOFError, TimeoutError, RecursionError):
+            except ManifestDenied as exc:
+                code = {
+                    "R0_EXPIRED": "expired", "PROBE_EXPIRED": "expired",
+                    "PROBE_STOPPED": "paused", "R0_STORAGE_FENCED": "paused",
+                    "R0_IPC_ALREADY_USED": "already_used", "R0_ALREADY_STARTED": "already_used",
+                }.get(str(exc), "not_allowed")
+                result = {"status": "denied", "reason": code}
+            except (ValueError, TypeError, EOFError, TimeoutError, RecursionError):
                 result = DENIED
             except Exception:
                 # Keep real error on trusted host; never emit secret-bearing
                 # exception text or synthesize a successful receipt.
                 raise
-        write_frame(conn, result, RESPONSE_LIMIT, time.monotonic()+5)
+        try:
+            write_frame(conn, result, RESPONSE_LIMIT, time.monotonic()+5)
+        except (BrokenPipeError, ConnectionResetError):
+            # The durable result remains authoritative if the caller leaves.
+            _LOG.info("R0 IPC peer disconnected before receipt delivery")
     finally:
         conn.close()
 
