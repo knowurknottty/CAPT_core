@@ -40,6 +40,7 @@ class TokenCostGovernor:
         self.consumed_cost_usd: float = 0.0
         self.consumed_requests: int = 0
         self.provider_cost_unknown_responses: int = 0
+        self.physical_requests_without_usage: int = 0
         self._cost_alert_emitted = False
         self._lock = threading.RLock()
 
@@ -68,6 +69,7 @@ class TokenCostGovernor:
         with self._lock:
             self.check_pre_dispatch(estimated_prompt_tokens)
             self.consumed_requests += 1
+            self.physical_requests_without_usage += 1
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
@@ -76,6 +78,7 @@ class TokenCostGovernor:
                 "consumedCostUsd": self.consumed_cost_usd,
                 "consumedRequests": self.consumed_requests,
                 "providerCostUnknownResponses": self.provider_cost_unknown_responses,
+                "physicalRequestsWithoutUsage": self.physical_requests_without_usage,
                 "maxTokens": self.max_tokens_per_session,
                 "maxCostUsd": self.max_cost_usd_per_session,
                 "maxRequests": self.max_requests_per_session,
@@ -98,6 +101,8 @@ class TokenCostGovernor:
             self.consumed_cost_usd += cost_usd
             if not request_already_counted:
                 self.consumed_requests += 1
+            elif self.physical_requests_without_usage:
+                self.physical_requests_without_usage -= 1
             if not cost_known:
                 self.provider_cost_unknown_responses += 1
 
@@ -121,6 +126,7 @@ class TokenCostGovernor:
                 "consumedCostUsd": self.consumed_cost_usd,
                 "consumedRequests": self.consumed_requests,
                 "providerCostUnknownResponses": self.provider_cost_unknown_responses,
+                "physicalRequestsWithoutUsage": self.physical_requests_without_usage,
                 "maxTokens": self.max_tokens_per_session,
                 "maxCostUsd": self.max_cost_usd_per_session,
                 "maxRequests": self.max_requests_per_session,

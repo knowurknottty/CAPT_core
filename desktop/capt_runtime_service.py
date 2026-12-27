@@ -1148,7 +1148,7 @@ class RuntimeQueryService:
             if op == "capabilities":
                 return {"ok": True, "result": {
                     "schemaVersion": CONTRACT_SCHEMA_VERSION,
-                    "queryOperations": ["mission_disposition_preview", "council_receipt", "provider_failure_diagnostic", "identity", "capabilities", "list_aggregates", "bots", "approvals", "missions", "tasks", "checkpoints", "security_rejections", "get_state", "get_stream_events", "event_timeline", "replay_state_at", "claimguard", "verification", "get_memory_policy", "get_memory_state", "mcp_servers", "managed_skills", "operator_control_snapshot", "operator_session_get", "operator_proposal_get", "operator_execution_state", "pi_request_status", "media_route_catalog", "media_job_status", "standup_grant_status"],
+                    "queryOperations": ["mission_disposition_preview", "council_receipt", "provider_failure_diagnostic", "provider_attempt_usage", "identity", "capabilities", "list_aggregates", "bots", "approvals", "missions", "tasks", "checkpoints", "security_rejections", "get_state", "get_stream_events", "event_timeline", "replay_state_at", "claimguard", "verification", "get_memory_policy", "get_memory_state", "mcp_servers", "managed_skills", "operator_control_snapshot", "operator_session_get", "operator_proposal_get", "operator_execution_state", "pi_request_status", "media_route_catalog", "media_job_status", "standup_grant_status"],
                     "commandOperations": ["create_mission", "prepare_media_approval", "submit_approved_media", "poll_media_job", "fetch_media_artifact", "request_standup_grant", "reserve_standup_turn", "finalize_standup_turn", "register_bot", "operator_chat_new", "operator_execution_config_set", "operator_prompt_submit", "operator_proposal_select", "compile_prompt_proposal", "revise_prompt_proposal", "cancel_prompt_proposal", "request_prompt_proposal_approval", "request_model_prompt_approval", "submit_approval_decision", "mission_disposition", "activate_approved_capability", "submit_provider_result_review", "cancel_task", "cancel_driver_run", "steer_deliberation", "revoke_capability", "reconcile_reservation", "create_replay_fork", "update_memory_trigger_policy", "run_fixed_openharness_inspection", "run_approved_hermes_inspection", "run_approved_council_inspection", "checkpoint_runtime", "shutdown", "resume_runtime", "run_tool", "install_managed_skill", "create_managed_skill"],
                     "runtimeComponents": {"composition": True, "eventStore": True, "runtimeService": True, "driverRegistry": True, "driverHost": True, "memory": self.memory_engine is not None, "checkpointReplay": True, "khsb": True, "ctp": True, "toolRegistry": True, "toolBroker": True, "mcpClient": self.mcp_manager is not None, "promptCompiler": True, "botFoundation": True},
                     "lifecycleOperations": {"checkpoint": True, "shutdown": True, "resume": True},
@@ -1208,6 +1208,11 @@ class RuntimeQueryService:
                 if not council_id or len(council_id) > 128:
                     return {"ok": False, "error": "COUNCIL_ID_REQUIRED"}
                 return {"ok": True, "result": self.store.get_council_receipt(council_id)}
+            if op == "provider_attempt_usage":
+                run_id = str(request.get("driverRunId") or "")
+                if not run_id.startswith("dr-") or len(run_id) > 128:
+                    return {"ok": False, "error": "DRIVER_RUN_ID_REQUIRED"}
+                return {"ok": True, "result": self.store.get_provider_attempt_usage(run_id)}
             if op == "provider_failure_diagnostic":
                 run_id = str(request.get("driverRunId") or "")
                 if not run_id.startswith("dr-") or len(run_id) > 128:
@@ -2127,6 +2132,7 @@ def serve(
                         governor=provider_governor,
                         tool_bridge=tool_authority.bridge if tool_authority is not None else None,
                         boundary_recorder=_record_dispatch_boundary,
+                        attempt_observer=store.observe_provider_attempt,
                     )
                 else:
                     host = runtime.hermes_host(

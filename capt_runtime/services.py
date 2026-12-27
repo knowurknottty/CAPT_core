@@ -2086,7 +2086,11 @@ class RuntimeService(object):
                 "toState": to_state,
             },
             metadata=metadata,
-            occurred_at=metadata["issuedAt"],
+            # Command issuedAt may be an approval-time stamp reused for
+            # all steps. A transition occurs when CAPT applies it, not when
+            # the operator approved the enclosing run. Ledger sequence is
+            # still authoritative ordering; wall clocks may regress.
+            occurred_at=_now_rfc3339(),
         )
         return self._commit(
             [AppendRequest(stream, DriverRunAggregate.KIND, expected, event, state)],
