@@ -345,26 +345,36 @@ def test_exact_bounded_reissue_after_unstarted_release():
         assert s["attempts"]["c1-R2"]["state"]=="never_dispatched_proven"
         assert full_replay(store).aggregates[sid]==s
 
-def test_expiry_after_durable_start_before_first_pipe_write():
+@pytest.mark.parametrize("denial",["expiry","revocation","pause"])
+def test_denial_after_durable_start_before_first_pipe_write(denial):
     from test_manifest_probe_stream import Peer
     with closing(EventStore(":memory:")) as store:
         svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts)
         gid=g["grantId"];sid=stream_id(gid)
         rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve-c1")
-        # Inject time passage at the actual durable start boundary; no grant
-        # or transport behavior is replaced by a test double.
+        # Inject the actual authority change at the durable start boundary;
+        # the ledger, signed grant and pipe are real scratch fixtures.
         apply=rt._apply
         def advance_after_commit(event,actor,command_id):
             result=apply(event,actor,command_id)
             if event["eventType"]=="ManifestPhaseStarted":
                 assert store.require_state(sid)["attempts"]["c1"]["state"]=="started"
-                clock[0]=EXPIRES
+                if denial=="expiry":
+                    clock[0]=EXPIRES
+                elif denial=="revocation":
+                    rev=dict(schemaVersion="1.0.0",revocationId="prewrite-revoke",
+                             targetKind="grant",targetId=gid,reason="fixture",
+                             revokedBy={"kind":GOV[0],"actorId":GOV[1]},
+                             revokedAt=utc_timestamp(ISSUED))
+                    svc.revoke(gid,rev,meta("prewrite-revoke",*GOV))
+                else:
+                    rt.pause(gid,actor=GOV,command_id="prewrite-pause")
             return result
         rt._apply=advance_after_commit
         peer=Peer([])
         try:
             receipt=rt.execute_offline_fixture(gid,"c1",transport=peer.transport,
-                                               actor=ACTOR,command_id="expired-prewrite")
+                                               actor=ACTOR,command_id="denied-prewrite")
             assert receipt["ending"]=="indeterminate" and receipt["reason"]=="dispatch_fenced"
         finally:
             peer.close()
@@ -375,5 +385,5 @@ def test_expiry_after_durable_start_before_first_pipe_write():
         assert full_replay(store).aggregates[sid]==s
         head=store.head_sequence()
         with pytest.raises(ManifestDenied):
-            rt.reserve(gid,"c1-R1",actor=ACTOR,command_id="expired-reissue")
+            rt.reserve(gid,"c1-R1",actor=ACTOR,command_id="denied-reissue")
         assert store.head_sequence()==head
