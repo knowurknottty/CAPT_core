@@ -21,21 +21,21 @@ def credential(tmp_path):
     secret=b"synthetic-test-only-"+os.urandom(32).hex().encode()
     path=root/"provider-fixture.key"
     path.write_bytes(secret); path.chmod(0o600)
-    return root,path,secret,provider.open_service_credential(root,account_id="fixture",expected_identity=digest(secret))
+    return root,path,secret,provider.open_service_credential(root,account_id="fixture",credential_name="fixture-name",expected_identity=digest(b"fixture-name"),private_secret_digest=digest(secret))
 
 
 def test_service_credential_exact_and_no_fallback(credential):
     root,path,secret,c=credential
-    assert c.identity==digest(secret) and c.account_id=="fixture" and secret.decode() not in repr(c)
+    assert c.identity==digest(b"fixture-name") and c.account_id=="fixture" and secret.decode() not in repr(c)
     with pytest.raises(ManifestDenied,match="PROVIDER_CREDENTIAL_BINDING"):
-        provider.open_service_credential(root,account_id="fixture",expected_identity=digest(b"wrong"))
+        provider.open_service_credential(root,account_id="fixture",credential_name="fixture-name",expected_identity=digest(b"wrong"),private_secret_digest=digest(secret))
     path.chmod(0o644)
     with pytest.raises(ManifestDenied,match="PROVIDER_CREDENTIAL_FILE"):
-        provider.open_service_credential(root,account_id="fixture",expected_identity=digest(secret))
+        provider.open_service_credential(root,account_id="fixture",credential_name="fixture-name",expected_identity=digest(b"fixture-name"),private_secret_digest=digest(secret))
     path.chmod(0o600)
     path.rename(root/"real.key"); path.symlink_to(root/"real.key")
     with pytest.raises(OSError):
-        provider.open_service_credential(root,account_id="fixture",expected_identity=digest(secret))
+        provider.open_service_credential(root,account_id="fixture",credential_name="fixture-name",expected_identity=digest(b"fixture-name"),private_secret_digest=digest(secret))
 
 
 def test_exact_redacted_frames_and_injection_rejected(credential):

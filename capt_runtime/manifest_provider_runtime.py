@@ -2,19 +2,21 @@
 
 The host supplies a verifier configured outside the ledger. Replay validates
 the embedded proof; a serving host independently rechecks the trust anchor
-before any reservation. Provider start/transport is explicitly disabled in
-this revision until the real response/receipt path is bound.
+before any reservation. Provider starts require a service-owned authenticated direct HTTPS transport.
+No caller-selected HTTP transport or callback can authorize the start.
 """
 from __future__ import annotations
 
 import base64
+import time
 
 from .aggregates.offline_probe import STREAM,project
 from .aggregates import CapabilityAggregate,HumanApprovalAggregate
-from .manifest_execution_contract import _require
+from .manifest_execution_contract import ManifestDenied, _require, digest
 from .manifest_external_approval import ApprovalVerifier
 from .manifest_probe_runtime import OfflineProbeRuntime,verify_bound_provider
 from .manifest_provider_authority import verify_provider_manifest
+from .manifest_provider_transport import DirectHTTPSRequest,open_service_credential,resolve_fixed_host
 
 
 class ProviderProbeRuntime(OfflineProbeRuntime):
@@ -24,6 +26,8 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
                  "R0_PROVIDER_HOST_NOT_CONFIGURED")
         super().__init__(service,running_commit=service._provider_running_commit,clock=service._provider_clock)
         self._verifier=verifier
+        self._credential_root=service._provider_credential_root
+        self._credential_bindings=dict(service._provider_credential_bindings)
 
     def _guard_grant(self,grant_id,phase,now):
         grant_stream=CapabilityAggregate.stream_id(grant_id)
@@ -44,7 +48,6 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
     def attach(self,*,grant_id,manifest_raw,signature_b64,actor_id,actor,command_id,**sources):
         m,_=project(manifest_raw.decode())
         _require(m.get("mode")=="provider-only","R0_PROVIDER_MANIFEST_KIND")
-        from .manifest_execution_contract import digest
         verify_provider_manifest(manifest_raw,approval_key_digest=self._verifier.key_digest,
             expected_digest=digest(manifest_raw),manifest_id=m["manifest_id"],code_commit=self.running_commit,
             credential_identity=m["credential_identity"],account_identity=m["account_identity"],
@@ -55,5 +58,67 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
             "providerApprovalSignature":signature_b64,
             "providerApprovalPublicKey":base64.b64encode(self._verifier.public_key_bytes).decode("ascii")})
 
-    def start(self,*args,**kwargs):
-        _require(False,"R0_PROVIDER_TRANSPORT_NOT_ENABLED")
+    def start(self,grant_id,attempt_id,*,body,actor,command_id,stream_mode=None):
+        # All inherited fixture/callback entrypoints must fail before calling
+        # their transport, even after a valid provider grant has been attached.
+        _require(stream_mode=="provider_https_v1","R0_PROVIDER_TRANSPORT_NOT_ENABLED")
+        with self._owned_streams_lock:
+            t=self._owned_streams.get((grant_id,attempt_id))
+            _require(type(t) is DirectHTTPSRequest and t._peer is not None
+                     and not t.started and not t.closed,"R0_PROVIDER_TRANSPORT_OWNER")
+        return super().start(grant_id,attempt_id,body=body,actor=actor,
+                             command_id=command_id,stream_mode=stream_mode)
+
+    def _credential(self,m):
+        binding=self._credential_bindings.get(m["account_identity"])
+        _require(self._credential_root is not None and type(binding) is tuple and len(binding)==2,
+                 "R0_PROVIDER_CREDENTIAL_NOT_CONFIGURED")
+        name,private_digest=binding
+        return open_service_credential(self._credential_root,account_id=m["account_identity"],
+            credential_name=name,expected_identity=m["credential_identity"],private_secret_digest=private_digest)
+
+    def execute_provider_request(self,grant_id,attempt_id,*,body,actor,command_id):
+        """Real direct HTTPS single-call path, only for an existing reservation.
+
+        The trusted caller supplies bytes constructed from the pinned plan;
+        no transport, address, credential or response adapter is accepted.
+        No driver endpoint is exposed yet. A pre-send failure stops admission
+        and retains any unknown liabilities; no automatic retry.
+        """
+        with self.store.authority_section():
+            state=self.store.require_state(STREAM)
+            p=state["phases"][grant_id]
+            m,plan=project(p["manifestRaw"])
+            self._guard_grant(grant_id,p,self._now())
+            _require(actor==("execution_plane",p["actorId"]) and not p["paused"]
+                     and not self._storage_fenced.is_set(),"R0_DISPATCH_FENCED")
+            from .aggregates.offline_probe import _account_fenced
+            _require(not _account_fenced(state,p["accountId"]),"R0_ACCOUNT_FENCED")
+            _require(attempt_id in plan.calls and p["attempts"].get(attempt_id,{}).get("state")=="reserved",
+                     "R0_RESERVATION_MISSING")
+            call=plan.calls[attempt_id]
+            _require(type(body) is bytes and digest(body)==call.request_hash,"R0_REQUEST_DIGEST")
+        transport=DirectHTTPSRequest(self._credential(m))
+        owned=False
+        started=False
+        try:
+            deadline=time.monotonic()+min(10,call.execution_seconds)
+            transport.connect(resolve_fixed_host(deadline=deadline),deadline=deadline)
+            with self._owned_streams_lock:
+                _require((grant_id,attempt_id) not in self._owned_streams,"R0_PROVIDER_TRANSPORT_OWNER")
+                self._owned_streams[(grant_id,attempt_id)]=transport
+                owned=True
+            self.start(grant_id,attempt_id,body=body,actor=actor,command_id=command_id+"-start",
+                       stream_mode="provider_https_v1")
+            started=True
+            return self._execute_started_http_request(grant_id,attempt_id,body=body,transport=transport,
+                actor=actor,command_id=command_id,timeout=call.execution_seconds)
+        except Exception as primary:
+            if started or not isinstance(primary,ManifestDenied):
+                self._record_worker_fault(grant_id,actor,command_id,primary)
+            raise
+        finally:
+            if owned:
+                with self._owned_streams_lock:
+                    self._owned_streams.pop((grant_id,attempt_id),None)
+            transport.close()

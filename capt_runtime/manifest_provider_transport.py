@@ -36,20 +36,24 @@ class _Credential:
     account_id: str
     identity: str
     secret: bytes = field(repr=False)
+    _secret_digest: str = field(repr=False)
 
     def __repr__(self):
         return "<CAPT provider credential redacted>"
 
 
-def open_service_credential(root, *, account_id, expected_identity):
+def open_service_credential(root, *, account_id, credential_name, expected_identity, private_secret_digest):
     """Read an explicit private file, never create or discover credentials.
 
     The operator must provision the service-owned directory and attest the
-    dedicated provider account independently. The identity commits to the
-    actual high-entropy secret; the secret itself never enters evidence.
+    dedicated provider account independently. The manifest commits to the
+    non-secret name hash; the host-private pin binds the actual key. Neither
+    the secret nor its digest enters ledger evidence.
     """
     _require(type(account_id) is str and _ID.fullmatch(account_id) is not None
-             and type(expected_identity) is str and re.fullmatch(r"sha256:[0-9a-f]{64}",expected_identity),
+             and type(credential_name) is str and _ID.fullmatch(credential_name) is not None
+             and type(expected_identity) is str and digest(credential_name.encode())==expected_identity
+             and type(private_secret_digest) is str and re.fullmatch(r"sha256:[0-9a-f]{64}",private_secret_digest),
              "PROVIDER_CREDENTIAL_BINDING")
     root=Path(root)
     _require(root.is_absolute() and root.resolve(strict=True)==root and os.geteuid()!=0
@@ -66,12 +70,12 @@ def open_service_credential(root, *, account_id, expected_identity):
                      and not (st.st_mode & 0o077) and 32<=st.st_size<=512, "PROVIDER_CREDENTIAL_FILE")
             data=os.read(fd,513)
             _require(len(data)==st.st_size and _KEY.fullmatch(data) is not None
-                     and digest(data)==expected_identity, "PROVIDER_CREDENTIAL_BINDING")
+                     and digest(data)==private_secret_digest, "PROVIDER_CREDENTIAL_BINDING")
         finally:
             os.close(fd)
     finally:
         os.close(dirfd)
-    return _Credential(account_id,expected_identity,data)
+    return _Credential(account_id,expected_identity,data,private_secret_digest)
 
 
 def _left(deadline):
@@ -129,15 +133,21 @@ def _tls_context():
     return context
 
 
+def provider_request_header(size):
+    _require(type(size) is int and 0<size<=REQUEST_LIMIT,"HTTP_REQUEST_BOUND")
+    return (b"POST /api/v1/chat/completions HTTP/1.1\r\nHost: openrouter.ai\r\n"
+            b"Content-Type: application/json\r\nAccept: text/event-stream\r\n"
+            b"Content-Length: "+str(size).encode("ascii")+b"\r\n"
+            b"Accept-Encoding: identity\r\nConnection: close\r\n")
+
+
 def _request_frame(credential, *, body=None, generation=None):
     _require(type(credential) is _Credential and _KEY.fullmatch(credential.secret) is not None
-             and digest(credential.secret)==credential.identity,"PROVIDER_CREDENTIAL_BINDING")
+             and digest(credential.secret)==credential._secret_digest,"PROVIDER_CREDENTIAL_BINDING")
     _require((body is None)!=(generation is None),"PROVIDER_REQUEST_KIND")
     if body is not None:
         _require(type(body) is bytes and 0<len(body)<=REQUEST_LIMIT,"HTTP_REQUEST_BOUND")
-        public=(b"POST /api/v1/chat/completions HTTP/1.1\r\nHost: openrouter.ai\r\n"
-                b"Content-Type: application/json\r\nAccept: text/event-stream\r\n"
-                b"Content-Length: "+str(len(body)).encode("ascii")+b"\r\n")
+        public=provider_request_header(len(body))
         payload=body
     else:
         _require(type(generation) is str and GENERATION_ID.fullmatch(generation) is not None,
@@ -145,7 +155,8 @@ def _request_frame(credential, *, body=None, generation=None):
         public=(b"GET /api/v1/generation?id="+quote(generation,safe="").encode("ascii")+
                 b" HTTP/1.1\r\nHost: openrouter.ai\r\nAccept: application/json\r\n")
         payload=b""
-    public+=b"Accept-Encoding: identity\r\nConnection: close\r\n"
+    if generation is not None:
+        public+=b"Accept-Encoding: identity\r\nConnection: close\r\n"
     return public,public+b"Authorization: Bearer "+credential.secret+b"\r\n\r\n"+payload
 
 

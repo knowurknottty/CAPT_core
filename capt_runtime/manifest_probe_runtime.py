@@ -396,8 +396,13 @@ class OfflineProbeRuntime:
         if observation in {"request", "unsent"}:
             with self._owned_streams_lock:
                 owner = self._owned_streams.get((grant_id, attempt_id))
-                _require(type(owner) is OfflineHTTPRequest and
-                         (owner._finished and owner._proof == fields if observation == "request" else not owner.started),
+                from .manifest_provider_transport import DirectHTTPSRequest
+                h=self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["http"]
+                if h.get("providerTransport"):
+                    valid=type(owner) is DirectHTTPSRequest and (owner.finished and owner._proof==fields if observation=="request" else not owner.started)
+                else:
+                    valid=type(owner) is OfflineHTTPRequest and (owner._finished and owner._proof==fields if observation=="request" else not owner.started)
+                _require(valid,
                          "HTTP_REQUEST_OWNER")
         if observation in {"lookup_start", "lookup_result"}:
             with self._owned_streams_lock:
@@ -517,7 +522,11 @@ class OfflineProbeRuntime:
                 self._http_event(grant_id, attempt_id, "unsent", actor=actor, command_id=command_id+"-unsent")
                 return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
             try:
-                transport.begin(body, deadline=deadline)
+                from .manifest_provider_transport import DirectHTTPSRequest
+                if type(transport) is DirectHTTPSRequest:
+                    transport.begin(body=body,deadline=deadline)
+                else:
+                    transport.begin(body, deadline=deadline)
             except (OSError, TimeoutError):
                 transport.close()
                 self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-send-fault")

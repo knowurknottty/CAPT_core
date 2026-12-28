@@ -4,7 +4,7 @@
 # regenerate:     python3 contracts/tools/generate.py
 # drift check:    python3 contracts/tools/check_drift.py
 # schema version: 1.0.0
-# source digest:  sha256:65bc52ae6972c195b077e733beff1650e5958990ee36628c5e033ca1e9ee3b42
+# source digest:  sha256:04961dd02c329ad999bd359090f75845848c949c0f0ddae8ac3e7c6deed70344
 #
 # The JSON Schema source is normative (ADR-0101). Edits made here are
 # erased on the next generation and will fail the CI drift check.
@@ -2229,8 +2229,10 @@ class OfflineProbeHTTPObservationPayload(object):
     grantId: str
     nowEpoch: int
     observation: str
+    accountIdentity: Optional[str] = None
     bodyComplete: Optional[bool] = None
     contentType: Optional[str] = None
+    credentialIdentity: Optional[Digest] = None
     dataBase64: Optional[str] = None
     frameDigest: Optional[Digest] = None
     framingValid: Optional[bool] = None
@@ -2240,10 +2242,11 @@ class OfflineProbeHTTPObservationPayload(object):
     lookupSequence: Optional[int] = None
     lookupStatus: Optional[int] = None
     observedEpoch: Optional[int] = None
+    publicHeaderDigest: Optional[Digest] = None
     requestBytes: Optional[int] = None
     requestDigest: Optional[Digest] = None
     status: Optional[int] = None
-    tlsHost: Optional[Literal["fixture.invalid"]] = None
+    tlsHost: Optional[str] = None
     tlsPeerDigest: Optional[Digest] = None
     tlsVersion: Optional[str] = None
 

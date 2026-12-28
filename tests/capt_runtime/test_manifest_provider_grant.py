@@ -133,3 +133,131 @@ def test_provider_cannot_attach_offline_budget():
         with pytest.raises(ManifestDenied,match="R0_ACCOUNT_MODE"):
             svc.provider_probe_runtime().attach(grant_id=g["grantId"],actor_id="exec-cvw",actor=gov,command_id="bad-budget",**inputs)
         assert store.head_sequence()==head and not store.require_state(STREAM)["phases"]
+
+
+def _reserved_provider(store, root):
+    from capt_runtime.aggregates.offline_probe import project
+    svc,i,g,opts=provision(store)
+    svc.issue_provider_probe_grant(i["requestId"],g,grant_meta("provider-grant",g,"fixture-use"),**opts)
+    secret=b"synthetic-test-only-"+os.urandom(32).hex().encode()
+    root.mkdir(mode=0o700)
+    path=root/"provider-fixture-account.key"
+    path.write_bytes(secret); path.chmod(0o600)
+    svc._provider_credential_root=root.resolve()
+    svc._provider_credential_bindings={"fixture-account":("fake-key",digest(secret))}
+    rt=svc.provider_probe_runtime()
+    gov=("governance_kernel","gov-1"); actor=("execution_plane","exec-cvw")
+    m,_=project(opts["manifest_raw"].decode())
+    rt.open_account(account_id=m["account_identity"],token_limit=10**9,cost_limit=10**15,actor=gov,command_id="provider-account")
+    inputs={k:opts[k] for k in ("manifest_raw","signature_b64","call_bytes","prompt_bytes","settings_bytes","model_key","provider_name","expected_precision")}
+    rt.attach(grant_id=g["grantId"],actor_id=actor[1],actor=gov,command_id="provider-attach",**inputs)
+    c,p,s=(opts[k] for k in ("call_bytes","prompt_bytes","settings_bytes"))
+    plan=compile_probe_plan(call_bytes=c,prompt_bytes=p,settings_bytes=s,expected_call_hash=digest(c),
+        expected_prompt_hash=digest(p),expected_settings_hash=digest(s),model_key="FIX",provider_name="Fixture",expected_precision="fp8")
+    call_id=next(iter(plan.calls))
+    rt.reserve(g["grantId"],call_id,actor=actor,command_id="provider-reserve")
+    return rt,g["grantId"],call_id,plan,secret,actor,gov
+
+
+def test_provider_preflight_denials_without_dns(tmp_path,monkeypatch):
+    from capt_runtime import manifest_provider_runtime as pr
+    from capt_runtime.aggregates.offline_probe import STREAM
+    with closing(EventStore(":memory:")) as store:
+        rt,g,c,plan,secret,actor,gov=_reserved_provider(store,tmp_path/"private")
+        body=plan.calls[c].request_bytes
+        monkeypatch.setattr(pr,"resolve_fixed_host",lambda **kw: pytest.fail("DNS must not be reached"))
+        head=store.head_sequence()
+        for wrong_body,who,reason in [(b"wrong",actor,"R0_REQUEST_DIGEST"),(body,gov,"R0_DISPATCH_FENCED")]:
+            with pytest.raises(ManifestDenied,match=reason):
+                rt.execute_provider_request(g,c,body=wrong_body,actor=who,command_id="deny")
+        with pytest.raises(ManifestDenied,match="R0_PROVIDER_TRANSPORT_OWNER"):
+            rt.start(g,c,body=body,actor=actor,command_id="direct-start",stream_mode="provider_https_v1")
+        rt._credential_bindings={"fixture-account":("fake-key",digest(b"wrong"))}
+        with pytest.raises(ManifestDenied,match="PROVIDER_CREDENTIAL_BINDING"):
+            rt.execute_provider_request(g,c,body=body,actor=actor,command_id="bad-secret")
+        assert store.head_sequence()==head
+        assert store.require_state(STREAM)["phases"][g]["attempts"][c]["state"]=="reserved"
+
+
+@pytest.mark.parametrize("pause",[False,True])
+def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monkeypatch,pause):
+    """Actual credential, request writer, TLS, SSE and ledger; no TCP qualification.
+
+    The test alone replaces connection establishment with authenticated AF_UNIX
+    TLS and uses the corresponding bounded response constructor. All other
+    service dispatch and durable proof paths are the production code.
+    """
+    import socket,threading,ssl
+    from types import SimpleNamespace
+    from capt_runtime import manifest_provider_runtime as pr,manifest_provider_transport as pt
+    from capt_runtime.aggregates.offline_probe import STREAM
+    from capt_runtime.offline_probe_http import OfflineHTTPResponse
+    from test_manifest_https_fixture import contexts
+    from test_manifest_probe_stream import stream
+    with closing(EventStore(":memory:")) as store:
+        rt,g,c,plan,secret,actor,gov=_reserved_provider(store,tmp_path/"private")
+        body=plan.calls[c].request_bytes
+        client,server,der=contexts(tmp_path,hostname="openrouter.ai")
+        server.num_tickets=0
+        received=[]; errors=[]; threads=[]
+        raw_sse=stream(SimpleNamespace(plan=plan))
+        response=b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Generation-Id: gen-fixture-001\r\n"+f"Content-Length: {len(raw_sse)}\r\n\r\n".encode()+raw_sse
+        def connect(req,resolution,*,deadline):
+            left,right=socket.socketpair()
+            def peer():
+                first=None
+                try:
+                    with server.wrap_socket(right,server_side=True) as sock,sock.makefile("rb") as rd:
+                        sock.settimeout(5)
+                        first=rd.readline()
+                        if not first:return
+                        assert first==b"POST /api/v1/chat/completions HTTP/1.1\r\n"
+                        headers={}
+                        while True:
+                            line=rd.readline()
+                            if line==b"\r\n":break
+                            assert line
+                            k,v=line.split(b":",1); assert k not in headers; headers[k]=v.strip()
+                        assert headers[b"Authorization"]==b"Bearer "+secret
+                        assert headers[b"Host"]==b"openrouter.ai"
+                        received.append(rd.read(int(headers[b"Content-Length"])))
+                        sock.sendall(response)
+                except BrokenPipeError as exc:
+                    if not pause or first is not None: errors.append(exc)
+                except BaseException as exc:
+                    errors.append(exc)
+            thread=threading.Thread(target=peer,daemon=True); thread.start(); threads.append(thread)
+            left.settimeout(5)
+            sock=client.wrap_socket(left,server_hostname="openrouter.ai")
+            req._sock=sock
+            assert sock.context.check_hostname and sock.context.verify_mode==ssl.CERT_REQUIRED
+            req._peer={"tlsHost":sock.server_hostname,"tlsVersion":sock.version(),"tlsPeerDigest":digest(sock.getpeercert(binary_form=True))}
+            req._connect_attempted=True
+        monkeypatch.setattr(pr,"resolve_fixed_host",lambda **kw:(socket.AF_INET,("1.1.1.1",443)))
+        monkeypatch.setattr(pt.DirectHTTPSRequest,"connect",connect)
+        monkeypatch.setattr(pt,"_ProviderHTTPResponse",OfflineHTTPResponse)
+        if pause:
+            start=rt.start
+            def paused_start(*a,**kw):
+                result=start(*a,**kw)
+                rt.pause(g,actor=gov,command_id="pause-before-send")
+                return result
+            monkeypatch.setattr(rt,"start",paused_start)
+        try:
+            receipt=rt.execute_provider_request(g,c,body=body,actor=actor,command_id="provider-http")
+        finally:
+            for thread in threads: thread.join(6)
+        assert len(threads)==1 and not threads[0].is_alive() and not errors
+        state=store.require_state(STREAM)
+        a=state["phases"][g]["attempts"][c]
+        if pause:
+            assert received==[] and a["http"]["request"] is None
+            assert a["receipt"] is not None
+        else:
+            assert received==[body] and receipt["ending"]=="valid"
+            proof=a["http"]["request"]
+            assert proof["tlsHost"]=="openrouter.ai" and proof["tlsPeerDigest"]==digest(der)
+            assert proof["credentialIdentity"]==digest(b"fake-key")
+            assert proof["publicHeaderDigest"]==digest(pt.provider_request_header(len(body)))
+        assert secret.decode() not in repr(state) and digest(secret) not in repr(state)
+        assert full_replay(store).aggregates[STREAM]==state

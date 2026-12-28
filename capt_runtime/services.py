@@ -42,11 +42,14 @@ class RuntimeService(object):
     """Command surface for the M0-A runtime."""
 
     def __init__(self, store: EventStore, *, provider_approval_verifier=None,
-                 provider_running_commit=None, provider_clock=None) -> None:
+                 provider_running_commit=None, provider_clock=None,
+                 provider_credential_root=None, provider_credential_bindings=None) -> None:
         self.store = store
         self._provider_approval_verifier = provider_approval_verifier
         self._provider_running_commit = provider_running_commit
         self._provider_clock = provider_clock
+        self._provider_credential_root = provider_credential_root
+        self._provider_credential_bindings = dict(provider_credential_bindings or {})
 
     # -- helpers -----------------------------------------------------------
 

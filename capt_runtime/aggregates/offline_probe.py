@@ -208,9 +208,9 @@ def reduce_event(current, event):
         _require(i in p["attempts"], "R0_RESERVATION_MISSING")
         attempt = p["attempts"][i]
         if typ == "OfflineProbeStarted":
-            # Provider starts remain disabled until the distinct send/receipt
-            # transport mode is integrated. A synthetic settlement cannot open it.
-            _require(m.get("mode") != "provider-only", "R0_PROVIDER_TRANSPORT_NOT_ENABLED")
+            provider_mode = m.get("mode") == "provider-only"
+            _require(provider_mode == (event.get("streamMode")=="provider_https_v1"),
+                     "R0_PROVIDER_STREAM_MODE")
             _require(attempt["state"] == "reserved", "R0_ALREADY_STARTED")
             _require(event["requestDigest"] == c.request_hash, "R0_REQUEST_DIGEST")
             _require(all(p["attempts"].get(x.invocation_id, {}).get("startedEpoch") is not None
@@ -218,22 +218,24 @@ def reduce_event(current, event):
                      "R0_SEND_ORDER")
             attempt.update(state="started", startedEpoch=now)
             if event.get("streamMode") is not None:
-                _require(event["streamMode"] in {"offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1", "offline_http_sse_v1", "offline_http_request_v1", "offline_https_request_v1", "offline_https_request_v2", "offline_https_request_v3"}, "WIRE_MODE")
+                _require(event["streamMode"] in {"offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1", "offline_http_sse_v1", "offline_http_request_v1", "offline_https_request_v1", "offline_https_request_v2", "offline_https_request_v3", "provider_https_v1"}, "WIRE_MODE")
                 if event["streamMode"] == "offline_http_error_v1":
                     attempt["http"] = {"head": None, "wait": None}
-                elif event["streamMode"] in {"offline_http_sse_v1", "offline_http_request_v1", "offline_https_request_v1", "offline_https_request_v2", "offline_https_request_v3"}:
+                elif event["streamMode"] in {"offline_http_sse_v1", "offline_http_request_v1", "offline_https_request_v1", "offline_https_request_v2", "offline_https_request_v3", "provider_https_v1"}:
                     attempt["http"] = {"head": None, "wait": None, "stream": True,
                                        "framingValid": False, "streamErrorEpoch": None}
                     attempt["wire"] = wire.initial(c.token_limit, normalize_cost=True)
                     attempt["wire"]["errorEvent"] = None
-                    if event["streamMode"] in {"offline_http_request_v1", "offline_https_request_v1", "offline_https_request_v2", "offline_https_request_v3"}:
+                    if event["streamMode"] in {"offline_http_request_v1", "offline_https_request_v1", "offline_https_request_v2", "offline_https_request_v3", "provider_https_v1"}:
                         attempt["http"].update(requestRequired=True, request=None)
-                        if event["streamMode"] in {"offline_https_request_v1", "offline_https_request_v2", "offline_https_request_v3"}:
+                        if event["streamMode"] in {"offline_https_request_v1", "offline_https_request_v2", "offline_https_request_v3", "provider_https_v1"}:
                             attempt["http"]["tlsRequired"] = True
-                        if event["streamMode"] in {"offline_https_request_v2", "offline_https_request_v3"}:
+                        if event["streamMode"] in {"offline_https_request_v2", "offline_https_request_v3", "provider_https_v1"}:
                             attempt["http"].update(lookupRequired=True, lookupAttempts=[])
-                        if event["streamMode"] == "offline_https_request_v3":
+                        if event["streamMode"] in {"offline_https_request_v3","provider_https_v1"}:
                             attempt["http"]["ordinaryAbandonNoStop"] = True
+                        if event["streamMode"] == "provider_https_v1":
+                            attempt["http"]["providerTransport"] = True
                 else:
                     attempt["wire"] = wire.initial(c.token_limit, normalize_cost=event["streamMode"] == "offline_pipe_sse_v2")
         elif typ == "OfflineProbeHTTPObservation":
@@ -401,6 +403,9 @@ def _http_observation(state, p, plan, c, attempt, event, now):
     if h.get("requestRequired"):
         fields["request"] = {"requestDigest", "requestBytes", "headerDigest", "frameDigest"}
         fields["unsent"] = set()
+        if h.get("providerTransport"):
+            fields["request"] = {"requestDigest","requestBytes","publicHeaderDigest",
+                                 "accountIdentity","credentialIdentity"}
         if h.get("tlsRequired"):
             fields["request"] |= {"tlsPeerDigest", "tlsVersion", "tlsHost"}
     if h.get("lookupRequired"):
@@ -408,6 +413,11 @@ def _http_observation(state, p, plan, c, attempt, event, now):
         fields["lookup_start"] = {"lookupSequence", "lookupRequestDigest", "tlsPeerDigest"}
         fields["lookup_result"] = {"lookupSequence", "lookupStatus", "dataBase64", "bodyComplete"}
         fields["lookup_abandon"] = {"lookupSequence"}
+        if h.get("providerTransport"):
+            # Provider lookup requires the real credential-bound GET owner.
+            del fields["lookup_start"]
+            del fields["lookup_result"]
+            del fields["lookup_abandon"]
     if h.get("stream"):
         fields["head"] = fields["head"] | {"framingValid"}
         fields["stream_error"] = set()
@@ -432,10 +442,17 @@ def _http_observation(state, p, plan, c, attempt, event, now):
                  and w is None, "HTTP_REQUEST_STATE")
         _require(event["requestDigest"] == c.request_hash, "R0_REQUEST_DIGEST")
         size = _integer(event["requestBytes"], 1, REQUEST_LIMIT)
-        _require(event["headerDigest"] == digest(request_header(size)), "HTTP_REQUEST_HEADER")
-        _string(event["frameDigest"], _SHA)
+        if h.get("providerTransport"):
+            from ..manifest_provider_transport import provider_request_header
+            m,_=project(p["manifestRaw"])
+            _require(event["publicHeaderDigest"]==digest(provider_request_header(size))
+                     and event["accountIdentity"]==m["account_identity"]
+                     and event["credentialIdentity"]==m["credential_identity"],"HTTP_PROVIDER_REQUEST_BINDING")
+        else:
+            _require(event["headerDigest"] == digest(request_header(size)), "HTTP_REQUEST_HEADER")
+            _string(event["frameDigest"], _SHA)
         if h.get("tlsRequired"):
-            _require(event["tlsHost"] == "fixture.invalid" and event["tlsVersion"] in {"TLSv1.2", "TLSv1.3"},
+            _require(event["tlsHost"] == ("openrouter.ai" if h.get("providerTransport") else "fixture.invalid") and event["tlsVersion"] in {"TLSv1.2", "TLSv1.3"},
                      "HTTP_TLS_PEER")
             _string(event["tlsPeerDigest"], _SHA)
         h["request"] = {k: event[k] for k in fields["request"]}
