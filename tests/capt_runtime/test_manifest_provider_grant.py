@@ -480,6 +480,7 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
             assert report["physicalProviderConcurrency"] is None
             assert report["precisionActuallyServed"] is None
             assert report["slowestApproxEndToEndCompletionTokensPerSecond"] is None
+            assert report["slowestRoundingConservativeEndToEndCompletionTokensPerSecond"] is None
             row=report["rows"][0]
             assert row["invocationId"]==c and row["ending"]=="valid"
             assert row["observations"]["durableStart"]["sequence"]<row["observations"]["requestObserved"]["sequence"]
@@ -487,6 +488,8 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
             assert row["observations"]["responseHeadObserved"]["sequence"]<=row["observations"]["firstContentOrReasoningObserved"]["sequence"]
             assert row["observations"]["firstContentOrReasoningObserved"]["sequence"]<=row["observations"]["streamTerminalOrClosedObserved"]["sequence"]
             assert row["streamPromptTokens"]==70 and row["streamCompletionTokens"]==30
+            if row["recordOutcome"]=="passed":
+                assert row["roundingConservativeEndToEndCompletionTokensPerSecond"]==30/(row["observedElapsedWholeSeconds"]+1)
             assert row["recordOutcome"]==("missing" if variant=="native-cutoff" else "passed")
             assert row["nativeCompletionTokens"]==(None if variant=="native-cutoff" else 29)
             assert not report["allNativeRecordChecksPassed"]

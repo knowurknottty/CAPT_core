@@ -2,7 +2,9 @@
 
 This is not route approval. The event clock is whole-second wall time, and
 a durable request observation follows a completed local write. A buffered
-response or delayed ledger commit can distort observed intervals. Physical
+response or delayed ledger commit can distort observed intervals. The
+rounding-conservative rate adds one second to the observed interval; it
+handles clock quantization, not arbitrary buffering or wall-clock shifts. Physical
 provider concurrency, actual served precision and exact first-token timing
 require independent instrumentation. No network or new ledger event here.
 """
@@ -91,6 +93,9 @@ def route_observation_report(store, grant_id):
             observed_rate = (generated / elapsed if row["ending"] == "valid" and
                              row["recordOutcome"] == "passed" and type(generated) is int
                              and elapsed is not None and elapsed > 0 else None)
+            conservative_rate = (generated / (elapsed + 1) if row["ending"] == "valid" and
+                                 row["recordOutcome"] == "passed" and type(generated) is int
+                                 and elapsed is not None else None)
             rows.append({**row, "observations": o,
                          "streamPromptTokens": receipt.get("inputTokens"),
                          "streamCompletionTokens": generated,
@@ -103,13 +108,16 @@ def route_observation_report(store, grant_id):
                          "normalizedCompletionTokens": native.get("normalizedCompletion"),
                          "streamCostUnits": (a.get("wire", {}).get("usage") or {}).get("cost"),
                          "nativeCostUnits": native.get("costUnits"),
+                         "rawBilledCostUSD": native.get("rawBilledCostUSD"),
+                         "billedRateMarginUSD": native.get("billedRateMarginUSD"),
                          "overhead": native.get("overhead"),
                          "comparisons": native.get("comparisons"),
                          "nameChecks": native.get("nameChecks"),
                          "finishReason": receipt.get("finishReason"),
                          "refusal": receipt.get("refusal"),
                          "observedElapsedWholeSeconds": elapsed,
-                         "approxEndToEndCompletionTokensPerSecond": observed_rate})
+                         "approxEndToEndCompletionTokensPerSecond": observed_rate,
+                         "roundingConservativeEndToEndCompletionTokensPerSecond": conservative_rate})
         long_call = next(r for r in rows if r["role"] == "burst-long")
         stream_long = long_call["streamCompletionTokens"]
         native_long = long_call["nativeCompletionTokens"]
@@ -117,6 +125,8 @@ def route_observation_report(store, grant_id):
                          and min(stream_long, native_long) > 90000
                          and long_call["recordOutcome"] == "passed" and long_call["ending"] == "valid")
         rates = [r["approxEndToEndCompletionTokensPerSecond"] for r in rows if r["role"] != "probe"]
+        conservative_rates = [r["roundingConservativeEndToEndCompletionTokensPerSecond"]
+                              for r in rows if r["role"] != "probe"]
         return {"schema": "manhattan.r0.route-observations.v1",
                 "ledgerSequence": head, "ledgerChainDigest": chain,
                 "manifestDigest": census["phaseManifestDigest"], "rows": rows,
@@ -127,6 +137,8 @@ def route_observation_report(store, grant_id):
                 "longGenerationAbove90000ObservedInBothCounts": long_observed,
                 "slowestApproxEndToEndCompletionTokensPerSecond":
                     min(rates) if all(rate is not None for rate in rates) else None,
+                "slowestRoundingConservativeEndToEndCompletionTokensPerSecond":
+                    min(conservative_rates) if all(rate is not None for rate in conservative_rates) else None,
                 "precisionRequested": plan.declared_precision,
                 "precisionDeclaredBefore": None, "precisionDeclaredAfter": None,
                 "precisionActuallyServed": None, "routeQualification": "not_evaluated"}

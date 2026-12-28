@@ -23,8 +23,25 @@ SCOPE={"kind":"network","hosts":["openrouter.ai"]}
 CONDITIONS=[{"kind":"requires_approval","approverRole":"human_operator"}]
 
 
+R0_APPROVED_MODEL_NAMES = {
+    "deepseek/deepseek-v4.1-flash-1214": "deepseek/deepseek-v4.1-flash-20261214",
+    "z-ai/glm-5.3-flash": "z-ai/glm-5.3-flash-20260826",
+    "qwen/qwen4-35b-a3b": "qwen/qwen4-35b-a3b-20261203",
+}
+
+
+def require_study_model_names(plan):
+    """The named Manhattan routes require both exact accepted names."""
+    dated = R0_APPROVED_MODEL_NAMES.get(plan.model)
+    if dated is not None:
+        _require(plan.accepted_model_names == (plan.model, dated), "R0_STUDY_MODEL_NAMES")
+
+
 def provider_manifest_bytes(plan, *, approval_key_digest, count_binding=None, **context):
     """Derive an exact live-intended object; offline raw bytes never qualify."""
+    require_study_model_names(plan)
+    if plan.model in R0_APPROVED_MODEL_NAMES:
+        _require(count_binding is not None, "R0_STUDY_NATIVE_MANIFEST_REQUIRED")
     _string(context["credential_identity"],_SHA)
     offline=json.loads(manifest_bytes(plan,**context))
     offline.update(schema=KIND,mode="provider-only",provider_origin="https://openrouter.ai",

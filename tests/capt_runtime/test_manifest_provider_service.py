@@ -36,18 +36,19 @@ def test_lock_and_marker(tmp_path):
         with host.exclusive_provider_state(root): pytest.fail("wrong marker")
 
 
-def test_preexisting_private_ledger_replay_and_startup(tmp_path,monkeypatch):
+@pytest.mark.parametrize("native", [False, True])
+def test_preexisting_private_ledger_replay_and_startup(tmp_path,monkeypatch,native):
     root=(tmp_path/"state").resolve()
     key=prepare(root)
     with closing(EventStore(str(root/"ledger.sqlite3"),explicit_state_key=key)) as store:
-        svc,i,g,opts=provision(store)
+        svc,i,g,opts=provision(store,native=native)
         svc.issue_provider_probe_grant(i["requestId"],g,grant_meta("provider-grant",g,"fixture-use"),**opts)
         _scratch_credential(svc,root/"credentials")
         rt=svc.provider_probe_runtime()
         gov=("governance_kernel","gov-1"); actor=("execution_plane","exec-cvw")
         rt.open_account(account_id="fixture-account",token_limit=10**9,cost_limit=10**15,actor=gov,command_id="account")
         rt.attach(grant_id=g["grantId"],actor_id=actor[1],actor=gov,command_id="attach",
-            **{k:opts[k] for k in ("manifest_raw","signature_b64","call_bytes","prompt_bytes","settings_bytes","model_key","provider_name","expected_precision")})
+            **{k:opts[k] for k in ("manifest_raw","signature_b64","call_bytes","prompt_bytes","settings_bytes","model_key","provider_name","expected_precision","count_file","count_digest","count_plans","count_policies") if k in opts})
         rt.reserve(g["grantId"],"fixture-1",actor=actor,command_id="abandoned")
         pub=rt._verifier.public_key_bytes
         for filename,data in (("operator.pub",pub),("r0-calls.csv",opts["call_bytes"]),
@@ -66,6 +67,10 @@ def test_preexisting_private_ledger_replay_and_startup(tmp_path,monkeypatch):
         with pytest.raises(ValueError,match="DUPLICATE_FIELD"):
             host.load_supervisor(root,store)
         private(root/"provider-service.json",json.dumps(cfg).encode())
+        if not native:
+            with pytest.raises(ManifestDenied,match="R0_SERVICE_NATIVE_MANIFEST_REQUIRED"):
+                host.load_supervisor(root,store)
+            return
         private(root/"operator.pub",bytes(32))
         with pytest.raises(ManifestDenied,match="MEA_APPROVAL_TRUST_ANCHOR"):
             host.load_supervisor(root,store)

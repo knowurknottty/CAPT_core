@@ -1,21 +1,25 @@
-"""Proposed J13 independent count-file format and evidence projection.
+"""J13 independent count-file format and evidence projection.
 
 No tokenizer is run here. An independently pinned source file and tokenizer
 policy are required. Native, normalized and local measurements remain distinct;
 compare_phase retains the historical descriptive projection. The separate
-qualify_success_record function implements the proposed J13 decision rule;
-neither is wired into provider admission or ledger settlement here.
+qualify_success_record function implements the J13 native-record decision rule
+used by the provider record-wait reducer.
 """
 from dataclasses import asdict, dataclass
 import json
+from decimal import Decimal
+from fractions import Fraction
+import math
 import re
 from types import MappingProxyType
 from .contracts import canonical_json
 from .manifest_execution_contract import ManifestDenied,_require,_integer,_string,_SHA,_unique_object,digest
-from .manifest_route_probe import ProbePlan
+from .manifest_route_probe import ProbePlan, UNITS_PER_USD
 
 PLAIN_SHA=re.compile(r"[0-9a-f]{64}\Z")
 MAX_COUNT_FILE=4*1024*1024
+BILLED_RATE_MARGIN_USD = Decimal("0.000001")
 FIELDS=frozenset({"model_key","invocation_id","prompt_sha256","prompt_tokens",
                   "tokenizer_backend","tokenizer_version","tokenizer_asset_sha256","counting_policy"})
 
@@ -165,13 +169,17 @@ def qualify_success_record(record, plan, *, status, raw, generation_id,
                         for v in overhead.values())
     complete = all(v is not None for v in (np, nc, cost))
     stream_complete = all(v is not None for v in (sp, sc, su))
-    # Both rate terms are integral ledger units per token. The parser already
-    # removes sub-0.0001-unit billing noise and rounds upward; adding another
-    # whole unit here would permit a real overcharge.
+    # Compare the raw decimal exactly before ledger normalization. Never
+    # apply the rate margin to the separately reserved cost or budget.
     rate_ceiling = None if np is None or nc is None else (
         np * call.prompt_rate_units + nc * call.completion_rate_units)
-    rate_overrun = cost is not None and rate_ceiling is not None and cost > rate_ceiling
-    held_cost = maximum(su, cost)
+    raw_cost = None if cost is None else Decimal(data["total_cost"])
+    raw_units = None if raw_cost is None else Fraction(raw_cost) * UNITS_PER_USD
+    margin_units = Fraction(BILLED_RATE_MARGIN_USD) * UNITS_PER_USD
+    rate_overrun = (raw_units is not None and rate_ceiling is not None
+                    and raw_units > rate_ceiling + margin_units)
+    # Hold the full native charge, rounded only upward to the ledger unit.
+    held_cost = maximum(su, None if raw_units is None else math.ceil(raw_units))
     hp, hc = maximum(sp, np), maximum(sc, nc)
     held_tokens = None if hp is None or hc is None else hp + hc
     cost_overrun = held_cost is not None and held_cost > call.max_cost_units
@@ -195,6 +203,8 @@ def qualify_success_record(record, plan, *, status, raw, generation_id,
                         "cost": comparison(su, cost)},
         "overhead": overhead, "overheadPassed": overhead_pass,
         "billedRateCeilingUnits": rate_ceiling, "rateOverrun": rate_overrun,
+        "rawBilledCostUSD": None if raw_cost is None else str(raw_cost),
+        "billedRateMarginUSD": str(BILLED_RATE_MARGIN_USD),
         "heldPrompt": hp, "heldCompletion": hc, "heldTokens": held_tokens,
         "heldCostUnits": held_cost, "costOverrun": cost_overrun, "tokenOverrun": token_overrun,
         "qualificationPassed": not reasons, "reasons": reasons,

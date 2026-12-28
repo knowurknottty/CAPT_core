@@ -25,6 +25,7 @@ from .aggregates.offline_probe import STREAM,project
 from .manifest_execution_contract import ManifestDenied,_require
 from .manifest_external_approval import ApprovalVerifier
 from .manifest_probe_driver import _unique
+from .manifest_provider_authority import NATIVE_KIND, require_study_model_names
 from .manifest_probe_ipc import _private_path,bind_listener,require_distinct_identity,serve_connection
 from .manifest_provider_supervisor import ProviderPhaseSupervisor
 from .manifest_route_probe import compile_probe_plan
@@ -136,6 +137,7 @@ def load_supervisor(root,store):
     phase=state["phases"].get(config["grantId"])
     _require(phase is not None,"R0_SERVICE_PHASE")
     m,_=project(phase["manifestRaw"])
+    _require(m.get("schema")==NATIVE_KIND,"R0_SERVICE_NATIVE_MANIFEST_REQUIRED")
     _require(m.get("mode")=="provider-only" and m["code_commit"]==config["runningCommit"],
              "R0_SERVICE_PHASE")
     verifier=ApprovalVerifier(trusted_public_key=_read_private(root,"operator.pub",32),
@@ -147,6 +149,7 @@ def load_supervisor(root,store):
         expected_settings_hash=m["settings_source"],model_key=config["modelKey"],
         provider_name=config["providerName"],expected_precision=config["precision"],
         accepted_model_names=tuple(m["accepted_model_names"]),deadline_ceiling_seconds=m["deadline_ceiling_seconds"])
+    require_study_model_names(plan)
     service=RuntimeService(store,provider_approval_verifier=verifier,
         provider_running_commit=config["runningCommit"],provider_clock=lambda:int(time.time()),
         provider_credential_root=Path(config["credentialRoot"]),

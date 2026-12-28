@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from decimal import Decimal
 
 import pytest
 
@@ -18,14 +19,22 @@ def evaluate():
     call = plan.calls[record.invocation_id]
 
     def run(*, stream_prompt=10, stream_completion=20, stream_cost=1,
-            record_override=None, local_record=record):
+            record_override=None, local_record=record, accepted_names=None):
         data = {"id": "gen-test", "model": plan.model, "provider_name": "Fixture",
                 "native_tokens_prompt": 12, "native_tokens_completion": 19,
                 "native_tokens_reasoning": 15, "tokens_prompt": 9000,
                 "tokens_completion": 9000, "total_cost": 0}
         data.update(record_override or {})
-        return qualify_success_record(local_record, plan, status=200,
-            raw=json.dumps({"data": data}).encode(), generation_id="gen-test",
+        # Preserve the exact decimal lexeme rather than converting to float.
+        exact = data.get("total_cost")
+        if isinstance(exact, Decimal):
+            data["total_cost"] = "EXACT_COST"
+        encoded = json.dumps({"data": data})
+        if isinstance(exact, Decimal):
+            encoded = encoded.replace('"EXACT_COST"', str(exact))
+        chosen = plan if accepted_names is None else replace(plan, accepted_model_names=accepted_names)
+        return qualify_success_record(local_record, chosen, status=200,
+            raw=encoded.encode(), generation_id="gen-test",
             stream_usage={"prompt": stream_prompt, "completion": stream_completion},
             stream_cost=stream_cost)
     return run, call
@@ -71,11 +80,35 @@ def test_route_names(evaluate, field, value, stop):
 def test_rate_uses_record_not_held_counts(evaluate):
     run, call = evaluate
     limit = 12 * call.prompt_rate_units + 19 * call.completion_rate_units
-    result = run(stream_prompt=100, stream_completion=200, record_override={"total_cost": (limit + 1) / 10**10})
+    result = run(stream_prompt=100, stream_completion=200, record_override={"total_cost": Decimal(limit + 10001) / 10**10})
     assert result["billedRateCeilingUnits"] == limit
     assert result["rateOverrun"] and result["stopModel"]
     equal = run(record_override={"total_cost": limit / 10**10})
     assert equal["qualificationPassed"] and not equal["rateOverrun"]
+
+
+@pytest.mark.parametrize("extra,stop", [
+    ("0", False), ("0.0000000001", False), ("0.000001", False),
+    ("0.00000100000000000000000000000000000001", True)])
+def test_exact_rounding_margin(evaluate, extra, stop):
+    run, call = evaluate
+    limit = 12 * call.prompt_rate_units + 19 * call.completion_rate_units
+    from decimal import localcontext
+    with localcontext() as ctx:
+        ctx.prec = 80
+        total = Decimal(limit) / 10**10 + Decimal(extra)
+    out = run(record_override={"total_cost": total})
+    assert out["rateOverrun"] is stop
+    assert out["stopModel"] is stop
+    assert Decimal(out["rawBilledCostUSD"]) == total
+    assert Decimal(out["heldCostUnits"]) / 10**10 >= total
+
+
+def test_dated_alias_native_record(evaluate):
+    run, _ = evaluate
+    result = run(record_override={"model": "fixture/model-20261214"},
+                 accepted_names=("fixture/model", "fixture/model-20261214"))
+    assert result["qualificationPassed"] and result["nameChecks"]["model"] == "match"
 
 
 def test_binding_missing_usage_and_overrun(evaluate):
@@ -126,3 +159,29 @@ def test_count_binding_roundtrip_and_structural_refusals():
     assert project_count_binding(mutated, plans["FIX"]) != projected
     assert mutated != build_count_binding(body, expected_digest=expected, plans=plans,
                                          policies=policies, model_key="FIX")
+
+
+@pytest.mark.parametrize("requested,dated", [
+    ("deepseek/deepseek-v4.1-flash-1214", "deepseek/deepseek-v4.1-flash-20261214"),
+    ("z-ai/glm-5.3-flash", "z-ai/glm-5.3-flash-20260826"),
+    ("qwen/qwen4-35b-a3b", "qwen/qwen4-35b-a3b-20261203")])
+def test_study_model_aliases_required_at_manifest_issuance(requested, dated):
+    from capt_runtime.manifest_provider_authority import require_study_model_names, provider_manifest_bytes
+    _, plans, _ = fixture()
+    base = replace(plans["FIX"], model=requested)
+    for names in ((requested,), (requested, "wrong"), (dated, requested)):
+        with pytest.raises(ManifestDenied, match="R0_STUDY_MODEL_NAMES"):
+            provider_manifest_bytes(replace(base, accepted_model_names=names),
+                                    approval_key_digest="sha256:" + "a"*64)
+    plan = replace(base, accepted_model_names=(requested, dated))
+    require_study_model_names(plan)
+    with pytest.raises(ManifestDenied, match="R0_STUDY_NATIVE_MANIFEST_REQUIRED"):
+        provider_manifest_bytes(plan, approval_key_digest="sha256:" + "a"*64)
+
+
+def test_rate_margin_never_waives_reserved_cost(evaluate):
+    run, call = evaluate
+    total = Decimal(call.max_cost_units) / 10**10 + Decimal("0.0000000000000000001")
+    result = run(record_override={"total_cost": total})
+    assert result["costOverrun"] and result["stopModel"]
+    assert result["heldCostUnits"] == call.max_cost_units + 1
