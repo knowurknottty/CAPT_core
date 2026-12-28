@@ -307,3 +307,12 @@ def test_sequential_council_halts_and_durably_marks_unattempted_cohorts(tmp_path
     assert repeated["status"] == "idempotent"
     assert attempts == ["cohort-0"]
     store.close()
+
+
+def test_cohort_contract_codes_survive_redaction_but_free_text_does_not():
+    from capt_runtime.diagnostic_receipts import safe_model_validation_code
+    assert safe_model_validation_code(ValueError("VESSEL_CHARTER_V3_PERSONA_PLAN_INVALID")) == "VESSEL_CHARTER_V3_PERSONA_PLAN_INVALID"
+    assert safe_model_validation_code(ValueError("COHORT_ID_REQUIRED")) == "COHORT_ID_REQUIRED"
+    assert safe_model_validation_code(ValueError("VESSEL_CHARTER_ secret: sk-123")) == "MODEL_VALUE_ERROR_REDACTED"
+    assert safe_model_validation_code(ValueError("vessel_charter_lowercase")) == "MODEL_VALUE_ERROR_REDACTED"
+    assert safe_model_validation_code(TypeError("COHORT_ID_REQUIRED")) == "MODEL_FAILURE_DETAILS_REDACTED"

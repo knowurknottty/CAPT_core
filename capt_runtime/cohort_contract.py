@@ -99,7 +99,9 @@ def normalize_charter_policy(value: Any, vessels: int) -> Dict[str, Any]:
 def _normalize_text_list(
     raw: Any, *, code: str, min_len: int, max_len: int, max_items: int
 ) -> list[str]:
-    if not isinstance(raw, list) or not raw or len(raw) > max_items:
+    # Approved executions are frozen before admission (lists become tuples), and
+    # the post-run validator re-normalizes that frozen spec: accept both shapes.
+    if not isinstance(raw, (list, tuple)) or not raw or len(raw) > max_items:
         raise ValueError(code)
     out: list[str] = []
     seen: set[str] = set()

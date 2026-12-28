@@ -127,6 +127,12 @@ _MODEL_VALIDATION_CODES = frozenset({
 })
 
 
+# Cohort and Vessel Charter contract codes are fixed, non-secret identifiers
+# raised by capt_runtime.cohort_contract; surfacing them keeps a post-run
+# contract failure diagnosable instead of collapsing into a redacted fallback.
+_COHORT_CONTRACT_CODE = re.compile(r"(?:COHORT|VESSEL_CHARTER)_[A-Z0-9_]{1,80}")
+
+
 def safe_model_validation_code(exc: BaseException) -> str:
     """Return one exact, non-secret model validation code or a redacted fallback.
 
@@ -136,7 +142,9 @@ def safe_model_validation_code(exc: BaseException) -> str:
     if type(exc) is not ValueError:
         return "MODEL_FAILURE_DETAILS_REDACTED"
     message = str(exc)
-    return message if message in _MODEL_VALIDATION_CODES else "MODEL_VALUE_ERROR_REDACTED"
+    if message in _MODEL_VALIDATION_CODES or _COHORT_CONTRACT_CODE.fullmatch(message):
+        return message
+    return "MODEL_VALUE_ERROR_REDACTED"
 
 
 def safe_cohort_receipt(
