@@ -11,6 +11,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import Barrier, Event, Lock
 import sys
+import base64
+import http.client
+from .offline_probe_http import OfflineHTTPResponse
 import time
 
 from . import offline_probe_sse as wire
@@ -45,6 +48,9 @@ def validate_context(current, envelope, load_state, load_version):
         "OfflineProbeReserved": "offline_probe_reserve",
         "OfflineProbeStarted": "offline_probe_start",
         "OfflineProbeWireChunk": "offline_probe_wire_chunk",
+        "OfflineProbeHTTPObservation": ("offline_probe_http_observe" if event.get("observation") in {"head", "error"}
+                                         else "offline_probe_http_close" if event.get("observation") == "abandon"
+                                         else "offline_probe_http_reconcile"),
         "OfflineProbePaused": ("offline_probe_pause" if event.get("reason") == "operator_pause"
                                else "offline_probe_worker_stop" if event.get("reason") == "worker_fault"
                                else "offline_probe_recover" if event.get("reason") == "startup_recovery"
@@ -298,6 +304,7 @@ class OfflineProbeRuntime:
                         self.recover_abandoned(gid, i, actor=actor,
                             command_id=command_id+"-recover-"+str(len(reconciled)))
                     reconciled.append((gid, i))
+            self.reconcile_http_waits(actor=actor, command_id=command_id+"-http-expiry")
             self.reconcile_phase_ends(actor=actor, command_id=command_id+"-expiry")
             return tuple(reconciled)
 
@@ -342,6 +349,8 @@ class OfflineProbeRuntime:
             return self._settle(grant_id, attempt_id, outcome="reissue_exhausted", tokens=0,
                                 cost=0, evidence=None, reason="reserved_without_start",
                                 actor=actor, command_id=command_id, recovery=True)
+        if "http" in attempt:
+            return self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id)
         if "wire" in attempt:
             m, plan = project(phase["manifestRaw"])
             result = wire.decision(attempt["wire"], m, plan.calls[attempt_id],
@@ -350,6 +359,70 @@ class OfflineProbeRuntime:
         return self._settle(grant_id, attempt_id, outcome="indeterminate", tokens=None,
                             cost=None, evidence=None, reason="worker_lost", actor=actor,
                             command_id=command_id, recovery=True)
+
+    def _http_event(self, grant_id, attempt_id, observation, *, actor, command_id, **fields):
+        action = ("offline_probe_http_observe" if observation in {"head", "error"}
+                  else "offline_probe_http_close" if observation == "abandon"
+                  else "offline_probe_http_reconcile")
+        return self._apply(action, actor, command_id, {
+            "eventType": "OfflineProbeHTTPObservation", "grantId": grant_id,
+            "attemptId": attempt_id, "observation": observation, "nowEpoch": self._now(), **fields})
+
+    def execute_http_error_fixture(self, grant_id, attempt_id, *, body, response, actor, command_id):
+        """Internal AF_UNIX fixture only; no provider route, credentials or IPC exposure.
+
+        The connected fixture supplies HTTP bytes. This lane observes a response
+        to the digest-bound scratch start; it does not claim a provider send.
+        """
+        _require(type(response) is OfflineHTTPResponse and not response.closed
+                 and not response.head_attempted, "HTTP_FIXTURE_STATE")
+        started = False
+        try:
+            self.start(grant_id, attempt_id, body=body, actor=actor,
+                       command_id=command_id+"-start", stream_mode="offline_http_error_v1")
+            started = True
+            try:
+                response.read_head(clock=self._now)
+            except (ManifestDenied, OSError, http.client.HTTPException, ValueError):
+                pass
+            head = response.observed_head
+            if head is not None:
+                self._http_event(grant_id, attempt_id, "head", actor=actor, command_id=command_id+"-head",
+                                 status=head.status, generationId=head.generation_id,
+                                 contentType=head.content_type, observedEpoch=head.observed_epoch)
+            if head is not None and 400 <= head.status <= 599:
+                raw, complete = response.read_error() if response.head is not None else (b"", False)
+                response.close()
+                return self._http_event(grant_id, attempt_id, "error", actor=actor, command_id=command_id+"-error",
+                                        dataBase64=base64.b64encode(raw).decode(), bodyComplete=complete)
+            response.close()
+            return self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-abandon")
+        except Exception as primary:
+            if started or not isinstance(primary, ManifestDenied):
+                self._record_worker_fault(grant_id, actor, command_id, primary)
+            raise
+        finally:
+            response.close()
+
+    def observe_http_record_fixture(self, grant_id, attempt_id, *, status, raw, actor, command_id):
+        """Governance-only synthetic record ingestion; no authenticated lookup yet."""
+        _require(type(raw) is bytes and len(raw) <= 131072, "HTTP_BODY_BOUND")
+        return self._http_event(grant_id, attempt_id, "record", actor=actor, command_id=command_id,
+                                status=status, dataBase64=base64.b64encode(raw).decode())
+
+    def reconcile_http_waits(self, *, actor, command_id):
+        _require(actor[0] == "governance_kernel", "R0_STARTUP_AUTHORITY")
+        with self.store.authority_section():
+            state = self.store.load_state(STREAM) or {"phases": {}}
+            done = []
+            for gid, phase in state["phases"].items():
+                for aid, a in phase["attempts"].items():
+                    w = a.get("http", {}).get("wait")
+                    if a["state"] == "record_wait" and w and self._now() >= w["cutoff_epoch"]:
+                        self._http_event(gid, aid, "expire", actor=actor,
+                                         command_id=command_id+"-"+str(len(done)))
+                        done.append((gid, aid))
+            return tuple(done)
 
     def _settle_wire(self, grant_id, attempt_id, result, actor, command_id, recovery=False):
         outcome, tokens, cost, evidence, reason = result

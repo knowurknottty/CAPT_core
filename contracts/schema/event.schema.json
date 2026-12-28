@@ -78,6 +78,7 @@
         "OfflineProbeReserved",
         "OfflineProbeStarted",
         "OfflineProbeWireChunk",
+        "OfflineProbeHTTPObservation",
         "OfflineProbeSettled",
         "OfflineProbePaused"
       ]
@@ -222,7 +223,7 @@
             },
             "streamMode": {
               "type": "string",
-              "enum": ["offline_pipe_sse", "offline_pipe_sse_v2"]
+              "enum": ["offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1"]
             },
             "requestDigest": {
               "$ref": "common.schema.json#/$defs/Digest"
@@ -270,6 +271,80 @@
               "type": "string",
               "minLength": 4,
               "maxLength": 87384
+            }
+          }
+        },
+        {
+          "title": "OfflineProbeHTTPObservationPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "attemptId",
+            "nowEpoch",
+            "observation"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "OfflineProbeHTTPObservation"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "attemptId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "observation": {
+              "type": "string",
+              "enum": [
+                "head",
+                "error",
+                "record",
+                "expire",
+                "abandon"
+              ]
+            },
+            "status": {
+              "type": "integer",
+              "minimum": 200,
+              "maximum": 599
+            },
+            "generationId": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 128
+            },
+            "contentType": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 65536
+            },
+            "observedEpoch": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "dataBase64": {
+              "type": "string",
+              "maxLength": 174764
+            },
+            "bodyComplete": {
+              "type": "boolean"
             }
           }
         },

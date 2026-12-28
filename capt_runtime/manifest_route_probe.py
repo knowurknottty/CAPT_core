@@ -195,8 +195,11 @@ class ProbeAttempt:
     reported_tokens: int | None = None
     reported_cost_units: int | None = None
 
+    cost_reconciled: bool = False
+
     def __post_init__(self):
-        _require(self.state in {"reserved", "started", "passed", "failed", "indeterminate", "reissue_exhausted"},
+        _require(type(self.cost_reconciled) is bool and (not self.cost_reconciled or self.reported_cost_units is not None), "PROBE_COST_RECONCILIATION")
+        _require(self.state in {"reserved", "started", "passed", "failed", "indeterminate", "reissue_exhausted", "record_wait"},
                  "PROBE_HISTORY")
         for value in (self.reported_tokens, self.reported_cost_units):
             if value is not None:
@@ -252,7 +255,9 @@ def probe_eligible(plan: ProbePlan, *, attempt_id: str, history: Mapping[str, Pr
         t = c.token_limit if attempt.reported_tokens is None else attempt.reported_tokens
         u = c.max_cost_units if attempt.reported_cost_units is None else attempt.reported_cost_units
         if attempt.state == "indeterminate":
-            t, u = max(t, c.token_limit), max(u, c.max_cost_units)
+            t = max(t, c.token_limit)
+            if not attempt.cost_reconciled:
+                u = max(u, c.max_cost_units)
         tokens += t
         cost += u
         # The affected R0 phase is fenced on any individual measured overrun.

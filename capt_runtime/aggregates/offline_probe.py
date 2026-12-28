@@ -3,6 +3,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import base64
+import binascii
+from dataclasses import asdict
+from .. import provider_http_evidence as http
 from types import MappingProxyType
 
 from ..manifest_execution_contract import Liability, _SHA, _integer, _require, _string
@@ -15,7 +19,7 @@ KIND_STREAM = "offline_manifest_probe"
 OPEN = {"reserved", "started"}
 EVENTS = frozenset({
     "OfflineProbeAccountOpened", "OfflineProbePhaseAttached", "OfflineProbeReserved",
-    "OfflineProbeStarted", "OfflineProbeSettled", "OfflineProbePaused", "OfflineProbeWireChunk",
+    "OfflineProbeStarted", "OfflineProbeSettled", "OfflineProbePaused", "OfflineProbeWireChunk", "OfflineProbeHTTPObservation",
 })
 # Fixed codes, not provider exception strings (which may contain credentials).
 REASONS = frozenset({
@@ -47,8 +51,15 @@ def project(raw: str) -> tuple[dict, ProbePlan]:
     return m, plan
 
 
+def _http_wait(a):
+    raw = a.get("http", {}).get("wait")
+    return http.ErrorWait(**dict(raw, head=http.HTTPHead(**raw["head"]))) if raw else None
+
+
 def _history(phase):
-    return {i: ProbeAttempt(a["state"], a["reportedTokens"], a["reportedCostUnits"])
+    return {i: ProbeAttempt(a["state"], a["reportedTokens"],
+                            w.cost_units if (w := _http_wait(a)) and w.cost_settleable else a["reportedCostUnits"],
+                            bool(w and w.cost_settleable))
             for i, a in phase["attempts"].items()}
 
 
@@ -58,6 +69,14 @@ def phase_liability(phase) -> Liability:
     for i, a in phase["attempts"].items():
         c = plan.calls[i]
         tokens, cost = a["reportedTokens"], a["reportedCostUnits"]
+        if "http" in a:
+            w = _http_wait(a)
+            # Native counts are not an established charter-token conversion.
+            # Keep the full token hold, never discard observed native usage.
+            t += max(c.token_limit, ((w.native_prompt or 0) + (w.native_completion or 0)
+                                    + (w.native_reasoning or 0)) if w else 0)
+            u += w.cost_units if w and w.cost_settleable else max(c.max_cost_units, (w.cost_units or 0) if w else 0)
+            continue
         if (a["state"] in OPEN or a["state"] == "indeterminate" or
                 (a["state"] == "failed" and a["receipt"]["reason"] in
                  {"terminal_error", "price_or_route_refusal"})):
@@ -179,8 +198,13 @@ def reduce_event(current, event):
                      "R0_SEND_ORDER")
             attempt.update(state="started", startedEpoch=now)
             if event.get("streamMode") is not None:
-                _require(event["streamMode"] in {"offline_pipe_sse", "offline_pipe_sse_v2"}, "WIRE_MODE")
-                attempt["wire"] = wire.initial(c.token_limit, normalize_cost=event["streamMode"] == "offline_pipe_sse_v2")
+                _require(event["streamMode"] in {"offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1"}, "WIRE_MODE")
+                if event["streamMode"] == "offline_http_error_v1":
+                    attempt["http"] = {"head": None, "wait": None}
+                else:
+                    attempt["wire"] = wire.initial(c.token_limit, normalize_cost=event["streamMode"] == "offline_pipe_sse_v2")
+        elif typ == "OfflineProbeHTTPObservation":
+            _http_observation(state, p, plan, c, attempt, event, now)
         elif typ == "OfflineProbeWireChunk":
             _require(attempt["state"] == "started" and "wire" in attempt, "WIRE_NOT_STARTED")
             _require(now >= p["lastEpoch"], "R0_CLOCK_BACKWARD")
@@ -188,7 +212,8 @@ def reduce_event(current, event):
             observed = attempt["wire"]
             generation = observed["generationId"]
             if generation is not None and any(
-                    other.get("wire", {}).get("generationId") == generation
+                    (other.get("wire", {}).get("generationId") == generation or
+                     (other.get("http", {}).get("head") or {}).get("generation_id") == generation)
                     for other_phase in state["phases"].values()
                     for other in other_phase["attempts"].values()
                     if other is not attempt):
@@ -214,6 +239,7 @@ def reduce_event(current, event):
                     or (observed["provider"] is not None and observed["provider"] not in m["accepted_provider_names"])):
                 _stop_phase(p, plan, "route_mismatch", "not_sent_gate_failed" if c.role == "probe" else "not_sent_phase_ended")
         elif typ == "OfflineProbeSettled":
+            _require("http" not in attempt, "HTTP_LEGACY_SETTLEMENT")
             outcome = event["outcome"]
             reason = event["reason"]
             _require(reason in REASONS, "R0_REASON")
@@ -305,10 +331,111 @@ def reduce_event(current, event):
     return state
 
 
+def _http_bytes(value):
+    _require(type(value) is str and len(value) <= 174764, "HTTP_BODY_BOUND")
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        from ..manifest_execution_contract import ManifestDenied
+        raise ManifestDenied("HTTP_BODY_BASE64") from exc
+    _require(len(raw) <= http.ERROR_BODY_LIMIT and base64.b64encode(raw).decode() == value,
+             "HTTP_BODY_BOUND")
+    return raw
+
+
+def _http_observation(state, p, plan, c, attempt, event, now):
+    """Versioned scratch-only observations; endings and cost derived on replay."""
+    _require("http" in attempt and now >= p["lastEpoch"], "HTTP_LEDGER_STATE")
+    h = attempt["http"]
+    kind = event["observation"]
+    fields = {"head": {"status", "generationId", "contentType", "observedEpoch"},
+              "error": {"dataBase64", "bodyComplete"},
+              "record": {"status", "dataBase64"}, "expire": set(), "abandon": set()}
+    _require(kind in fields and set(event) == fields[kind] |
+             {"eventType", "grantId", "attemptId", "nowEpoch", "observation"}, "HTTP_EVENT_FIELDS")
+    w = _http_wait(attempt)
+    if kind == "head":
+        _require(attempt["state"] == "started" and h["head"] is None, "HTTP_HEAD_STATE")
+        headers = [(name, event[field]) for name, field in
+                   (("x-generation-id", "generationId"), ("content-type", "contentType"))
+                   if event[field] is not None]
+        _require(attempt["startedEpoch"] <= event["observedEpoch"] <= now, "HTTP_HEAD_TIME")
+        head = http.capture_head(event["status"], headers, event["observedEpoch"])
+        g = head.generation_id
+        _require(g is None or not any(
+            (other.get("http", {}).get("head") or {}).get("generation_id") == g
+            or other.get("wire", {}).get("generationId") == g
+            for q in state["phases"].values() for other in q["attempts"].values()
+            if other is not attempt), "HTTP_GENERATION_DUPLICATE")
+        h["head"] = asdict(head)
+        if 400 <= head.status <= 599 and c.role == "probe":
+            _stop_phase(p, plan, "http_probe_error", "not_sent_gate_failed")
+        scope = {401: "key_refusal", 402: "balance_refusal"}.get(head.status)
+        if scope:
+            state["accounts"][p["accountId"]].setdefault("refusal", scope)
+            for q in state["phases"].values():
+                if q["accountId"] == p["accountId"]:
+                    _stop_phase(q, project(q["manifestRaw"])[1], scope)
+        return
+    if kind in {"error", "abandon"}:
+        _require(attempt["state"] == "started" and w is None, "HTTP_ERROR_STATE")
+        head = http.HTTPHead(**h["head"]) if h["head"] else None
+        if kind == "error":
+            _require(head is not None and 400 <= head.status <= 599, "HTTP_ERROR_STATUS")
+            w = http.observe_error(head, _http_bytes(event["dataBase64"]), observed_epoch=now,
+                                   body_complete=event["bodyComplete"], output_observed=False)
+        elif head is not None and 400 <= head.status <= 599:
+            w = http.observe_error(head, b"", observed_epoch=now, body_complete=False, output_observed=False)
+        else:
+            # No trustworthy first-error time; no new wait or affirmative proof.
+            attempt.update(state="indeterminate", receipt={"attemptId": c.invocation_id,
+                           "ending": "indeterminate", "outcome": "indeterminate",
+                           "reason": "http_unqualified_response", "probePassed": False,
+                           "generationId": head.generation_id if head else None})
+            p["dispositions"][c.invocation_id] = "indeterminate"
+            _stop_phase(p, plan, "http_unqualified_response")
+            return
+    else:
+        _require(w is not None, "HTTP_WAIT_MISSING")
+        if kind == "record":
+            w = http.observe_record(w, event["status"], _http_bytes(event["dataBase64"]), now=now)
+        else:
+            _require(w.waiting_for_record and now >= w.cutoff_epoch, "HTTP_WAIT_NOT_DUE")
+            w = http.expire_wait(w, now=now)
+    h["wait"] = asdict(w)
+    if attempt["receipt"] is None:
+        attempt["state"] = w.ending or "record_wait"
+        if w.ending:
+            _require(c.invocation_id not in p["dispositions"], "R0_DUPLICATE_DISPOSITION")
+            attempt["reportedCostUnits"] = w.cost_units if w.cost_settleable else None
+            attempt["receipt"] = {"attemptId": c.invocation_id, "ending": w.ending,
+                                  "outcome": w.ending, "reason": w.ending_reason,
+                                  "probePassed": False, "generationId": w.generation_id,
+                                  "reportedTokens": None, "reportedCostUnits": attempt["reportedCostUnits"],
+                                  "errorDigest": w.error_digest, "recordDigest": w.record_digest,
+                                  "cutoffEpoch": w.cutoff_epoch, "endingEpoch": now}
+            p["dispositions"][c.invocation_id] = w.ending
+    if c.role == "probe":
+        _stop_phase(p, plan, "http_probe_error", "not_sent_gate_failed")
+    if w.stop_scope in {"key_refusal", "balance_refusal"}:
+        state["accounts"][p["accountId"]].setdefault("refusal", w.stop_scope)
+        for q in state["phases"].values():
+            if q["accountId"] == p["accountId"]:
+                _stop_phase(q, project(q["manifestRaw"])[1], w.stop_scope)
+    elif w.stop_scope == "request_refusal":
+        _stop_phase(p, plan, w.stop_scope)
+    if w.record_conflict or (w.cost_units or 0) > c.max_cost_units or (
+        (w.native_prompt or 0) + (w.native_completion or 0) + (w.native_reasoning or 0) > c.token_limit
+    ):
+        p["overrun"] = True
+        _stop_phase(p, plan, "http_evidence_conflict_or_overrun")
+
+
+
 def unresolved_ids(state):
     return sorted("offline-probe-" + i for p in state["phases"].values()
                   for i, a in p["attempts"].items()
-                  if a["state"] in {"reserved", "started", "indeterminate"}
+                  if a["state"] in {"reserved", "started", "indeterminate", "record_wait"}
                   or a["reportedTokens"] is None or a["reportedCostUnits"] is None)
 
 
