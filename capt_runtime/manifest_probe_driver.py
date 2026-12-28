@@ -54,6 +54,26 @@ def write_frame(conn, obj, limit, deadline):
     conn.sendall(struct.pack("!I", len(raw)) + raw)
 
 
+def exchange(conn, payload, deadline):
+    """One frame attempt and one reply; never retransmit a possible send.
+
+    A server rejecting the peer before reading may write a denial and close
+    before our sendall. Recover only an explicit denial already on that same
+    connection; never infer acceptance or cancellation from a write error.
+    """
+    try:
+        write_frame(conn,payload,REQUEST_LIMIT,deadline)
+    except (BrokenPipeError,ConnectionResetError) as failure:
+        try:
+            reply=read_frame(conn,RESPONSE_LIMIT,deadline)
+        except (OSError,EOFError,ValueError):
+            raise failure
+        if type(reply) is dict and reply.get("status")=="denied":
+            return reply
+        raise failure
+    return read_frame(conn,RESPONSE_LIMIT,deadline)
+
+
 def request(socket_path, op, grant_id, call_id, *, timeout=120.0):
     """Exactly one request on an AF_UNIX socket; never retry automatically."""
     if op not in {"run_probe", "run_burst", "receipt"} or not 0 < timeout <= 86400:
@@ -62,5 +82,4 @@ def request(socket_path, op, grant_id, call_id, *, timeout=120.0):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(timeout)
         conn.connect(str(socket_path))
-        write_frame(conn, {"op": op, "grantId": grant_id, "callId": call_id}, REQUEST_LIMIT, deadline)
-        return read_frame(conn, RESPONSE_LIMIT, deadline)
+        return exchange(conn,{"op":op,"grantId":grant_id,"callId":call_id},deadline)

@@ -134,3 +134,23 @@ def test_separate_driver_process_same_uid_is_denied(tmp_path):
         finally:
             listener.close()
             path.unlink()
+
+
+@pytest.mark.parametrize("reply,denied",[
+    ({"status":"denied","reason":"not_allowed"},True),
+    ({"status":"recorded","receipt":{"ending":"valid"}},False),
+    (None,False),
+])
+def test_closed_peer_write_race_recovers_only_explicit_denial(reply,denied):
+    from capt_runtime.manifest_probe_driver import exchange,write_frame
+    left,right=socket.socketpair()
+    with left:
+        with right:
+            if reply is not None:
+                write_frame(right,reply,RESPONSE_LIMIT,time.monotonic()+2)
+        args=(left,{"op":"run_probe","grantId":"fixture","callId":"fixture-1"},time.monotonic()+2)
+        if denied:
+            assert exchange(*args)==reply
+        else:
+            with pytest.raises((BrokenPipeError,ConnectionResetError)):
+                exchange(*args)
