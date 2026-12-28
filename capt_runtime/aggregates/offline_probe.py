@@ -58,6 +58,55 @@ def project(raw: str) -> tuple[dict, ProbePlan]:
     return m, plan
 
 
+def provider_receipt(phase, invocation_id):
+    """Project one receipt from verified replay; C15 ending is not J13 completion."""
+    a = phase["attempts"].get(invocation_id)
+    disposition = phase["dispositions"].get(invocation_id)
+    n = a.get("http", {}).get("nativeRecordWait") if a else None
+    waiting = bool(n and n["outcome"] == "pending")
+    return {"status": "recorded" if disposition is not None and not waiting else "pending",
+            "receipt": deepcopy(a["receipt"]) if a else None, "disposition": disposition}
+
+
+def native_record_completion_report(phase):
+    """Read-only record evidence census; accepts verified replay, not raw client data.
+
+    A complete census is not route qualification, execution authority, or
+    proof of precision, latency, throughput, or concurrent in-flight timing.
+    """
+    m, plan = project(phase["manifestRaw"])
+    _require(m.get("native_count_binding") is not None, "J13_COUNT_BINDING")
+    _require(set(phase["attempts"]) <= set(plan.calls)
+             and set(phase["dispositions"]) <= set(plan.calls), "J13_COUNT_COVERAGE")
+    rows = []
+    for i, c in sorted(plan.calls.items(), key=lambda pair: pair[1].sequence):
+        a = phase["attempts"].get(i)
+        ending = phase["dispositions"].get(i)
+        h = a.get("http", {}) if a else {}
+        n = h.get("nativeRecordWait")
+        receipt = (a.get("receipt") or {}) if a else {}
+        if n:
+            outcome = n["outcome"]
+            _require(outcome in {"pending", "passed", "failed", "missing"}, "J13_RECORD_STATE")
+            if outcome == "passed" and (receipt.get("probePassed") is not True or ending != "valid"):
+                outcome = "failed"
+        elif h.get("nativeRecordUnavailable"):
+            outcome = "missing"
+        elif ending is not None:
+            outcome = "not_qualified"
+        else:
+            outcome = "pending"
+        rows.append({"invocationId": i, "role": c.role, "ending": ending,
+                     "recordOutcome": outcome})
+    counts = {key: sum(row["recordOutcome"] == key for row in rows)
+              for key in ("pending", "passed", "failed", "missing", "not_qualified")}
+    return {"phaseManifestDigest": digest(phase["manifestRaw"].encode()),
+            "expectedCalls": len(plan.calls), "counts": counts, "rows": rows,
+            "allNativeRecordChecksPassed": counts["passed"] == len(plan.calls)
+                                           and not phase["overrun"],
+            "overrun": phase["overrun"]}
+
+
 def _http_wait(a):
     raw = a.get("http", {}).get("wait")
     return http.ErrorWait(**dict(raw, head=http.HTTPHead(**raw["head"]))) if raw else None

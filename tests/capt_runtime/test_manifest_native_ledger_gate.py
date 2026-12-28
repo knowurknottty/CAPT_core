@@ -111,3 +111,79 @@ def test_wrong_route_and_overhead_are_gate_failures(run):
     assert phase()["paused"]
     assert phase()["attempts"]["fixture-1"]["receipt"]["ending"]=="valid"
     assert phase()["dispositions"]["fixture-2"]=="not_sent_gate_failed"
+
+
+def test_native_record_census_preserves_unknown_and_partial(run):
+    from capt_runtime.aggregates.offline_probe import native_record_completion_report, provider_receipt
+    phase,event,obs,start,result,call=run
+    p=phase()
+    assert provider_receipt(p,"fixture-1")["status"]=="pending"
+    before=native_record_completion_report(p)
+    assert before["expectedCalls"]==99 and before["counts"]["pending"]==99
+    assert not before["allNativeRecordChecksPassed"]
+    start(100,1)
+    result(101,1)
+    p=phase()
+    assert provider_receipt(p,"fixture-1")["status"]=="recorded"
+    after=native_record_completion_report(p)
+    assert after["counts"]["passed"]==1 and after["counts"]["pending"]==98
+    assert not after["allNativeRecordChecksPassed"]
+    assert after["rows"][3]["role"]=="burst-long"
+    assert [r["invocationId"] for r in after["rows"]]==[f"fixture-{i}" for i in range(1,100)]
+
+
+def test_native_record_census_missing_and_not_sent(run):
+    from capt_runtime.aggregates.offline_probe import native_record_completion_report, provider_receipt
+    phase,event,obs,start,result,call=run
+    obs("expire",700)
+    p=phase()
+    report=native_record_completion_report(p)
+    assert report["counts"]=={"pending":0,"passed":0,"failed":0,"missing":1,"not_qualified":98}
+    assert not report["allNativeRecordChecksPassed"]
+    reply=provider_receipt(p,"fixture-1")
+    assert reply["status"]=="recorded" and reply["disposition"]=="valid"
+    assert not reply["receipt"]["probePassed"]
+    reply["receipt"]["probePassed"]=True
+    assert not p["attempts"]["fixture-1"]["receipt"]["probePassed"]
+
+
+def test_burst_receipt_never_final_while_native_pending(run):
+    # Pure projection regression with the actual reducer-produced pending
+    # receipt and a burst ID. No simulated host or transport claim.
+    from copy import deepcopy
+    from capt_runtime.aggregates.offline_probe import provider_receipt
+    phase,*_=run
+    p=deepcopy(phase())
+    burst=p["attempts"].pop("fixture-1")
+    burst["receipt"]["attemptId"]="fixture-4"
+    p["attempts"]["fixture-4"]=burst
+    p["dispositions"]["fixture-4"]=p["dispositions"].pop("fixture-1")
+    assert provider_receipt(p,"fixture-4")["status"]=="pending"
+    assert provider_receipt(p,"fixture-4")["disposition"]=="valid"
+
+
+def test_native_record_census_requires_every_call_and_no_overrun(run):
+    # Unit exercise of the projection's positive branch, not a claim that
+    # 99 actual calls or records were executed in this test.
+    from copy import deepcopy
+    from capt_runtime.aggregates.offline_probe import native_record_completion_report
+    phase,event,obs,start,result,call=run
+    start(100,1)
+    result(101,1)
+    p=deepcopy(phase())
+    exemplar=p["attempts"]["fixture-1"]
+    for i in range(2,100):
+        key=f"fixture-{i}"
+        a=deepcopy(exemplar)
+        a["receipt"]["attemptId"]=key
+        p["attempts"][key]=a
+        p["dispositions"][key]="valid"
+    assert native_record_completion_report(p)["allNativeRecordChecksPassed"]
+    p["overrun"]=True
+    assert not native_record_completion_report(p)["allNativeRecordChecksPassed"]
+    p["overrun"]=False
+    del p["attempts"]["fixture-99"]
+    assert not native_record_completion_report(p)["allNativeRecordChecksPassed"]
+    p["attempts"]["not-in-manifest"]=exemplar
+    with pytest.raises(ManifestDenied, match="J13_COUNT_COVERAGE"):
+        native_record_completion_report(p)

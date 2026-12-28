@@ -13,7 +13,7 @@ from types import MappingProxyType
 import uuid
 import time
 
-from .aggregates.offline_probe import STREAM,project
+from .aggregates.offline_probe import STREAM,project,provider_receipt
 from .manifest_execution_contract import ManifestDenied,_require,_string,digest
 from .manifest_provider_authority import provider_manifest_bytes
 from .manifest_provider_runtime import ProviderProbeRuntime
@@ -84,12 +84,7 @@ class ProviderPhaseSupervisor:
         if op=="receipt":
             _require(i in self.calls,"R0_IPC_BINDING")
             p=self._phase()
-            a=p["attempts"].get(i)
-            disposition=p["dispositions"].get(i)
-            n=a.get("http",{}).get("nativeRecordWait") if a else None
-            waiting=bool(n and n["outcome"]=="pending" and self.calls[i].role=="probe")
-            return {"status":"recorded" if disposition is not None and not waiting else "pending",
-                    "receipt":a["receipt"] if a else None,"disposition":disposition}
+            return provider_receipt(p,i)
         _require(op in {"run_probe","run_burst"},"R0_IPC_OP")
         if op=="run_probe":
             _require(i in self.calls and self.calls[i].role=="probe","R0_IPC_BINDING")
@@ -163,7 +158,7 @@ class ProviderPhaseSupervisor:
             monotonic=time.monotonic()
             for i,a in p["attempts"].items():
                 h=a.get("http",{}); w=h.get("wait")
-                if not h.get("providerTransport"):continue
+                if not h.get("providerTransport") or h.get("nativeRecordUnavailable"):continue
                 entries=h["lookupAttempts"]
                 from .aggregates.offline_probe import _successful_lookup_id
                 n=h.get("nativeRecordWait")
