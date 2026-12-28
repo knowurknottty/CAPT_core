@@ -9,10 +9,11 @@ from dataclasses import asdict
 from .. import provider_http_evidence as http
 from types import MappingProxyType
 
-from ..manifest_execution_contract import Liability, _SHA, _integer, _require, _string
+from ..manifest_execution_contract import Liability, _SHA, _integer, _require, _string, digest
 from ..manifest_probe_authority import manifest_bytes
 from ..manifest_route_probe import ProbeAttempt, ProbeCall, ProbePlan, probe_eligible
 from .. import offline_probe_sse as wire
+from ..offline_probe_http import request_header, REQUEST_LIMIT
 
 STREAM = "offline_probe-manhattan-r0"
 KIND_STREAM = "offline_manifest_probe"
@@ -201,14 +202,16 @@ def reduce_event(current, event):
                      "R0_SEND_ORDER")
             attempt.update(state="started", startedEpoch=now)
             if event.get("streamMode") is not None:
-                _require(event["streamMode"] in {"offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1", "offline_http_sse_v1"}, "WIRE_MODE")
+                _require(event["streamMode"] in {"offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1", "offline_http_sse_v1", "offline_http_request_v1"}, "WIRE_MODE")
                 if event["streamMode"] == "offline_http_error_v1":
                     attempt["http"] = {"head": None, "wait": None}
-                elif event["streamMode"] == "offline_http_sse_v1":
+                elif event["streamMode"] in {"offline_http_sse_v1", "offline_http_request_v1"}:
                     attempt["http"] = {"head": None, "wait": None, "stream": True,
                                        "framingValid": False, "streamErrorEpoch": None}
                     attempt["wire"] = wire.initial(c.token_limit, normalize_cost=True)
                     attempt["wire"]["errorEvent"] = None
+                    if event["streamMode"] == "offline_http_request_v1":
+                        attempt["http"].update(requestRequired=True, request=None)
                 else:
                     attempt["wire"] = wire.initial(c.token_limit, normalize_cost=event["streamMode"] == "offline_pipe_sse_v2")
         elif typ == "OfflineProbeHTTPObservation":
@@ -373,13 +376,38 @@ def _http_observation(state, p, plan, c, attempt, event, now):
     fields = {"head": {"status", "generationId", "contentType", "observedEpoch"},
               "error": {"dataBase64", "bodyComplete"},
               "record": {"status", "dataBase64"}, "expire": set(), "abandon": set()}
+    if h.get("requestRequired"):
+        fields["request"] = {"requestDigest", "requestBytes", "headerDigest", "frameDigest"}
+        fields["unsent"] = set()
     if h.get("stream"):
         fields["head"] = fields["head"] | {"framingValid"}
         fields["stream_error"] = set()
     _require(kind in fields and set(event) == fields[kind] |
              {"eventType", "grantId", "attemptId", "nowEpoch", "observation"}, "HTTP_EVENT_FIELDS")
     w = _http_wait(attempt)
+    if kind == "request":
+        _require(attempt["state"] == "started" and h["request"] is None and h["head"] is None
+                 and w is None, "HTTP_REQUEST_STATE")
+        _require(event["requestDigest"] == c.request_hash, "R0_REQUEST_DIGEST")
+        size = _integer(event["requestBytes"], 1, REQUEST_LIMIT)
+        _require(event["headerDigest"] == digest(request_header(size)), "HTTP_REQUEST_HEADER")
+        _string(event["frameDigest"], _SHA)
+        h["request"] = {k: event[k] for k in fields["request"]}
+        return
+    if kind == "unsent":
+        _require(attempt["state"] == "started" and h["request"] is None and h["head"] is None
+                 and w is None and attempt["wire"]["sequence"] == 0, "HTTP_UNSENT_PROOF")
+        attempt.update(state="reissue_exhausted", reportedTokens=0, reportedCostUnits=0,
+                       receipt={"attemptId": c.invocation_id, "ending": "reissue_exhausted",
+                                "outcome": "reissue_exhausted", "reason": "send_not_attempted",
+                                "probePassed": False, "reportedTokens": 0, "reportedCostUnits": 0,
+                                "endingEpoch": now})
+        _require(c.invocation_id not in p["dispositions"], "R0_DUPLICATE_DISPOSITION")
+        p["dispositions"][c.invocation_id] = "reissue_exhausted"
+        _stop_phase(p, plan, "dispatch_fenced")
+        return
     if kind == "head":
+        _require(not h.get("requestRequired") or h["request"] is not None, "HTTP_REQUEST_PROOF_REQUIRED")
         _require(attempt["state"] == "started" and h["head"] is None, "HTTP_HEAD_STATE")
         headers = [(name, event[field]) for name, field in
                    (("x-generation-id", "generationId"), ("content-type", "contentType"))

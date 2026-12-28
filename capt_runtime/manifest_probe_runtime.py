@@ -13,7 +13,7 @@ from threading import Barrier, Event, Lock
 import sys
 import base64
 import http.client
-from .offline_probe_http import OfflineHTTPResponse
+from .offline_probe_http import OfflineHTTPResponse, OfflineHTTPRequest, request_header
 import time
 
 from . import offline_probe_sse as wire
@@ -48,7 +48,7 @@ def validate_context(current, envelope, load_state, load_version):
         "OfflineProbeReserved": "offline_probe_reserve",
         "OfflineProbeStarted": "offline_probe_start",
         "OfflineProbeWireChunk": "offline_probe_wire_chunk",
-        "OfflineProbeHTTPObservation": ("offline_probe_http_observe" if event.get("observation") in {"head", "error", "stream_error"}
+        "OfflineProbeHTTPObservation": ("offline_probe_http_observe" if event.get("observation") in {"head", "error", "stream_error", "request", "unsent"}
                                          else "offline_probe_http_close" if event.get("observation") == "abandon"
                                          else "offline_probe_http_reconcile"),
         "OfflineProbePaused": ("offline_probe_pause" if event.get("reason") == "operator_pause"
@@ -366,7 +366,13 @@ class OfflineProbeRuntime:
                             command_id=command_id, recovery=True)
 
     def _http_event(self, grant_id, attempt_id, observation, *, actor, command_id, **fields):
-        action = ("offline_probe_http_observe" if observation in {"head", "error", "stream_error"}
+        if observation in {"request", "unsent"}:
+            with self._owned_streams_lock:
+                owner = self._owned_streams.get((grant_id, attempt_id))
+                _require(type(owner) is OfflineHTTPRequest and
+                         (owner._finished and owner._proof == fields if observation == "request" else not owner.started),
+                         "HTTP_REQUEST_OWNER")
+        action = ("offline_probe_http_observe" if observation in {"head", "error", "stream_error", "request", "unsent"}
                   else "offline_probe_http_close" if observation == "abandon"
                   else "offline_probe_http_reconcile")
         return self._apply(action, actor, command_id, {
@@ -387,33 +393,110 @@ class OfflineProbeRuntime:
             self.start(grant_id, attempt_id, body=body, actor=actor,
                        command_id=command_id+"-start", stream_mode="offline_http_sse_v1" if stream else "offline_http_error_v1")
             started = True
-            try:
-                response.read_head(clock=self._now)
-            except (ManifestDenied, OSError, http.client.HTTPException, ValueError):
-                pass
-            head = response.observed_head
-            if head is not None:
-                self._http_event(grant_id, attempt_id, "head", actor=actor, command_id=command_id+"-head",
-                                 status=head.status, generationId=head.generation_id,
-                                 contentType=head.content_type, observedEpoch=head.observed_epoch,
-                                 **({"framingValid": response.head is not None} if stream else {}))
-            attempt = self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]
-            if _http_sse_ready(attempt):
-                return self._consume_http_sse(grant_id, attempt_id, response=response, actor=actor,
-                                              command_id=command_id)
-            if head is not None and 400 <= head.status <= 599:
-                raw, complete = response.read_error() if response.head is not None else (b"", False)
-                response.close()
-                return self._http_event(grant_id, attempt_id, "error", actor=actor, command_id=command_id+"-error",
-                                        dataBase64=base64.b64encode(raw).decode(), bodyComplete=complete)
-            response.close()
-            return self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-abandon")
+            return self._read_http_fixture(grant_id, attempt_id, response=response,
+                                           actor=actor, command_id=command_id, stream=stream)
         except Exception as primary:
             if started or not isinstance(primary, ManifestDenied):
                 self._record_worker_fault(grant_id, actor, command_id, primary)
             raise
         finally:
             response.close()
+
+    def _read_http_fixture(self, grant_id, attempt_id, *, response, actor, command_id, stream):
+        try:
+            response.read_head(clock=self._now)
+        except (ManifestDenied, OSError, http.client.HTTPException, ValueError):
+            pass
+        head = response.observed_head
+        if head is not None:
+            self._http_event(grant_id, attempt_id, "head", actor=actor, command_id=command_id+"-head",
+                             status=head.status, generationId=head.generation_id,
+                             contentType=head.content_type, observedEpoch=head.observed_epoch,
+                             **({"framingValid": response.head is not None} if stream else {}))
+        attempt = self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]
+        if _http_sse_ready(attempt):
+            return self._consume_http_sse(grant_id, attempt_id, response=response, actor=actor,
+                                          command_id=command_id)
+        if head is not None and 400 <= head.status <= 599:
+            raw, complete = response.read_error() if response.head is not None else (b"", False)
+            response.close()
+            return self._http_event(grant_id, attempt_id, "error", actor=actor, command_id=command_id+"-error",
+                                    dataBase64=base64.b64encode(raw).decode(), bodyComplete=complete)
+        response.close()
+        return self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-abandon")
+
+    def execute_http_request_fixture(self, grant_id, attempt_id, *, body, transport, actor, command_id,
+                                     local_timeout=None):
+        """Single CAPT-owned AF_UNIX send; no provider, key, TCP or TLS.
+
+        The first byte attempt is inside the same store authority section as
+        the final grant check. Partial-send faults retain the possible-send
+        hold. The peer must independently establish the actual request bytes.
+        """
+        _require(type(transport) is OfflineHTTPRequest and not transport.started
+                 and not transport.closed and transport._peer is None, "HTTP_REQUEST_STATE")
+        _require(type(body) is bytes, "R0_REQUEST_BYTES")
+        request_header(len(body))
+        started = owned = False
+        try:
+            phase = self.store.require_state(STREAM)["phases"][grant_id]
+            _, plan = project(phase["manifestRaw"])
+            call = plan.calls[attempt_id]
+            timeout = call.execution_seconds if local_timeout is None else local_timeout
+            _require(type(timeout) in {int,float} and 0 < timeout <= call.execution_seconds, "HTTP_DEADLINE")
+            self.start(grant_id, attempt_id, body=body, actor=actor, command_id=command_id+"-start",
+                       stream_mode="offline_http_request_v1")
+            started = True
+            with self._owned_streams_lock:
+                self._owned_streams[(grant_id, attempt_id)] = transport
+            owned = True
+            deadline = time.monotonic() + timeout
+            with self.store.authority_section():
+                try:
+                    state = self.store.require_state(STREAM)
+                    phase = state["phases"][grant_id]
+                    fresh = self._now()
+                    self._guard_grant(grant_id, phase, fresh)
+                    _require(not self._storage_fenced.is_set() and not _account_fenced(state,phase["accountId"])
+                             and not phase["paused"] and fresh >= phase["lastEpoch"]
+                             and phase["attempts"][attempt_id]["state"] == "started", "R0_DISPATCH_FENCED")
+                except ManifestDenied:
+                    transport.close()
+                    self._http_event(grant_id, attempt_id, "unsent", actor=actor, command_id=command_id+"-unsent")
+                    return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
+                try:
+                    transport.begin(body, deadline=deadline)
+                except (OSError, TimeoutError):
+                    transport.close()
+                    self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-send-fault")
+                    return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
+            try:
+                proof = transport.finish()
+            except (OSError, TimeoutError):
+                transport.close()
+                self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-send-fault")
+                return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
+            self._http_event(grant_id, attempt_id, "request", actor=actor, command_id=command_id+"-request", **proof)
+            try:
+                response = transport.response()
+            except ManifestDenied:
+                transport.close()
+                self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-deadline")
+                return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
+            try:
+                return self._read_http_fixture(grant_id, attempt_id, response=response, actor=actor,
+                                               command_id=command_id, stream=True)
+            finally:
+                response.close()
+        except Exception as primary:
+            if started or not isinstance(primary, ManifestDenied):
+                self._record_worker_fault(grant_id, actor, command_id, primary)
+            raise
+        finally:
+            if owned:
+                with self._owned_streams_lock:
+                    self._owned_streams.pop((grant_id, attempt_id), None)
+            transport.close()
 
     def _consume_http_sse(self, grant_id, attempt_id, *, response, actor, command_id):
         """Transfer-decoded SSE from a qualified 200 head; never a send API."""

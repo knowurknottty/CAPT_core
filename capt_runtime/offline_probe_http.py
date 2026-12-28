@@ -175,3 +175,102 @@ class OfflineHTTPResponse:
                 self.response.close()
             finally:
                 self.sock.close()
+
+
+# Fixed, deliberately non-resolving local fixture route. The manifest commits
+# the complete JSON body (including the model/provider route); no host choice,
+# credentials, TCP, proxy or redirect is available in this class.
+REQUEST_LIMIT = 32 * 1024 * 1024
+SEND_SECONDS = 5
+
+
+def request_header(size):
+    _require(type(size) is int and 0 < size <= REQUEST_LIMIT, "HTTP_REQUEST_BOUND")
+    return (b"POST /api/v1/chat/completions HTTP/1.1\r\n"
+            b"Host: fixture.invalid\r\nContent-Type: application/json\r\n"
+            b"Accept: text/event-stream\r\nAccept-Encoding: identity\r\n"
+            b"Connection: close\r\nContent-Length: "+str(size).encode("ascii")+b"\r\n\r\n")
+
+
+class OfflineHTTPRequest:
+    """One-shot local socketpair request writer, with independently owned peer.
+
+    Must be created using pair(); no supplied socket, external address, key or
+    request-headers interface. begin() marks possible send before the first
+    nonblocking syscall. Caller holds the authoritative send fence for begin().
+    Subsequent partial writes are a continuation, not a retry.
+    """
+    def __init__(self):
+        self._sock, self._peer = socket.socketpair()
+        self.started = self.closed = False
+        self._frame = None
+        self._offset = 0
+        self._send_deadline = None
+        self._response_deadline = None
+        self._body_digest = None
+        self._size = None
+        self._finished = False
+        self._proof = None
+        self._response_taken = False
+
+    @classmethod
+    def pair(cls):
+        request = cls()
+        peer, request._peer = request._peer, None
+        return request, peer
+
+    def begin(self, body, *, deadline):
+        from .manifest_execution_contract import digest
+        _require(self._peer is None and not self.started and not self.closed, "HTTP_REQUEST_STATE")
+        _require(type(body) is bytes, "R0_REQUEST_BYTES")
+        prefix = request_header(len(body))
+        _require(deadline > time.monotonic(), "HTTP_DEADLINE")
+        self._frame = prefix + body
+        self._body_digest, self._size = digest(body), len(body)
+        self._response_deadline = deadline
+        self._send_deadline = min(deadline, time.monotonic()+SEND_SECONDS)
+        self._sock.setblocking(False)
+        self.started = True
+        # Once attempted, never assert no-send, even if send raises.
+        try:
+            self._offset = self._sock.send(self._frame)
+        except BlockingIOError:
+            self._offset = 0
+
+    def finish(self):
+        from .manifest_execution_contract import digest
+        _require(self.started and not self.closed and not self._finished
+                 and self._frame is not None, "HTTP_REQUEST_STATE")
+        remain = self._send_deadline - time.monotonic()
+        if remain <= 0:
+            raise HTTPDeadline()
+        self._sock.settimeout(remain)
+        try:
+            if self._offset < len(self._frame):
+                self._sock.sendall(memoryview(self._frame)[self._offset:])
+        except socket.timeout as exc:
+            raise HTTPDeadline() from exc
+        if time.monotonic() >= self._send_deadline:
+            raise HTTPDeadline()
+        self._finished = True
+        proof = {"requestDigest": self._body_digest, "requestBytes": self._size,
+                 "headerDigest": digest(request_header(self._size)), "frameDigest": digest(self._frame)}
+        self._frame = None
+        self._proof = proof
+        return dict(proof)
+
+    def response(self):
+        _require(self._finished and not self.closed and not self._response_taken, "HTTP_REQUEST_NOT_COMPLETE")
+        self._response_taken = True
+        return OfflineHTTPResponse(self._sock, deadline=self._response_deadline)
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self._frame = None
+            try:
+                self._sock.close()
+            finally:
+                if self._peer is not None:
+                    self._peer.close()
+                    self._peer = None
