@@ -80,7 +80,7 @@ class ManifestPhaseRuntime:
                 owner=self._owners.get((e["grantId"],e["attemptId"]))
                 _require(type(owner) is OfflinePipe and (typ!="ManifestPhaseWireChunk" or owner.started),
                          "MEA_PHASE_WIRE_OWNER")
-            if typ=="ManifestPhaseRecovered":
+            if typ in {"ManifestPhaseRecovered","ManifestPhaseClosed"}:
                 _require(not any(k[0]==e["grantId"] for k in self._owners),"MEA_PHASE_WORKER_ACTIVE")
             guards={}
             if typ in ACTIVE:
@@ -100,7 +100,7 @@ class ManifestPhaseRuntime:
                 self._storage_fenced=True
                 raise
             if typ=="ManifestPhaseAttached": self._attached.add(e["grantId"])
-            if typ in {"ManifestPhasePaused","ManifestPhaseRecovered"}: self._attached.discard(e["grantId"])
+            if typ in {"ManifestPhasePaused","ManifestPhaseRecovered","ManifestPhaseClosed"}: self._attached.discard(e["grantId"])
             return result
 
     def attach(self,*,grant_id,manifest_raw,schedule,call_list,signature,account_id,actor_id,actor,command_id):
@@ -186,3 +186,12 @@ class ManifestPhaseRuntime:
             finally:
                 if owned:
                     with self.store.authority_section():self._owners.pop(key,None)
+
+    def stop_row(self,grant_id,row_id,*,actor,command_id):
+        return self._apply(dict(eventType="ManifestPhaseRowStopped",grantId=grant_id,rowId=row_id),actor,command_id)
+
+    def omit_finalizer(self,grant_id,invocation_id,*,actor,command_id):
+        return self._apply(dict(eventType="ManifestPhaseOmitted",grantId=grant_id,invocationId=invocation_id),actor,command_id)
+
+    def close_phase(self,grant_id,*,actor,command_id):
+        return self._apply(dict(eventType="ManifestPhaseClosed",grantId=grant_id),actor,command_id)

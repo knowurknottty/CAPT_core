@@ -24,7 +24,7 @@ from test_manifest_probe_authority import ISSUED,EXPIRES
 GOV=("governance_kernel","gov-1")
 ACTOR=("execution_plane","exec-cvw")
 
-def provision(store,*,parallel=False):
+def provision(store,*,parallel=False,finalizer=False):
     clock=[ISSUED]
     key=Ed25519PrivateKey.generate()
     pub=key.public_key().public_bytes_raw()
@@ -33,6 +33,8 @@ def provision(store,*,parallel=False):
     obj=candidate()
     obj.update(phase="P1a",expires_at_epoch=EXPIRES)
     if parallel:obj["calls"][1].update(wave=1,step=1,chain_index=2,parents=[])
+    if finalizer:obj["calls"][1].update(chain_index=0,step=1,call_role="finalizer",
+                                        role_id="finalizer",artifact_order=["C1"])
     raw=json.dumps(obj,sort_keys=True,separators=(",",":")).encode()
     account="synthetic-offline-account"
     ctx=ApprovalContext("P1a","synthetic-p1a",raw,COMMIT,g["grantId"],ACTOR[1],account,H,ISSUED,EXPIRES)
@@ -254,3 +256,55 @@ def test_recovery_refuses_active_fixture_owner_and_preserves_after_pause():
             s=store.require_state(sid);assert s["paused"] and s["liability"]=={"tokens":10,"cost_units":100}
             assert full_replay(store).aggregates[sid]==s
         finally:peer.close();t.join(2)
+
+def failed_fixture(rt,store,gid,attempt_id,*,empty=False):
+    from capt_runtime.aggregates.manifest_phase import project
+    from test_manifest_phase_wire import chunks
+    from test_manifest_probe_stream import Peer
+    m=project(store.require_state(stream_id(gid)))
+    peer=Peer([] if empty else [chunks(m,finish=None,usage=False,done=False)])
+    try:return rt.execute_offline_fixture(gid,attempt_id,transport=peer.transport,actor=ACTOR,
+                                          command_id="wire-"+attempt_id)
+    finally:peer.close()
+
+def test_finalizer_omission_and_complete_synthetic_lifecycle():
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store,finalizer=True);issue(svc,i,g,opts);rt=attach(svc,g,opts);gid=g["grantId"]
+        with pytest.raises(ManifestDenied,match="OMISSION_PREDICATE"):
+            rt.omit_finalizer(gid,"c2",actor=GOV,command_id="too-early")
+        with pytest.raises(ManifestDenied,match="UNFINISHED"):
+            rt.close_phase(gid,actor=GOV,command_id="too-early-close")
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve1")
+        assert failed_fixture(rt,store,gid,"c1")["ending"]=="failed"
+        with pytest.raises(ManifestDenied,match="FINALIZER_NOT_REQUIRED"):
+            rt.reserve(gid,"c2",actor=ACTOR,command_id="unneeded")
+        rt.omit_finalizer(gid,"c2",actor=GOV,command_id="omit")
+        rt.reserve(gid,"c3",actor=ACTOR,command_id="reserve3")
+        assert failed_fixture(rt,store,gid,"c3")["ending"]=="failed"
+        rt.close_phase(gid,actor=GOV,command_id="close")
+        s=store.require_state(stream_id(gid))
+        assert s["closed"]["ending"]=="complete"
+        assert s["closed"]["logicalDispositions"]=={"c1":"failed","c2":"not_required","c3":"failed"}
+        assert s["liability"]=={"tokens":20,"cost_units":200}
+        with pytest.raises(ManifestDenied):rt.pause(gid,actor=GOV,command_id="after-close")
+        assert full_replay(store).aggregates[stream_id(gid)]==s
+
+def test_indeterminate_row_stop_releases_only_never_started_sibling():
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store,parallel=True);issue(svc,i,g,opts);rt=attach(svc,g,opts);gid=g["grantId"]
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve1")
+        rt.reserve(gid,"c2",actor=ACTOR,command_id="reserve2")
+        with pytest.raises(ManifestDenied,match="ROW_STOP_PREDICATE"):
+            rt.stop_row(gid,"r1",actor=GOV,command_id="premature")
+        assert failed_fixture(rt,store,gid,"c1",empty=True)["ending"]=="indeterminate"
+        rt.stop_row(gid,"r1",actor=GOV,command_id="stop-row")
+        s=store.require_state(stream_id(gid))
+        assert s["stoppedRows"]["r1"]["reason"]=="indeterminate"
+        assert s["attempts"]["c2"]["state"]=="never_dispatched_proven" and s["liability"]=={"tokens":10,"cost_units":100}
+        with pytest.raises(ManifestDenied):rt.reserve(gid,"c2-R1",actor=ACTOR,command_id="forbidden-reissue")
+        rt.reserve(gid,"c3",actor=ACTOR,command_id="reserve3")
+        failed_fixture(rt,store,gid,"c3")
+        rt.close_phase(gid,actor=GOV,command_id="close")
+        s=store.require_state(stream_id(gid));assert s["closed"]["ending"]=="halted"
+        assert s["closed"]["logicalDispositions"]=={"c1":"indeterminate","c2":"never_dispatched_proven","c3":"failed"}
+        assert full_replay(store).aggregates[stream_id(gid)]==s

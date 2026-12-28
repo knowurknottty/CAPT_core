@@ -10,7 +10,7 @@ import base64
 from ..manifest_execution_contract import _require, _integer, _string, digest, load_manifest, Liability
 from ..contracts import canonical_json
 from .. import manifest_phase_wire as wire
-from ..manifest_execution_admission import Attempt, evaluate_admission, OPEN, REISSUABLE
+from ..manifest_execution_admission import Attempt, evaluate_admission, OPEN, REISSUABLE, REISSUE_WINDOW_SECONDS
 
 KIND_STREAM="manhattan_offline_phase"
 EVENTS={
@@ -21,6 +21,9 @@ EVENTS={
     "ManifestPhaseWireClosed":"manifest_phase_observe",
     "ManifestPhaseRecovered":"manifest_phase_recover",
     "ManifestPhasePaused":"manifest_phase_pause",
+    "ManifestPhaseRowStopped":"manifest_phase_row_stop",
+    "ManifestPhaseOmitted":"manifest_phase_omit",
+    "ManifestPhaseClosed":"manifest_phase_close",
 }
 def stream_id(grant_id):
     return "manifest_phase-"+_string(grant_id)
@@ -63,6 +66,43 @@ def liability(m, records, wires=None):
         cost+=max(u,observed.get("observedCostUnits") or 0)
     return Liability(tokens,cost)
 
+def chain(call,records):
+    return [records[i] for i in (call.invocation_id,*call.reissues) if i in records]
+
+def row_stop_reason(m,records,row_id,now):
+    histories=[(c,chain(c,records)) for c in m.calls.values() if c.row_id==row_id]
+    if any(a.state=="indeterminate" for _,h in histories for a in h):return "indeterminate"
+    if any(h and h[-1].state in REISSUABLE and (len(h)==1+len(c.reissues)
+            or now>=h[0].reserved_at_epoch+REISSUE_WINDOW_SECONDS) for c,h in histories):
+        return "reissue_exhausted"
+    return None
+
+def finalizer_not_required(m,records,call):
+    workers=[c for c in m.calls.values() if c.row_id==call.row_id and c.call_role=="work"]
+    return call.call_role=="finalizer" and bool(workers) and all(
+        (h:=chain(c,records)) and h[-1].state=="failed" for c in workers)
+
+def closure(m,records,s,now):
+    _require(not any(a.state in OPEN for a in records.values()),"MEA_PHASE_OPEN_LIABILITY")
+    logical={}
+    stopped=s.get("stoppedRows",{})
+    for i,c in m.calls.items():
+        h=chain(c,records)
+        if i in s.get("omitted",{}): logical[i]="not_required"
+        elif h and h[-1].state in {"succeeded","failed","indeterminate"}:
+            _require(h[-1].state!="indeterminate" or s["paused"] or c.row_id in stopped,
+                     "MEA_PHASE_ROW_STOP_REQUIRED")
+            logical[i]=h[-1].state
+        elif c.row_id in stopped:
+            logical[i]="not_sent_row_stopped" if not h else h[-1].state
+        elif s["paused"]:
+            logical[i]="not_sent_phase_ended" if not h else h[-1].state
+        else: _require(False,"MEA_PHASE_UNFINISHED")
+    complete=not s["paused"] and not stopped and all(
+        v in {"succeeded","failed","not_required"} for v in logical.values())
+    return {"ending":"complete" if complete else "halted","closedEpoch":now,"logicalDispositions":logical}
+
+
 def reduce_event(current,event):
     typ=event["eventType"]
     now=_integer(event["nowEpoch"],1,253402300799)
@@ -76,6 +116,7 @@ def reduce_event(current,event):
         return s
     _require(current is not None and current["grantId"]==event["grantId"],"MEA_PHASE_STATE")
     s=deepcopy(current)
+    _require("closed" not in s,"MEA_PHASE_CLOSED")
     _require(now>=s["lastEpoch"],"MEA_PHASE_CLOCK_BACKWARD")
     m=project(s); records=attempts(s)
     wires=s.get("wires",{})
@@ -84,13 +125,14 @@ def reduce_event(current,event):
         _require(not s["paused"],"MEA_PHASE_PAUSED")
         i=event["attemptId"]
         evaluate_admission(m,attempt_id=i,now_epoch=now,revoked=False,attempts=records,
-                           omitted=frozenset(),stopped_rows=frozenset(),liability=liability(m,records,wires))
+                           omitted=frozenset(s.get("omitted",{})),stopped_rows=frozenset(s.get("stoppedRows",{})),liability=liability(m,records,wires))
         records[i]=Attempt("reserved",now)
     elif typ=="ManifestPhaseStarted":
         _require(not s["paused"] and now<m.expires_at_epoch,"MEA_PHASE_INACTIVE")
         i=event["attemptId"]
         _require(i in records and records[i].state=="reserved","MEA_PHASE_NOT_RESERVED")
         c=m.calls[m.attempts[i]]
+        _require(c.row_id not in s.get("stoppedRows",{}),"MEA_PHASE_ROW_STOPPED")
         for other,record in records.items():
             x=m.calls[m.attempts[other]]
             if x.row_id!=c.row_id: continue
@@ -120,6 +162,24 @@ def reduce_event(current,event):
                 proof=candidate.evidence_digest or digest(("offline-wire-close:"+s["grantId"]+":"+i+":"+str(now)).encode())
                 records[i]=Attempt(candidate.ending,records[i].reserved_at_epoch,now,proof,candidate.tokens,candidate.cost_units)
             if candidate.stop_phase:s.update(paused=True,pauseReason=s["pauseReason"] or candidate.reason)
+    elif typ=="ManifestPhaseRowStopped":
+        row=event["rowId"]
+        _require(row in m.rows and row not in s.get("stoppedRows",{}),"MEA_PHASE_ROW_STOP_STATE")
+        reason=row_stop_reason(m,records,row,now)
+        _require(reason is not None,"MEA_PHASE_ROW_STOP_PREDICATE")
+        s.setdefault("stoppedRows",{})[row]={"reason":reason,"epoch":now}
+        for i,a in records.items():
+            if a.state=="reserved" and m.calls[m.attempts[i]].row_id==row:
+                proof=digest(("offline-row-stop-v1:"+s["grantId"]+":"+i+":"+str(now)).encode())
+                records[i]=Attempt("never_dispatched_proven",a.reserved_at_epoch,now,proof,0,0)
+    elif typ=="ManifestPhaseOmitted":
+        i=event["invocationId"]
+        _require(i in m.calls and i not in s.get("omitted",{}),"MEA_PHASE_OMISSION_STATE")
+        c=m.calls[i]
+        _require(not chain(c,records) and finalizer_not_required(m,records,c),"MEA_PHASE_OMISSION_PREDICATE")
+        s.setdefault("omitted",{})[i]={"reason":"all_workers_failed","epoch":now}
+    elif typ=="ManifestPhaseClosed":
+        s["closed"]=closure(m,records,s,now)
     elif typ=="ManifestPhasePaused":
         _require(not s["paused"],"MEA_PHASE_PAUSED")
         s.update(paused=True,pauseReason="operator_pause")
