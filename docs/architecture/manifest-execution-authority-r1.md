@@ -112,3 +112,25 @@ include authentication, durable event replay and reservations, source parity
 for study manifests, continuation grants with phase-global attempt history,
 phase pause and first-event outcome classification, actual send fencing,
 provider receipt verification, and all runtime qualification gates.
+
+## R3 policy-only checkpoint
+
+The R0 policy now requires a typed per-attempt projection, phase and account
+liability, account budget ceilings and prior-grant attempt IDs. It computes
+both projected reservations using integer units, includes unknown components at
+full hold, rejects unknown usage on a passing probe, rejects earlier-grant
+attempt-ID reuse, and fences prior measured overruns. The account budget is
+explicitly assumed to include the phase and all other grants in the account's
+budget epoch. Projection completeness, attribution and atomic reservation are
+still RuntimeService responsibilities; a caller cannot self-attest these inputs.
+The study manifest's dollar ceiling must now equal the exact sum of call maxima.
+
+There is no new command, authenticated grant issuer, actual transport, durable
+reservation, or runtime wiring in this checkpoint. The next seam is the existing
+`RuntimeService.issue_grant_from_human_approval` and `reserve_use` pattern, with
+an EventStore aggregate-version fence spanning the grant, attempt identity and
+account liability. Existing `reserve_use` alone does not establish account-wide
+atomicity or protect the network send boundary. Dispatch replay must not reuse
+an earlier reservation receipt. A persisted pre-send marker needs independent
+recovery classification: after a crash at the send boundary, uncertainty must
+retain the hold, never authorize another send.

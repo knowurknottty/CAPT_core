@@ -4,7 +4,7 @@
 # regenerate:     python3 contracts/tools/generate.py
 # drift check:    python3 contracts/tools/check_drift.py
 # schema version: 1.0.0
-# source digest:  sha256:a5ad1c4c74b65188944bfbed63394c5b9459ada5f3d5eed8bfec79eb65393d31
+# source digest:  sha256:43015b8931a0a4b33327bc385411a273846ca41242ffa33fe1e29d3ab5e8c07e
 #
 # The JSON Schema source is normative (ADR-0101). Edits made here are
 # erased on the next generation and will fail the CI drift check.
@@ -518,6 +518,7 @@ class CheckpointManifest(object):
     delegateAssignmentVersions: List[StreamVersionEntry] = field(default_factory=list)
     humanApprovalVersions: List[StreamVersionEntry] = field(default_factory=list)
     labBoardVersions: List[StreamVersionEntry] = field(default_factory=list)
+    offlineProbeVersions: List[StreamVersionEntry] = field(default_factory=list)
     promptProposalVersions: List[StreamVersionEntry] = field(default_factory=list)
     replayForkVersions: List[StreamVersionEntry] = field(default_factory=list)
     sandboxLeaseVersions: List[StreamVersionEntry] = field(default_factory=list)
@@ -2209,6 +2210,90 @@ class MissionStateChangedPayload(object):
 
 
 @dataclass(frozen=True)
+class OfflineProbeAccountOpenedPayload(object):
+    """OfflineProbeAccountOpenedPayload"""
+
+    accountId: str
+    costLimit: int
+    eventType: Literal["OfflineProbeAccountOpened"]
+    tokenLimit: int
+
+
+@dataclass(frozen=True)
+class OfflineProbePausedPayload(object):
+    """OfflineProbePausedPayload"""
+
+    eventType: Literal["OfflineProbePaused"]
+    grantId: str
+    nowEpoch: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class OfflineProbePhaseAttachedPayload(object):
+    """OfflineProbePhaseAttachedPayload"""
+
+    actorId: str
+    eventType: Literal["OfflineProbePhaseAttached"]
+    grantId: str
+    manifestRaw: str
+    nowEpoch: int
+
+
+@dataclass(frozen=True)
+class OfflineProbeReservedPayload(object):
+    """OfflineProbeReservedPayload"""
+
+    attemptId: str
+    eventType: Literal["OfflineProbeReserved"]
+    grantId: str
+    nowEpoch: int
+
+
+@dataclass(frozen=True)
+class OfflineProbeSettledPayload(object):
+    """OfflineProbeSettledPayload"""
+
+    attemptId: str
+    eventType: Literal["OfflineProbeSettled"]
+    evidenceDigest: Optional[str]
+    grantExpiredAtSettlement: bool
+    grantId: str
+    grantStateAtSettlement: str
+    grantVersionAtSettlement: int
+    nowEpoch: int
+    outcome: str
+    reason: str
+    reportedCostUnits: Optional[int]
+    reportedTokens: Optional[int]
+    recovered: Optional[bool] = None
+
+
+@dataclass(frozen=True)
+class OfflineProbeStartedPayload(object):
+    """OfflineProbeStartedPayload"""
+
+    attemptId: str
+    eventType: Literal["OfflineProbeStarted"]
+    grantId: str
+    nowEpoch: int
+    requestDigest: Digest
+    streamMode: Optional[Literal["offline_pipe_sse"]] = None
+
+
+@dataclass(frozen=True)
+class OfflineProbeWireChunkPayload(object):
+    """OfflineProbeWireChunkPayload"""
+
+    attemptId: str
+    dataBase64: str
+    eventType: Literal["OfflineProbeWireChunk"]
+    grantId: str
+    nowEpoch: int
+    sequence: int
+
+
+@dataclass(frozen=True)
 class PolicyEvaluatedPayload(object):
     """PolicyEvaluatedPayload"""
 
@@ -2365,7 +2450,7 @@ class ToolExecutionTerminatedPayload(object):
 
 
 # discriminated on 'eventType'
-EventPayload = Union[MissionCreatedPayload, PolicyEvaluatedPayload, MissionStateChangedPayload, CheckpointCreatedPayload, MissionResumedPayload, TaskCreatedPayload, TaskTransitionedPayload, TaskResultSubmittedPayload, CapabilityGrantedPayload, CapabilityLeaseActivatedPayload, CapabilityUseReservedPayload, CapabilityUseFinalizedPayload, CapabilityReservationReconciledPayload, CapabilityGrantRevokedPayload, CapabilityLeaseRevokedPayload, DriverRunCreatedPayload, DriverRunStateChangedPayload, DriverRunDispatchBoundaryRecordedPayload, ClaimCreatedPayload, EvidenceRecordedPayload, ClaimVerifiedPayload, ClaimGuardDecidedPayload, HumanApprovalRequestedPayload, HumanApprovalDecidedPayload, HumanApprovalRevokedPayload, HumanApprovalConsumedPayload, HumanApprovalConsumedForCapabilityPayload, ArtifactPromotionPreparedPayload, ArtifactPromotionAuthorizedPayload, ArtifactPromotionAdoptedPayload, ArtifactPromotionDiscardedPayload, CohortCreatedPayload, CohortSnapshotPersistedPayload, CohortSteeredPayload, CouncilAdmittedPayload, CouncilAnalysisRecordedPayload, ReplayForkCreatedPayload, ToolExecutionPreparedPayload, ToolExecutionAdmittedPayload, ToolExecutionDispatchingPayload, ToolExecutionEffectObservedPayload, ToolExecutionSettlingPayload, ToolExecutionTerminatedPayload, PromptProposalCreatedPayload, PromptProposalRevisedPayload, PromptProposalCancelledPayload, BotRegisteredPayload, CognitiveCandidateProposedPayload, CognitiveCandidateDecidedPayload, SkillCandidateCreatedPayload, SkillCandidateTransitionedPayload, LabBoardItemCreatedPayload, LabBoardItemTransitionedPayload, DelegateAssignedPayload, DelegateAssignmentTransitionedPayload, CloudflareResourceAdoptionApprovalConsumedPayload, CloudflareResourceBindingCreatedPayload, SandboxLeaseReservedPayload, SandboxLeaseTransitionedPayload, MeetingLedgerBoundPayload, MeetingConvenedPayload, MeetingJoinedPayload, MeetingContributionRecordedPayload, MeetingEndedPayload]
+EventPayload = Union[OfflineProbeAccountOpenedPayload, OfflineProbePhaseAttachedPayload, OfflineProbeReservedPayload, OfflineProbeStartedPayload, OfflineProbeWireChunkPayload, OfflineProbeSettledPayload, OfflineProbePausedPayload, MissionCreatedPayload, PolicyEvaluatedPayload, MissionStateChangedPayload, CheckpointCreatedPayload, MissionResumedPayload, TaskCreatedPayload, TaskTransitionedPayload, TaskResultSubmittedPayload, CapabilityGrantedPayload, CapabilityLeaseActivatedPayload, CapabilityUseReservedPayload, CapabilityUseFinalizedPayload, CapabilityReservationReconciledPayload, CapabilityGrantRevokedPayload, CapabilityLeaseRevokedPayload, DriverRunCreatedPayload, DriverRunStateChangedPayload, DriverRunDispatchBoundaryRecordedPayload, ClaimCreatedPayload, EvidenceRecordedPayload, ClaimVerifiedPayload, ClaimGuardDecidedPayload, HumanApprovalRequestedPayload, HumanApprovalDecidedPayload, HumanApprovalRevokedPayload, HumanApprovalConsumedPayload, HumanApprovalConsumedForCapabilityPayload, ArtifactPromotionPreparedPayload, ArtifactPromotionAuthorizedPayload, ArtifactPromotionAdoptedPayload, ArtifactPromotionDiscardedPayload, CohortCreatedPayload, CohortSnapshotPersistedPayload, CohortSteeredPayload, CouncilAdmittedPayload, CouncilAnalysisRecordedPayload, ReplayForkCreatedPayload, ToolExecutionPreparedPayload, ToolExecutionAdmittedPayload, ToolExecutionDispatchingPayload, ToolExecutionEffectObservedPayload, ToolExecutionSettlingPayload, ToolExecutionTerminatedPayload, PromptProposalCreatedPayload, PromptProposalRevisedPayload, PromptProposalCancelledPayload, BotRegisteredPayload, CognitiveCandidateProposedPayload, CognitiveCandidateDecidedPayload, SkillCandidateCreatedPayload, SkillCandidateTransitionedPayload, LabBoardItemCreatedPayload, LabBoardItemTransitionedPayload, DelegateAssignedPayload, DelegateAssignmentTransitionedPayload, CloudflareResourceAdoptionApprovalConsumedPayload, CloudflareResourceBindingCreatedPayload, SandboxLeaseReservedPayload, SandboxLeaseTransitionedPayload, MeetingLedgerBoundPayload, MeetingConvenedPayload, MeetingJoinedPayload, MeetingContributionRecordedPayload, MeetingEndedPayload]
 
 
 class EventType(str, Enum):
@@ -2435,6 +2520,13 @@ class EventType(str, Enum):
     MEETINGJOINED = "MeetingJoined"
     MEETINGCONTRIBUTIONRECORDED = "MeetingContributionRecorded"
     MEETINGENDED = "MeetingEnded"
+    OFFLINEPROBEACCOUNTOPENED = "OfflineProbeAccountOpened"
+    OFFLINEPROBEPHASEATTACHED = "OfflineProbePhaseAttached"
+    OFFLINEPROBERESERVED = "OfflineProbeReserved"
+    OFFLINEPROBESTARTED = "OfflineProbeStarted"
+    OFFLINEPROBEWIRECHUNK = "OfflineProbeWireChunk"
+    OFFLINEPROBESETTLED = "OfflineProbeSettled"
+    OFFLINEPROBEPAUSED = "OfflineProbePaused"
 
 
 @dataclass(frozen=True)

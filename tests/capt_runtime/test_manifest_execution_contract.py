@@ -86,7 +86,7 @@ class TestManifestContract(unittest.TestCase):
 
     def test_invalid_root(self):
         for key, value in [("version", True), ("logical_ceiling", False),
-                           ("token_ceiling", -1), ("cost_ceiling_units", 299),
+                           ("token_ceiling", -1), ("cost_ceiling_units", 299), ("cost_ceiling_units", 300000),
                            ("token_ceiling", 29), ("token_ceiling", 31), ("attempt_ceiling", 8),
                            ("logical_ceiling", 4), ("max_open_tasks", 3),
                            ("max_open_calls", 4), ("compiler_hash", "UNSET"),
@@ -144,6 +144,43 @@ class TestManifestContract(unittest.TestCase):
         obj = candidate()
         obj["rows"][1]["task_sequence"] = 3
         with self.assertRaisesRegex(ManifestDenied, "TASK_GAP"):
+            load(obj)
+
+    def test_unique_call_sequence(self):
+        obj = candidate()
+        obj["calls"][1]["call_sequence"] = 1
+        with self.assertRaisesRegex(ManifestDenied, "MANIFEST_CALL_SEQUENCE"):
+            load(obj)
+
+    def test_work_immediate_ancestor_required(self):
+        obj = candidate()
+        obj["calls"][1]["parents"] = []
+        with self.assertRaisesRegex(ManifestDenied, "MANIFEST_CHAIN_ANCESTRY"):
+            load(obj)
+
+    def test_work_fallback_required(self):
+        obj = candidate()
+        obj["calls"][2] = dict(obj["calls"][2], row_id="r1", wave=3, step=3, parents=["c2"])
+        obj["rows"] = obj["rows"][:1]
+        obj["max_open_tasks"] = 1
+        with self.assertRaisesRegex(ManifestDenied, "MANIFEST_CHAIN_ANCESTRY"):
+            load(obj)
+        obj["calls"][2]["fallbacks"] = ["c1"]
+        self.assertEqual(load(obj).calls["c3"].fallbacks, ("c1",))
+
+    def test_finalizer_order_and_ancestry(self):
+        obj = candidate()
+        obj["rows"] = obj["rows"][:1]
+        obj["max_open_tasks"] = 1
+        obj["calls"][1].update(wave=1, step=1, chain_index=2, parents=[])
+        obj["calls"][2].update(row_id="r1", wave=2, step=1, chain_index=0,
+            call_role="finalizer", role_id="finalizer", artifact_order=["C2", "C1"], parents=["c2", "c1"])
+        self.assertEqual(load(obj).calls["c3"].parents, ("c2", "c1"))
+        obj["calls"][2]["parents"] = ["c1", "c2"]
+        with self.assertRaisesRegex(ManifestDenied, "MANIFEST_FINALIZER_ANCESTRY"):
+            load(obj)
+        obj["calls"][2]["artifact_order"] = ["C1"]
+        with self.assertRaisesRegex(ManifestDenied, "MANIFEST_ARTIFACT_ORDER"):
             load(obj)
 
     def test_unset_bundle_not_a_manifest(self):
@@ -365,6 +402,12 @@ class TestAdmissionPolicy(unittest.TestCase):
         with self.assertRaisesRegex(ManifestDenied, "ROW_ORDER"):
             self.admit("c3")
         self.assertEqual(self.admit("c3", attempts={"c1": self.done, "c2": self.done}).attempt_id, "c3")
+
+    def test_zero_proof_cannot_report_nonzero_usage(self):
+        for state in ("refused_zero_proven", "never_dispatched_proven"):
+            for t, c in ((1, 0), (0, 1)):
+                with self.subTest(state=state, tokens=t, cost=c), self.assertRaisesRegex(ManifestDenied, "MEA_ZERO_PROOF_CONFLICT"):
+                    Attempt(state, self.now-3, self.now-2, H, t, c)
 
     def test_impossible_reissue_history(self):
         bad = Attempt("refused_zero_proven", self.now-4, self.now-2, H)

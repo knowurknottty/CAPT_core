@@ -11,7 +11,7 @@ explicit service method here, so cross-aggregate coupling is enumerable.
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from . import commands
 from .aggregates import (
@@ -51,12 +51,16 @@ class RuntimeService(object):
         appends: List[AppendRequest],
         metadata: Dict[str, Any],
         dispatch: bool = True,
+        *, expected_versions: Optional[Dict[str, int]] = None,
+        authority_precommit: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         result = self.store.commit_command(
             appends,
             metadata["idempotencyKey"],
             metadata["operationFingerprint"],
             metadata["commandId"],
+            **({"expected_versions": expected_versions} if expected_versions else {}),
+            **({"authority_precommit": authority_precommit} if authority_precommit else {}),
         )
         if dispatch:
             # Strictly AFTER commit returns (spec invariant 10).
@@ -1062,6 +1066,63 @@ class RuntimeService(object):
             "grantState": grant_state["grantState"],
         }
 
+    def issue_offline_probe_grant(
+        self, request_id: str, grant: Dict[str, Any], metadata: Dict[str, Any],
+        *, use_id: str, manifest_raw: bytes, call_bytes: bytes,
+        prompt_bytes: bytes, settings_bytes: bytes, model_key: str,
+        provider_name: str, expected_precision: str, running_commit: str,
+        manifest_id: str, credential_identity: str, account_identity: str,
+        expires_at_epoch: int, max_open: int, expected_actor_id: str,
+        now_epoch: int, accepted_model_names: tuple[str, ...] | None = None,
+        deadline_ceiling_seconds: int = 10800,
+    ) -> Dict[str, Any]:
+        """Commit an exact offline R0 grant, without creating a dispatch lease.
+
+        Trusted in-process development boundary only. The serving commit,
+        epoch and account identities still need host-side attestation before
+        a live admission command can be exposed.
+        """
+        from .manifest_probe_authority import (
+            KIND, utc_timestamp, validate_grant, verify_manifest,
+        )
+        from .manifest_execution_contract import _require
+
+        require("CapabilityGrant", grant)
+        require("CommandMetadata", metadata)
+        require_authority("issue_grant", metadata["actor"]["kind"])
+        with self.store.authority_section():
+            approval = self.store.require_state(HumanApprovalAggregate.stream_id(request_id))
+            commitments = approval.get("externalCommitments") or []
+            _require(len(commitments) == 1 and commitments[0].get("kind") == KIND,
+                     "R0_APPROVAL_COMMITMENT_REQUIRED")
+            verify_manifest(
+                manifest_raw, call_bytes=call_bytes, prompt_bytes=prompt_bytes,
+                settings_bytes=settings_bytes, model_key=model_key,
+                provider_name=provider_name, expected_precision=expected_precision,
+                running_commit=running_commit, expected_digest=commitments[0]["digest"],
+                manifest_id=manifest_id, credential_identity=credential_identity,
+                account_identity=account_identity, expires_at_epoch=expires_at_epoch,
+                max_open=max_open, accepted_model_names=accepted_model_names,
+                deadline_ceiling_seconds=deadline_ceiling_seconds,
+            )
+            validate_grant(
+                grant, approval, raw=manifest_raw, manifest_id=manifest_id,
+                expires_at_epoch=expires_at_epoch, now_epoch=now_epoch,
+                expected_actor_id=expected_actor_id,
+            )
+            _require(metadata["issuedAt"] == utc_timestamp(now_epoch)
+                     and grant["issuedAt"] == metadata["issuedAt"]
+                     and grant["validFrom"] == metadata["issuedAt"],
+                     "R0_ISSUE_TIME")
+            return self.issue_grant_from_human_approval(
+                request_id, grant, metadata, use_id=use_id, now=utc_timestamp(now_epoch),
+            )
+
+    def offline_probe_runtime(self, *, running_commit: str, clock):
+        """Trusted in-process qualification surface; no live provider adapter."""
+        from .manifest_probe_runtime import OfflineProbeRuntime
+        return OfflineProbeRuntime(self, running_commit=running_commit, clock=clock)
+
     def activate_lease(
         self, lease: Dict[str, Any], metadata: Dict[str, Any]
     ) -> Dict[str, Any]:
@@ -1073,6 +1134,9 @@ class RuntimeService(object):
 
         stream = CapabilityAggregate.stream_id(lease["grantId"])
         expected = self.store.aggregate_version(stream)
+        from .manifest_probe_authority import CAPABILITY
+        if self.store.require_state(stream).get("capabilityId") == CAPABILITY:
+            raise AuthorityViolation("OFFLINE_PROBE_GENERIC_LEASE_FORBIDDEN")
         state = CapabilityAggregate.activate_lease(
             self.store.require_state(stream), lease
         )

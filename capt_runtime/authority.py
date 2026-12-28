@@ -28,6 +28,16 @@ _PERMITTED: Dict[str, FrozenSet[str]] = {
     "revoke": frozenset({GOVERNANCE, HUMAN}),
     "activate_lease": frozenset({GOVERNANCE}),
     "reserve_use": frozenset({EXECUTION}),
+    "offline_probe_open_account": frozenset({GOVERNANCE}),
+    "offline_probe_attach": frozenset({GOVERNANCE}),
+    "offline_probe_reserve": frozenset({EXECUTION}),
+    "offline_probe_start": frozenset({EXECUTION}),
+    "offline_probe_wire_chunk": frozenset({EXECUTION}),
+    "offline_probe_settle": frozenset({EXECUTION}),
+    "offline_probe_pause": frozenset({GOVERNANCE, HUMAN}),
+    "offline_probe_worker_stop": frozenset({EXECUTION}),
+    "offline_probe_observe_stop": frozenset({GOVERNANCE, HUMAN, EXECUTION}),
+    "offline_probe_recover": frozenset({GOVERNANCE}),
     "finalize_use": frozenset({EXECUTION}),
     # Closing an unresolved reservation records a finding about the outside
     # world that no automated actor can make (invariant 12).
