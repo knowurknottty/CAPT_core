@@ -455,6 +455,8 @@ def _http_observation(state, p, plan, c, attempt, event, now):
         if h.get("providerTransport"):
             from ..manifest_provider_transport import provider_request_header
             m,_=project(p["manifestRaw"])
+            _require(c.role=="probe" or all(p["attempts"].get(row.invocation_id,{}).get("startedEpoch") is not None
+                     for row in plan.calls.values() if row.role!="probe"),"R0_BURST_PRESTART_REQUIRED")
             _require(event["publicHeaderDigest"]==digest(provider_request_header(size))
                      and event["accountIdentity"]==m["account_identity"]
                      and event["credentialIdentity"]==m["credential_identity"],"HTTP_PROVIDER_REQUEST_BINDING")

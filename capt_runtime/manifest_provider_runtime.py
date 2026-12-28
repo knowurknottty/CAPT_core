@@ -15,7 +15,7 @@ from .aggregates.offline_probe import STREAM,project
 from .aggregates import CapabilityAggregate,HumanApprovalAggregate
 from .manifest_execution_contract import ManifestDenied, _require, digest
 from .manifest_external_approval import ApprovalVerifier
-from .manifest_probe_runtime import OfflineProbeRuntime,verify_bound_provider
+from .manifest_probe_runtime import OfflineProbeRuntime,verify_bound_provider,close_transports
 from .manifest_provider_authority import verify_provider_manifest
 from .manifest_provider_transport import DirectHTTPSRequest,open_service_credential,resolve_fixed_host,provider_lookup_header
 
@@ -98,6 +98,7 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
             _require(attempt_id in plan.calls and p["attempts"].get(attempt_id,{}).get("state")=="reserved",
                      "R0_RESERVATION_MISSING")
             call=plan.calls[attempt_id]
+            _require(call.role=="probe","R0_BURST_REQUIRED")
             _require(type(body) is bytes and digest(body)==call.request_hash,"R0_REQUEST_DIGEST")
         transport=DirectHTTPSRequest(self._credential(m))
         owned=False
@@ -123,6 +124,60 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
                 with self._owned_streams_lock:
                     self._owned_streams.pop((grant_id,attempt_id),None)
             transport.close()
+
+
+    def execute_provider_burst(self,grant_id,*,requests,actor,command_id):
+        """Exactly 96 pre-reserved rows; one DNS observation, owned TLS peers.
+
+        No caller-supplied connection, address or response. No HTTP send
+        until every TLS connection qualifies and every start is durable.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+        from .aggregates.offline_probe import _account_fenced
+        from .manifest_provider_transport import provider_request_header
+        entries=tuple(requests)
+        with self.store.authority_section():
+            state=self.store.require_state(STREAM)
+            p=state["phases"][grant_id]
+            m,plan=project(p["manifestRaw"])
+            self._guard_grant(grant_id,p,self._now())
+            _require(actor==("execution_plane",p["actorId"]) and not p["paused"]
+                     and not self._storage_fenced.is_set(),"R0_DISPATCH_FENCED")
+            _require(not _account_fenced(state,p["accountId"]),"R0_ACCOUNT_FENCED")
+            expected=tuple(c for c in sorted(plan.calls.values(),key=lambda c:c.sequence) if c.role!="probe")
+            _require(len(entries)==len(expected)==96 and m["max_open"]==96,"R0_BURST_SIZE")
+            _require(all(type(entry) is tuple and len(entry)==2 for entry in entries),"R0_BURST_ENTRY")
+            for (i,body),c in zip(entries,expected):
+                _require(i==c.invocation_id and type(body) is bytes and digest(body)==c.request_hash
+                         and p["attempts"].get(i,{}).get("state")=="reserved","R0_BURST_BINDING")
+                provider_request_header(len(body))
+        credential=self._credential(m)
+        owned_entries=tuple((i,body,DirectHTTPSRequest(credential)) for i,body in entries)
+        owned=False
+        try:
+            with self._owned_streams_lock:
+                _require(all((grant_id,i) not in self._owned_streams for i,_,_ in owned_entries),
+                         "R0_PROVIDER_TRANSPORT_OWNER")
+                self._owned_streams.update({(grant_id,i):t for i,_,t in owned_entries})
+                owned=True
+            deadline=time.monotonic()+10
+            resolution=resolve_fixed_host(deadline=deadline)
+            with ThreadPoolExecutor(max_workers=96) as pool:
+                tasks=[pool.submit(t.connect,resolution,deadline=deadline) for _,_,t in owned_entries]
+                for task in tasks: task.result()
+            return self._execute_burst(grant_id,requests=owned_entries,actor=actor,
+                                       command_id=command_id,https=True,provider=True)
+        except Exception as primary:
+            if owned:
+                self._record_worker_fault(grant_id,actor,command_id+"-provider-burst",primary)
+            raise
+        finally:
+            if owned:
+                with self._owned_streams_lock:
+                    for i,_,t in owned_entries:
+                        if self._owned_streams.get((grant_id,i)) is t:
+                            self._owned_streams.pop((grant_id,i),None)
+            close_transports(t for _,_,t in owned_entries)
 
     def execute_provider_lookup(self,grant_id,attempt_id,*,actor,command_id):
         """Exact read-only GET for a ledger-owned generation, never caller-selected.

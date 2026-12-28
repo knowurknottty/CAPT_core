@@ -339,3 +339,162 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
             assert proof["publicHeaderDigest"]==digest(pt.provider_request_header(len(body)))
         assert secret.decode() not in repr(state) and digest(secret) not in repr(state)
         assert full_replay(store).aggregates[STREAM]==state
+
+
+@pytest.mark.parametrize("lane",["socketpair","tcp","prestart-pause","mixed"])
+def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
+    """Three actual probe streams followed by 96 exact concurrent requests.
+
+    Local TCP is the strongest test lane. Socketpair substitutes transport
+    connection/response constructors only, retaining TLS, actual HTTP bytes,
+    runtime send ownership, parsed results, and replay. No provider network.
+    """
+    import socket,threading,ssl,json
+    from types import SimpleNamespace
+    from capt_runtime import manifest_provider_runtime as pr,manifest_provider_transport as pt
+    from capt_runtime.aggregates.offline_probe import STREAM,account_liability
+    from capt_runtime.offline_probe_http import OfflineHTTPResponse
+    from test_manifest_https_fixture import contexts
+    from test_manifest_probe_stream import stream,frame
+    with closing(EventStore(":memory:")) as store:
+        rt,g,c,plan,secret,actor,gov=_reserved_provider(store,tmp_path/"private")
+        client,server,der=contexts(tmp_path,hostname="openrouter.ai")
+        server.num_tickets=0
+        received={}; errors=[]; threads=[]; lock=threading.Lock()
+        barrier=threading.Barrier(96,timeout=45)
+        by_body={row.request_bytes:int(row.invocation_id.split("-")[-1]) for row in plan.calls.values()}
+        lookup_count=[]
+        def peer(raw):
+            n=None
+            try:
+                raw.settimeout(60)
+                with server.wrap_socket(raw,server_side=True) as sock,sock.makefile("rb") as rd:
+                    sock.settimeout(60)
+                    first=rd.readline()
+                    if not first:return
+                    assert first==b"POST /api/v1/chat/completions HTTP/1.1\r\n"
+                    hdr={}
+                    while True:
+                        line=rd.readline()
+                        assert line
+                        if line==b"\r\n":break
+                        k,v=line.split(b":",1); assert k not in hdr; hdr[k]=v.strip()
+                    assert hdr[b"Authorization"]==b"Bearer "+secret and hdr[b"Host"]==b"openrouter.ai"
+                    data=rd.read(int(hdr[b"Content-Length"])); n=by_body[data]
+                    with lock:
+                        assert n not in received
+                        received[n]=data
+                    if n>3: barrier.wait()
+                    gid=f"gen-fixture-{n:03}".encode()
+                    raw_sse=stream(SimpleNamespace(plan=plan)).replace(b"gen-fixture-001",gid)
+                    def http(status,b,ctype="application/json",extra=0):
+                        return f"HTTP/1.1 {status} Fixture\r\nContent-Type: {ctype}\r\n".encode()+b"X-Generation-Id: "+gid+b"\r\n"+f"Content-Length: {len(b)+extra}\r\n\r\n".encode()+b
+                    response=http(200,raw_sse,"text/event-stream")
+                    if lane=="mixed":
+                        def error(status,**metadata):
+                            return json.dumps({"error":{"code":status,"message":"synthetic","metadata":metadata}}).encode()
+                        text=frame({"id":gid.decode(),"choices":[{"delta":{"content":"hi"},"finish_reason":None}]})
+                        bad=frame({"id":gid.decode(),"error":{"code":502,"message":"x"},"choices":[{"delta":{"content":""},"finish_reason":"error"}]})
+                        if n==4: response=http(429,error(429,error_type="rate_limit_exceeded"))
+                        elif n==5: response=http(429,error(429,error_type="rate_limit_exceeded",provider_code="rate_limited"))
+                        elif n==6: response=http(502,error(502))
+                        elif n==7: return
+                        elif n==8: response=http(200,text,"text/event-stream",500)
+                        elif n==9: response=http(200,bad,"text/event-stream")
+                        elif n==10: response=http(200,text+bad,"text/event-stream")
+                        elif n==11: response=http(403,error(403,error_type="content_policy_violation"))
+                    sock.sendall(response)
+            except (BrokenPipeError,ConnectionResetError) as exc:
+                if lane!="prestart-pause" or n is not None: errors.append(exc)
+            except BaseException as exc: errors.append(exc)
+            finally: raw.close()
+        def launch(raw):
+            t=threading.Thread(target=peer,args=(raw,),daemon=True)
+            with lock: threads.append(t)
+            t.start()
+        listener=None; acceptor=None
+        if lane=="tcp":
+            listener=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+            try: listener.bind(("127.0.0.1",0))
+            except PermissionError:
+                listener.close()
+                pytest.skip("host denies local TCP bind; 99-call joined path requires qualified isolated host")
+            listener.listen(128); listener.settimeout(60)
+            addr=listener.getsockname()
+            def accept():
+                try:
+                    for _ in range(99):
+                        raw,_=listener.accept(); launch(raw)
+                except BaseException as exc: errors.append(exc)
+            acceptor=threading.Thread(target=accept,daemon=True); acceptor.start()
+            monkeypatch.setattr(pt,"_public_address",lambda f,a:(f,a)==(socket.AF_INET,addr))
+            monkeypatch.setattr(pt,"_tls_context",lambda:client)
+            resolution=(socket.AF_INET,addr)
+        else:
+            resolution=(socket.AF_INET,("1.1.1.1",443))
+            def connect(req,resolution,*,deadline):
+                left,right=socket.socketpair()
+                launch(right)
+                left.settimeout(10)
+                sock=client.wrap_socket(left,server_hostname="openrouter.ai")
+                req._sock=sock
+                assert sock.context.check_hostname and sock.context.verify_mode==ssl.CERT_REQUIRED
+                req._peer={"tlsHost":sock.server_hostname,"tlsVersion":sock.version(),"tlsPeerDigest":digest(sock.getpeercert(binary_form=True))}
+                req._connect_attempted=True
+            monkeypatch.setattr(pt.DirectHTTPSRequest,"connect",connect)
+            monkeypatch.setattr(pt,"_ProviderHTTPResponse",OfflineHTTPResponse)
+        def resolve(**kw):
+            lookup_count.append(1)
+            return resolution
+        monkeypatch.setattr(pr,"resolve_fixed_host",resolve)
+        try:
+            for n in range(1,4):
+                i=f"fixture-{n}"
+                if n>1: rt.reserve(g,i,actor=actor,command_id=f"reserve-{n}")
+                result=rt.execute_provider_request(g,i,body=plan.calls[i].request_bytes,actor=actor,command_id=f"probe-{n}")
+                assert result["probePassed"]
+            entries=tuple((f"fixture-{n}",plan.calls[f"fixture-{n}"].request_bytes) for n in range(4,100))
+            for n,(i,_) in enumerate(entries,4): rt.reserve(g,i,actor=actor,command_id=f"reserve-{n}")
+            before=store.head_sequence()
+            with pytest.raises(ManifestDenied,match="R0_BURST_REQUIRED"):
+                rt.execute_provider_request(g,entries[0][0],body=entries[0][1],actor=actor,command_id="single-burst")
+            with pytest.raises(ManifestDenied,match="R0_BURST_BINDING"):
+                rt.execute_provider_burst(g,requests=entries[::-1],actor=actor,command_id="reversed")
+            assert store.head_sequence()==before and len(lookup_count)==3
+            if lane=="prestart-pause":
+                start=rt.start
+                def paused_start(*a,**kw):
+                    result=start(*a,**kw)
+                    if a[1]=="fixture-99": rt.pause(g,actor=gov,command_id="pause-before-release")
+                    return result
+                monkeypatch.setattr(rt,"start",paused_start)
+            receipts=rt.execute_provider_burst(g,requests=entries,actor=actor,command_id="burst")
+            assert len(receipts)==96 and len(lookup_count)==4
+        finally:
+            if listener is not None: listener.close()
+            if acceptor is not None: acceptor.join(10)
+            for t in threads: t.join(10)
+        assert all(not t.is_alive() for t in threads) and not errors
+        state=store.require_state(STREAM); p=state["phases"][g]
+        assert len(p["dispositions"])==(96 if lane=="mixed" else 99)
+        if lane=="mixed":
+            from collections import Counter
+            endings=Counter((a["receipt"] or {}).get("ending",a["state"]) for a in p["attempts"].values())
+            assert endings=={"valid":91,"reissue_exhausted":2,"record_wait":3,"indeterminate":2,"failed":1}
+            assert not p["paused"] and set(received)==set(range(1,100))
+            before=account_liability(state,"fixture-account")
+            rt.clock=lambda:ISSUED+600
+            assert len(rt.reconcile_http_waits(actor=gov,command_id="expire"))==3
+            state=store.require_state(STREAM); p=state["phases"][g]
+            assert len(p["dispositions"])==99 and account_liability(state,"fixture-account")==before
+        elif lane=="prestart-pause":
+            assert set(received)=={1,2,3}
+            assert all(p["dispositions"][i]=="reissue_exhausted" for i,_ in entries)
+            assert all(p["attempts"][i]["http"]["request"] is None for i,_ in entries)
+            assert account_liability(state,"fixture-account").tokens==300
+        else:
+            assert set(received)==set(range(1,100)) and len(threads)==99
+            assert all(a["receipt"]["ending"]=="valid" for a in p["attempts"].values())
+            assert account_liability(state,"fixture-account").tokens==9900
+        assert secret.decode() not in repr(state) and digest(secret) not in repr(state)
+        assert full_replay(store).aggregates[STREAM]==state

@@ -527,6 +527,12 @@ class OfflineProbeRuntime:
                 phase = state["phases"][grant_id]
                 fresh = self._now()
                 self._guard_grant(grant_id, phase, fresh)
+                if phase["attempts"][attempt_id]["http"].get("providerTransport"):
+                    _,plan=project(phase["manifestRaw"])
+                    call=plan.calls[attempt_id]
+                    _require(call.role=="probe" or all(
+                        phase["attempts"].get(c.invocation_id,{}).get("startedEpoch") is not None
+                        for c in plan.calls.values() if c.role!="probe"),"R0_BURST_PRESTART_REQUIRED")
                 _require(not self._storage_fenced.is_set() and (local_stop is None or not local_stop.is_set())
                          and not _account_fenced(state,phase["accountId"])
                          and not phase["paused"] and fresh >= phase["lastEpoch"]
@@ -758,7 +764,8 @@ class OfflineProbeRuntime:
         with self._owned_streams_lock:
             _require(self._owned_streams.get((grant_id, attempt_id)) is transport
                      and not transport.started, "WIRE_UNSENT_PROOF")
-        if type(transport) is OfflineHTTPRequest:
+        from .manifest_provider_transport import DirectHTTPSRequest
+        if type(transport) in {OfflineHTTPRequest,DirectHTTPSRequest}:
             transport.close()
             self._http_event(grant_id, attempt_id, "unsent", actor=actor, command_id=command_id)
             return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
@@ -781,7 +788,7 @@ class OfflineProbeRuntime:
         """Exact 96-wide local TLS burst; never a provider-enabled grant."""
         return self._execute_burst(grant_id, requests=requests, actor=actor, command_id=command_id, https=True)
 
-    def _execute_burst(self, grant_id, *, requests, actor, command_id, https):
+    def _execute_burst(self, grant_id, *, requests, actor, command_id, https, provider=False):
         entries = tuple(requests)
         phase = self.store.require_state(STREAM)["phases"][grant_id]
         m, plan = project(phase["manifestRaw"])
@@ -789,9 +796,18 @@ class OfflineProbeRuntime:
                          if c.role != "probe")
         _require(len(entries) == len(expected) == 96 and m["max_open"] == 96, "R0_BURST_SIZE")
         _require(all(type(entry) is tuple and len(entry) == 3 for entry in entries), "R0_BURST_ENTRY")
-        _require(all(type(t) is OfflineHTTPRequest and t._tls and t._peer is None
-                     if https else type(t) is OfflinePipe for _, _, t in entries)
-                 and len({id(t) for _, _, t in entries}) == len(entries), "WIRE_TRANSPORT_ONLY")
+        from .manifest_provider_transport import DirectHTTPSRequest
+        _require(provider==(m.get("mode")=="provider-only"),"R0_PROVIDER_STREAM_MODE")
+        if provider:
+            _require(https and all(type(t) is DirectHTTPSRequest and t._peer is not None
+                                   for _,_,t in entries),"R0_PROVIDER_TRANSPORT_OWNER")
+            with self._owned_streams_lock:
+                _require(all(self._owned_streams.get((grant_id,i)) is t for i,_,t in entries),
+                         "R0_PROVIDER_TRANSPORT_OWNER")
+        else:
+            _require(all(type(t) is OfflineHTTPRequest and t._tls and t._peer is None
+                         if https else type(t) is OfflinePipe for _, _, t in entries),"WIRE_TRANSPORT_ONLY")
+        _require(len({id(t) for _,_,t in entries})==len(entries),"WIRE_TRANSPORT_ONLY")
         owned_starts = set()
         try:
             _require(all(i == c.invocation_id and type(body) is bytes and digest(body) == c.request_hash
@@ -815,7 +831,7 @@ class OfflineProbeRuntime:
                         primary._r0_cleanup_errors = (*getattr(primary, "_r0_cleanup_errors", ()), type(secondary).__name__)
 
             try:
-                if https:
+                if https and not provider:
                     # TLS handshakes only, with no request body before all
                     # connections are qualified and all starts are durable.
                     for (_, body, transport), c in zip(entries, expected):
@@ -824,7 +840,8 @@ class OfflineProbeRuntime:
                 for (i, body, transport), c in zip(entries, expected):
                     self.start(grant_id, i, body=body, actor=actor,
                                command_id=command_id+"-"+str(c.sequence)+"-start",
-                               stream_mode="offline_https_request_v3" if https else "offline_pipe_sse_v2")
+                               stream_mode=("provider_https_v1" if provider else
+                                            "offline_https_request_v3" if https else "offline_pipe_sse_v2"))
                     with self._owned_streams_lock:
                         self._owned_streams[(grant_id, i)] = transport
                     owned_starts.add(i)
