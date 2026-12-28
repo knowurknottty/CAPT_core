@@ -468,6 +468,29 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
                     assert store.require_state(STREAM)["phases"][g]["attempts"][c]["receipt"]["probePassed"]
                     rt.reserve(g,"fixture-2",actor=actor,command_id="gate-after-retry")
             assert full_replay(store).aggregates[STREAM]==store.require_state(STREAM)
+            # Real ledger verification and scratch TLS observations; no
+            # provider timing/precision claim and no additional event.
+            from capt_runtime.manifest_route_evidence import route_observation_report
+            before=store.head_sequence()
+            report=route_observation_report(store,g)
+            assert report["ledgerSequence"]==before==store.head_sequence()
+            assert report["ledgerChainDigest"]==store.head_chain()
+            assert len(report["rows"])==99 and report["routeQualification"]=="not_evaluated"
+            assert report["highestDurablyObservedOutstandingBurstRequests"]==0
+            assert report["physicalProviderConcurrency"] is None
+            assert report["precisionActuallyServed"] is None
+            assert report["slowestApproxEndToEndCompletionTokensPerSecond"] is None
+            row=report["rows"][0]
+            assert row["invocationId"]==c and row["ending"]=="valid"
+            assert row["observations"]["durableStart"]["sequence"]<row["observations"]["requestObserved"]["sequence"]
+            assert row["observations"]["requestObserved"]["sequence"]<row["observations"]["responseHeadObserved"]["sequence"]
+            assert row["observations"]["responseHeadObserved"]["sequence"]<=row["observations"]["firstContentOrReasoningObserved"]["sequence"]
+            assert row["observations"]["firstContentOrReasoningObserved"]["sequence"]<=row["observations"]["streamTerminalOrClosedObserved"]["sequence"]
+            assert row["streamPromptTokens"]==70 and row["streamCompletionTokens"]==30
+            assert row["recordOutcome"]==("missing" if variant=="native-cutoff" else "passed")
+            assert row["nativeCompletionTokens"]==(None if variant=="native-cutoff" else 29)
+            assert not report["allNativeRecordChecksPassed"]
+            assert report["rows"][3]["observations"]=={}
             return
         elif variant.startswith("success-record"):
             before=receipt.copy()
@@ -601,7 +624,7 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
         assert full_replay(store).aggregates[STREAM]==state
 
 
-@pytest.mark.parametrize("lane",["socketpair","tcp","prestart-pause","mixed","supervised","connection-retry","connection-permanent"])
+@pytest.mark.parametrize("lane",["socketpair","tcp","prestart-pause","mixed","supervised","connection-retry","connection-permanent","native"])
 def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
     """Three actual probe streams followed by 96 exact concurrent requests.
 
@@ -617,7 +640,7 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
     from test_manifest_https_fixture import contexts
     from test_manifest_probe_stream import stream,frame
     with closing(EventStore(":memory:")) as store:
-        rt,g,c,plan,secret,actor,gov=_reserved_provider(store,tmp_path/"private",reserve_first=lane!="supervised")
+        rt,g,c,plan,secret,actor,gov=_reserved_provider(store,tmp_path/"private",reserve_first=lane!="supervised",native=lane=="native")
         client,server,der=contexts(tmp_path,hostname="openrouter.ai")
         server.num_tickets=0
         supervisor=None
@@ -628,7 +651,7 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
             supervisor.start(start_sweeper=False)
             def dispatch(op,i):
                 return supervisor.dispatch({"op":op,"grantId":g,"callId":i})
-        received={}; errors=[]; threads=[]; lock=threading.Lock()
+        received={}; records=set(); errors=[]; threads=[]; lock=threading.Lock()
         barrier=threading.Barrier(96,timeout=45)
         by_body={row.request_bytes:int(row.invocation_id.split("-")[-1]) for row in plan.calls.values()}
         lookup_count=[]
@@ -640,7 +663,8 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
                     sock.settimeout(60)
                     first=rd.readline()
                     if not first:return
-                    assert first==b"POST /api/v1/chat/completions HTTP/1.1\r\n"
+                    is_lookup=first.startswith(b"GET /api/v1/generation?id=gen-fixture-")
+                    assert first==b"POST /api/v1/chat/completions HTTP/1.1\r\n" or (lane=="native" and is_lookup)
                     hdr={}
                     while True:
                         line=rd.readline()
@@ -648,6 +672,21 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
                         if line==b"\r\n":break
                         k,v=line.split(b":",1); assert k not in hdr; hdr[k]=v.strip()
                     assert hdr[b"Authorization"]==b"Bearer "+secret and hdr[b"Host"]==b"openrouter.ai"
+                    if is_lookup:
+                        assert b"Content-Length" not in hdr
+                        gid=first.split(b"id=",1)[1].split(b" ",1)[0]
+                        n=int(gid.rsplit(b"-",1)[1])
+                        with lock:
+                            assert n in received and n not in records
+                            records.add(n)
+                        body=json.dumps({"data":{"id":gid.decode(),"model":plan.model,
+                            "provider_name":"Fixture","native_tokens_prompt":71,
+                            "native_tokens_completion":29,"native_tokens_reasoning":3,
+                            "tokens_prompt":700,"tokens_completion":900,
+                            "total_cost":0.00000001001}}).encode()
+                        sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "+
+                                     str(len(body)).encode()+b"\r\n\r\n"+body)
+                        return
                     data=rd.read(int(hdr[b"Content-Length"])); n=by_body[data]
                     with lock:
                         assert n not in received
@@ -657,6 +696,16 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
                         if lane=="supervised":
                             all_sent.set()
                             assert allow_reply.wait(30)
+                        elif lane=="native":
+                            # The synthetic peer has received all 96 actual
+                            # POSTs. Hold every response until the 96 receipt
+                            # observations are durable; this gives the report
+                            # an independently controlled overlap witness.
+                            deadline=time.monotonic()+30
+                            while not all(store.require_state(STREAM)["phases"][g]["attempts"][f"fixture-{j}"]["http"]["request"]
+                                          for j in range(4,100)):
+                                assert time.monotonic()<deadline
+                                time.sleep(.02)
                     gid=f"gen-fixture-{n:03}".encode()
                     raw_sse=stream(SimpleNamespace(plan=plan)).replace(b"gen-fixture-001",gid)
                     def http(status,b,ctype="application/json",extra=0):
@@ -739,6 +788,10 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
                 else:
                     if n>1: rt.reserve(g,i,actor=actor,command_id=f"reserve-{n}")
                     result=rt.execute_provider_request(g,i,body=plan.calls[i].request_bytes,actor=actor,command_id=f"probe-{n}")
+                if lane=="native":
+                    assert not result["probePassed"]
+                    rt.execute_provider_lookup(g,i,actor=gov,command_id=f"record-{n}")
+                    result=store.require_state(STREAM)["phases"][g]["attempts"][i]["receipt"]
                 assert result["probePassed"]
             entries=tuple((f"fixture-{n}",plan.calls[f"fixture-{n}"].request_bytes) for n in range(4,100))
             if not supervisor:
@@ -748,7 +801,12 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
                     rt.execute_provider_request(g,entries[0][0],body=entries[0][1],actor=actor,command_id="single-burst")
                 with pytest.raises(ManifestDenied,match="R0_BURST_BINDING"):
                     rt.execute_provider_burst(g,requests=entries[::-1],actor=actor,command_id="reversed")
-                assert store.head_sequence()==before and len(lookup_count)==3
+                assert store.head_sequence()==before and len(lookup_count)==(6 if lane=="native" else 3)
+                if lane=="native":
+                    from capt_runtime.manifest_route_evidence import route_observation_report
+                    report=route_observation_report(store,g)
+                    assert report["highestDurablyObservedOutstandingBurstRequests"]==0
+                    assert report["rows"][3]["observations"]=={}
             if lane=="prestart-pause":
                 start=rt.start
                 def paused_start(*a,**kw):
@@ -779,7 +837,25 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
                 assert len(failed_attempts)==3
             else:
                 receipts=rt.execute_provider_burst(g,requests=entries,actor=actor,command_id="burst")
-            assert len(receipts)==(0 if lane=="connection-permanent" else 96) and len(lookup_count)==4
+            assert len(receipts)==(0 if lane=="connection-permanent" else 96) and len(lookup_count)==(7 if lane=="native" else 4)
+            if lane=="native":
+                from capt_runtime.manifest_route_evidence import route_observation_report
+                from capt_runtime.aggregates.offline_probe import provider_receipt
+                before=route_observation_report(store,g)
+                assert before["nativeRecordCounts"]=={"pending":96,"passed":3,"failed":0,"missing":0,"not_qualified":0}
+                assert before["highestDurablyObservedOutstandingBurstRequests"]==96
+                assert before["physicalProviderConcurrency"] is None
+                assert not before["allNativeRecordChecksPassed"]
+                assert provider_receipt(store.require_state(STREAM)["phases"][g],"fixture-4")["status"]=="pending"
+                for i,_ in entries:
+                    rt.execute_provider_lookup(g,i,actor=gov,command_id="record-"+i)
+                after=route_observation_report(store,g)
+                assert after["nativeRecordCounts"]["passed"]==99 and after["allNativeRecordChecksPassed"]
+                assert after["routeQualification"]=="not_evaluated"
+                assert not after["longGenerationAbove90000ObservedInBothCounts"]
+                assert not after["precisionActuallyServed"]
+                assert after["highestDurablyObservedOutstandingBurstRequests"]==before["highestDurablyObservedOutstandingBurstRequests"]
+                assert len(lookup_count)==103 and records==set(range(1,100))
         finally:
             allow_reply.set()
             if supervisor: supervisor.stop(timeout=15)
@@ -805,11 +881,11 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
             assert all(p["attempts"][i].get("http",{}).get("request") is None for i,_ in entries)
             assert account_liability(state,"fixture-account").tokens==300
         else:
-            assert set(received)==set(range(1,100)) and len(threads)==99
+            assert set(received)==set(range(1,100)) and len(threads)==(198 if lane=="native" else 99)
             if lane=="connection-retry": assert len(connection_attempts)==100
             assert all(a["receipt"]["ending"]=="valid" for a in p["attempts"].values())
             assert all(a["http"]["request"]["connectedToSendMs"]>=0 for a in p["attempts"].values())
-            assert account_liability(state,"fixture-account").tokens==9900
+            assert account_liability(state,"fixture-account").tokens==(9999 if lane=="native" else 9900)
         assert secret.decode() not in repr(state) and digest(secret) not in repr(state)
         assert full_replay(store).aggregates[STREAM]==state
 
