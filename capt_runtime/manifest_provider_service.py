@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import fcntl
+import errno
 import json
 import os
 from pathlib import Path
@@ -90,8 +91,27 @@ def verify_running_source(expected):
     git="/usr/bin/git"
     env={"PATH":"/usr/bin:/bin","GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":"/dev/null",
          "GIT_OPTIONAL_LOCKS":"0"}
+    trust=[]
+    if root.stat().st_uid==0 and os.geteuid()!=0:
+        # Git's ownership exception is exact and local to this invocation.
+        # Do not trust a service-writable checkout or symlinked metadata.
+        for ancestor in (root,*root.parents):
+            st=ancestor.lstat()
+            _require(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022,
+                     "R0_RUNNING_SOURCE_OWNERSHIP")
+        _require((root/".git").is_dir() and not (root/".git").is_symlink(),
+                 "R0_RUNNING_SOURCE_OWNERSHIP")
+        def walk_error(exc):
+            raise ManifestDenied("R0_RUNNING_SOURCE_OWNERSHIP") from exc
+        for directory,dirs,files in os.walk(root,followlinks=False,onerror=walk_error):
+            for name in dirs+files:
+                st=(Path(directory)/name).lstat()
+                _require(st.st_uid==0 and not st.st_mode&0o022 and
+                         (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)),
+                         "R0_RUNNING_SOURCE_OWNERSHIP")
+        trust=["-c","safe.directory="+str(root)]
     def query(*args):
-        return subprocess.run([git,"-C",str(root),*args],env=env,check=True,
+        return subprocess.run([git,*trust,"-C",str(root),*args],env=env,check=True,
                               stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=10).stdout
     _require(query("rev-parse","HEAD").decode().strip()==expected,"R0_RUNNING_COMMIT")
     _require(query("status","--porcelain","--untracked-files=all")==b"","R0_RUNNING_SOURCE_DIRTY")
@@ -140,6 +160,49 @@ def load_supervisor(root,store):
     return config,supervisor
 
 
+def remove_stale_listener(socket_path, *, socket_gid):
+    """Only under the exclusive service-state lock, before a new bind.
+
+    Refuse ambiguous path types, owners, group, permissions, live peers or
+    changed inode fingerprints. The server-owned parent is not writable by
+    the driver. The isolated host must verify ACL/ancestor safety separately.
+    """
+    path=Path(socket_path)
+    parent=path.parent
+    _require(path.is_absolute() and parent.resolve(strict=True)==parent,"R0_IPC_SOCKET_PATH")
+    st=parent.lstat()
+    _require(stat.S_ISDIR(st.st_mode) and st.st_uid==os.geteuid()
+             and not st.st_mode&0o022,"R0_IPC_SOCKET_DIR")
+    try:
+        before=path.lstat()
+    except FileNotFoundError:
+        return False
+    _require(stat.S_ISSOCK(before.st_mode) and before.st_uid==os.geteuid()
+             and before.st_gid==socket_gid and stat.S_IMODE(before.st_mode)==0o660,
+             "R0_SERVICE_STALE_SOCKET")
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as probe:
+        probe.settimeout(.25)
+        _require(probe.connect_ex(str(path))==errno.ECONNREFUSED,"R0_SERVICE_SOCKET_ACTIVE")
+    def fingerprint(s):
+        return (s.st_dev,s.st_ino,s.st_mode,s.st_uid,s.st_gid,s.st_ctime_ns)
+    _require(fingerprint(path.lstat())==fingerprint(before)
+             and (parent.lstat().st_dev,parent.lstat().st_ino)==(st.st_dev,st.st_ino),
+             "R0_SERVICE_SOCKET_CHANGED")
+    path.unlink()
+    return True
+
+
+def reconcile_expired(supervisor, stopping):
+    """No driver listener or POST authority after expiry, even on restart."""
+    while not stopping.is_set():
+        phase=supervisor._phase()
+        if not any(a.get("http",{}).get("nativeRecordWait",{}).get("outcome")=="pending"
+                   for a in phase["attempts"].values()):
+            return
+        supervisor.sweep_once()
+        stopping.wait(1)
+
+
 def serve(state_dir):
     """Startup/recovery before listener; operator pause via local SIGUSR1."""
     stopping=Event(); pausing=Event()
@@ -155,9 +218,14 @@ def serve(state_dir):
                 supervisor.start(start_sweeper=False)
                 _verified_snapshots(store)
                 phase=supervisor._phase(); runtime=supervisor.runtime
-                runtime._guard_grant(config["grantId"],phase,runtime._now())
                 manifest,_=project(phase["manifestRaw"])
+                if (manifest.get("native_count_binding") is not None
+                        and runtime._now()>=manifest["expires_at_epoch"]):
+                    reconcile_expired(supervisor,stopping)
+                    return
+                runtime._guard_grant(config["grantId"],phase,runtime._now())
                 runtime._credential(manifest)
+                remove_stale_listener(config["socketPath"],socket_gid=config["socketGid"])
                 listener=bind_listener(config["socketPath"],driver_uid=config["driverUid"],socket_gid=config["socketGid"])
                 p=Path(config["socketPath"]); s=p.lstat(); identity=(s.st_dev,s.st_ino)
                 listener.settimeout(.25)

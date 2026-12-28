@@ -78,3 +78,38 @@ def test_preexisting_private_ledger_replay_and_startup(tmp_path,monkeypatch):
             host._verified_snapshots(store)
         finally: assert s.stop()
     assert not (root/"never-bound.sock").exists()
+
+
+def test_stale_socket_never_removes_regular_file_or_symlink(tmp_path):
+    parent=tmp_path.resolve()
+    path=parent/"stale.sock"
+    assert not host.remove_stale_listener(path,socket_gid=os.getegid())
+    path.write_bytes(b"keep")
+    with pytest.raises(ManifestDenied,match="R0_SERVICE_STALE_SOCKET"):
+        host.remove_stale_listener(path,socket_gid=os.getegid())
+    assert path.read_bytes()==b"keep"
+    link=parent/"link.sock"
+    link.symlink_to(path)
+    with pytest.raises(ManifestDenied,match="R0_SERVICE_STALE_SOCKET"):
+        host.remove_stale_listener(link,socket_gid=os.getegid())
+    assert link.is_symlink()
+
+
+def test_stale_socket_refuses_live_then_removes_closed():
+    import socket
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory(dir="/tmp",prefix="r53-") as root:
+        path=Path(root).resolve()/"owned.sock"
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as listener:
+            try:
+                listener.bind(str(path))
+            except PermissionError:
+                pytest.skip("host denies AF_UNIX bind; requires qualified isolated host")
+            path.chmod(0o660)
+            listener.listen(2)
+            with pytest.raises(ManifestDenied,match="R0_SERVICE_SOCKET_ACTIVE"):
+                host.remove_stale_listener(path,socket_gid=os.getegid())
+            assert path.exists()
+        assert host.remove_stale_listener(path,socket_gid=os.getegid())
+        assert not path.exists()

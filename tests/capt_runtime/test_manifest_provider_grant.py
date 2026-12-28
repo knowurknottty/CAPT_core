@@ -425,12 +425,16 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
             else:
                 if variant=="native-expired":
                     rt.clock=lambda:EXPIRES
-                if variant=="native-sweep":
+                if variant in {"native-sweep","native-expired"}:
                     from capt_runtime.manifest_provider_supervisor import ProviderPhaseSupervisor
                     sup=ProviderPhaseSupervisor(rt,grant_id=g,actor_id=actor[1],governance_actor_id=gov[1],compiled_plan=plan)
                     sup.start(start_sweeper=False)
                     assert sup.dispatch({"op":"receipt","grantId":g,"callId":c})["status"]=="pending"
-                    assert sup.sweep_once()==((c,"observed"),)
+                    if variant=="native-expired":
+                        from capt_runtime.manifest_provider_service import reconcile_expired
+                        reconcile_expired(sup,threading.Event())
+                    else:
+                        assert sup.sweep_once()==((c,"observed"),)
                     assert sup.dispatch({"op":"receipt","grantId":g,"callId":c})["status"]=="recorded"
                     assert sup.sweep_once()==()
                     assert sup.stop()
