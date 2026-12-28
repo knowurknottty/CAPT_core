@@ -95,6 +95,11 @@ def phase_liability(phase) -> Liability:
         if "wire" in a:
             tokens = max(tokens, a["wire"]["observedTokens"] or 0)
             cost = max(cost, a["wire"]["observedCostUnits"] or 0)
+        for record in a.get("http",{}).get("lookupAttempts",[]):
+            evidence=record.get("evidence")
+            if evidence:
+                cost=max(cost,evidence["costUnits"] or 0)
+                tokens=max(tokens,(evidence["normalizedPrompt"] or 0)+(evidence["normalizedCompletion"] or 0))
         t += tokens
         u += cost
     return Liability(t, u)
@@ -414,6 +419,14 @@ def _http_sse_ready(attempt):
                 and content.split(";", 1)[0].strip().lower() == "text/event-stream")
 
 
+def _successful_lookup_id(attempt):
+    h=attempt.get("http",{})
+    receipt=attempt.get("receipt") or {}
+    if h.get("providerTransport") and not h.get("wait") and receipt.get("ending")=="valid":
+        return receipt.get("generationId")
+    return None
+
+
 def _http_observation(state, p, plan, c, attempt, event, now):
     """Versioned scratch-only observations; endings and cost derived on replay."""
     _require("http" in attempt and now >= p["lastEpoch"], "HTTP_LEDGER_STATE")
@@ -449,9 +462,11 @@ def _http_observation(state, p, plan, c, attempt, event, now):
     w = _http_wait(attempt)
     prior_stop=w.stop_scope if w else None
     if kind == "lookup_start":
-        _require(w is not None and w.generation_id is not None and h["request"] is not None,
-                 "HTTP_LOOKUP_STATE")
+        success_id=_successful_lookup_id(attempt)
+        generation=w.generation_id if w else success_id
+        _require(generation is not None and h["request"] is not None,"HTTP_LOOKUP_STATE")
         entries = h["lookupAttempts"]
+        _require(not success_id or not entries,"HTTP_LOOKUP_CADENCE")
         _require(len(entries) < 256 and event["lookupSequence"] == len(entries)+1
                  and (not entries or (entries[-1]["outcome"] is not None and now >= entries[-1]["epoch"]+5)),
                  "HTTP_LOOKUP_CADENCE")
@@ -460,8 +475,8 @@ def _http_observation(state, p, plan, c, attempt, event, now):
                "outcome": None}
         if h.get("providerTransport"):
             from ..manifest_provider_transport import provider_lookup_header
-            _require(event["lookupRequestDigest"]==digest(w.generation_id.encode())
-                     and event["publicHeaderDigest"]==digest(provider_lookup_header(w.generation_id))
+            _require(event["lookupRequestDigest"]==digest(generation.encode())
+                     and event["publicHeaderDigest"]==digest(provider_lookup_header(generation))
                      and event["accountIdentity"]==h["request"]["accountIdentity"]
                      and event["credentialIdentity"]==h["request"]["credentialIdentity"]
                      and event["tlsHost"]=="openrouter.ai"
@@ -472,6 +487,36 @@ def _http_observation(state, p, plan, c, attempt, event, now):
             _require(event["lookupRequestDigest"] == digest(lookup_frame(w.generation_id))
                      and event["tlsPeerDigest"] == h["request"]["tlsPeerDigest"], "HTTP_LOOKUP_IDENTITY")
         entries.append(entry)
+        return
+    if kind in {"lookup_result","lookup_abandon"} and _successful_lookup_id(attempt):
+        entries=h["lookupAttempts"]
+        _require(len(entries)==1 and entries[0]["sequence"]==event["lookupSequence"]
+                 and entries[0]["outcome"] is None,"HTTP_LOOKUP_STATE")
+        entry=entries[0]
+        if kind=="lookup_abandon":
+            entry.update(outcome="abandoned",resultEpoch=now)
+            return
+        status=event["lookupStatus"]
+        if status is not None:_integer(status,200,599)
+        _require(type(event["bodyComplete"]) is bool and
+                 (status is not None or not event["bodyComplete"]),"HTTP_LOOKUP_STATE")
+        raw=_http_bytes(event["dataBase64"])
+        entry.update(status=status,bodyComplete=event["bodyComplete"],responseDigest=digest(raw),
+                     resultEpoch=now,outcome="unqualified")
+        if status==200 and event["bodyComplete"]:
+            try:
+                evidence=http.successful_record(status,raw,_successful_lookup_id(attempt),
+                    stream_usage=attempt["wire"]["usage"] or {},stream_cost=attempt["reportedCostUnits"])
+            except ManifestDenied:
+                return
+            entry.update(outcome="success_record",evidence=evidence)
+            if "mismatch" in evidence["comparisons"].values():
+                _stop_phase(p,plan,"generation_record_mismatch",
+                            "not_sent_gate_failed" if c.role=="probe" else "not_sent_phase_ended")
+            normalized_total=((evidence["normalizedPrompt"] or 0)+(evidence["normalizedCompletion"] or 0))
+            if normalized_total>c.token_limit or (evidence["costUnits"] or 0)>c.max_cost_units:
+                p["overrun"]=True
+                _stop_phase(p,plan,"generation_record_overrun")
         return
     if kind == "request":
         _require(attempt["state"] == "started" and h["request"] is None and h["head"] is None

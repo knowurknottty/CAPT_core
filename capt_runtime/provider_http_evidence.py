@@ -332,6 +332,32 @@ def parse_record(status: int, raw: bytes, expected_id: str, *, policy_v2: bool =
                             cost, exact_zero, positive, zero)
 
 
+def successful_record(status, raw, expected_id, *, stream_usage, stream_cost):
+    """Evidence only: native counts are never converted into charter counts.
+
+    A missing normalized count remains unknown. Compare only matched
+    dimensions. Independent prompt-count policy is a separate qualification.
+    """
+    r = parse_record(status, raw, expected_id, policy_v2=True)
+    data = _json_body(raw, RECORD_BODY_LIMIT)["data"]
+    prompt = data.get("tokens_prompt")
+    if prompt is not None:
+        prompt = _integer(prompt, 0, SAFE_INT)
+    completion = r.normalized_completion
+    comparisons = {}
+    for name, reported, recorded in (
+        ("prompt", stream_usage.get("prompt"), prompt),
+        ("completion", stream_usage.get("completion"), completion),
+        ("cost", stream_cost, r.cost_units),
+    ):
+        comparisons[name] = ("unknown" if reported is None or recorded is None
+                             else "match" if reported == recorded else "mismatch")
+    return {"nativePrompt":r.native_prompt,"nativeCompletion":r.native_completion,
+            "nativeReasoning":r.native_reasoning,"normalizedPrompt":prompt,
+            "normalizedCompletion":completion,"costUnits":r.cost_units,
+            "comparisons":comparisons}
+
+
 def expire_wait(state: ErrorWait, *, now: int) -> ErrorWait:
     """Call from startup/reconciliation; no inference deadline or grant input."""
     _integer(now, state.last_epoch)

@@ -281,13 +281,17 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
             now=self._now()
             _require(not self._storage_fenced.is_set(),"R0_STORAGE_FENCED")
             self._guard_grant(grant_id,p,now)
+            from .aggregates.offline_probe import _successful_lookup_id
+            success_id=_successful_lookup_id(a)
+            generation=w["generation_id"] if w else success_id
             _require(h.get("providerTransport") and h.get("lookupRequired")
-                     and w and w["generation_id"] and h["request"],"HTTP_LOOKUP_STATE")
+                     and generation and h["request"],"HTTP_LOOKUP_STATE")
             entries=h["lookupAttempts"]
+            _require(not success_id or not entries,"HTTP_LOOKUP_CADENCE")
             _require(len(entries)<256 and (not entries or
                      (entries[-1]["outcome"] is not None and now>=entries[-1]["epoch"]+5)),
                      "HTTP_LOOKUP_CADENCE")
-            return p,h,w["generation_id"],len(entries)+1
+            return p,h,generation,len(entries)+1
         with self.store.authority_section():
             p,h,generation,seq=eligible()
             m,_=project(p["manifestRaw"])

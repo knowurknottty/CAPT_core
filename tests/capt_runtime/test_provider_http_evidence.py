@@ -259,3 +259,15 @@ def test_partial_record_cost_observation_is_not_yet_settleable():
     assert t.ending == "indeterminate" and t.cost_settleable
     u = http.observe_record(t, 200, record(total_cost=1), now=NOW + 602)
     assert u.record_conflict and not u.cost_settleable and u.cost_units == 10000000000
+
+
+def test_successful_record_unknown_not_native_equivalence():
+    import json
+    from capt_runtime.provider_http_evidence import successful_record
+    raw=json.dumps({"data":{"id":"gen-fixture-001","native_tokens_prompt":17,
+                            "native_tokens_completion":8,"native_tokens_reasoning":3}}).encode()
+    evidence=successful_record(200,raw,"gen-fixture-001",
+                              stream_usage={"prompt":17,"completion":8},stream_cost=0)
+    assert evidence["comparisons"]=={"prompt":"unknown","completion":"unknown","cost":"unknown"}
+    assert evidence["normalizedPrompt"] is None and evidence["costUnits"] is None
+    assert evidence["nativePrompt"]==17 and evidence["nativeReasoning"]==3

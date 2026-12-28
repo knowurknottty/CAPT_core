@@ -190,7 +190,7 @@ def test_provider_preflight_denials_without_dns(tmp_path,monkeypatch):
         assert store.require_state(STREAM)["phases"][g]["attempts"][c]["state"]=="reserved"
 
 
-@pytest.mark.parametrize("variant",["valid","pause","rotate-before-send","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp","lookup-sweep","lookup-auto","reopen","reopen-credit","connect-retry","connect-fail","dns-retry","retry-pause"])
+@pytest.mark.parametrize("variant",["valid","success-record","success-record-mismatch","success-record-wrong-id","pause","rotate-before-send","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp","lookup-sweep","lookup-auto","reopen","reopen-credit","connect-retry","connect-fail","dns-retry","retry-pause"])
 def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monkeypatch,variant):
     """Actual credential, request writer, TLS, SSE and ledger; no TCP qualification.
 
@@ -229,6 +229,11 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
             response=b"HTTP/1.1 "+code+b"\r\nX-Generation-Id: gen-fixture-001\r\nContent-Length: 1\r\n\r\nx"
         record=json.dumps({"data":{"id":"gen-fixture-001","native_tokens_prompt":5,
             "native_tokens_completion":0,"native_tokens_reasoning":0,"total_cost":0}}).encode()
+        if variant.startswith("success-record"):
+            record=json.dumps({"data":{"id":"wrong-id" if variant.endswith("wrong-id") else "gen-fixture-001",
+                "native_tokens_prompt":71,"native_tokens_completion":29,"native_tokens_reasoning":3,
+                "tokens_prompt":700 if variant.endswith("mismatch") else 70,"tokens_completion":30,
+                "total_cost":0.00000001001}}).encode()
         record_response=b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"+f"Content-Length: {len(record)}\r\n\r\n".encode()+record
         def peer_worker(sx,right,is_lookup):
             def peer():
@@ -384,6 +389,33 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
                 with pytest.raises(ManifestDenied,match="HTTP_LOOKUP_CADENCE"):
                     rt.execute_provider_lookup(g,c,actor=gov,command_id="duplicate")
                 assert store.head_sequence()==head and len(threads)==2
+        elif variant.startswith("success-record"):
+            before=receipt.copy()
+            assert receipt["ending"]=="valid"
+            with pytest.raises(ManifestDenied,match="HTTP_LOOKUP_AUTHORITY"):
+                rt.execute_provider_lookup(g,c,actor=actor,command_id="not-governance")
+            result=rt.execute_provider_lookup(g,c,actor=gov,command_id="success-record")
+            for thread in threads: thread.join(6)
+            assert not errors and received==[body,b""]
+            state=store.require_state(STREAM)
+            phase=state["phases"][g]
+            assert phase["attempts"][c]["receipt"]==before
+            if variant.endswith("wrong-id"):
+                assert result["outcome"]=="unqualified"
+            else:
+                assert result["outcome"]=="success_record"
+                evidence=result["evidence"]
+                assert evidence["nativePrompt"]==71 and evidence["nativeReasoning"]==3
+                assert evidence["comparisons"]=={"prompt":"mismatch" if variant.endswith("mismatch") else "match",
+                                                "completion":"match","cost":"match"}
+                assert phase["paused"]==variant.endswith("mismatch")
+                if variant.endswith("mismatch"):
+                    from capt_runtime.aggregates.offline_probe import phase_liability
+                    assert phase_liability(phase).tokens>=730
+            head=store.head_sequence()
+            with pytest.raises(ManifestDenied,match="HTTP_LOOKUP_CADENCE"):
+                rt.execute_provider_lookup(g,c,actor=gov,command_id="duplicate")
+            assert store.head_sequence()==head and len(threads)==2
         elif variant.startswith("reopen"):
             credit=variant=="reopen-credit"
             from capt_runtime.manifest_account_reopen import reopening_message
