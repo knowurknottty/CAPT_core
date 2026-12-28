@@ -74,6 +74,7 @@
         "MeetingContributionRecorded",
         "MeetingEnded",
         "OfflineProbeAccountOpened",
+        "OfflineProbeAccountReopened",
         "OfflineProbePhaseAttached",
         "OfflineProbeReserved",
         "OfflineProbeStarted",
@@ -119,6 +120,110 @@
               "maximum": 9007199254740991
             },
             "providerBound": { "type": "boolean" }
+          }
+        },
+        {
+          "title": "OfflineProbeAccountReopenedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "nowEpoch",
+            "statement",
+            "signature"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "OfflineProbeAccountReopened"
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "statement": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "accountId",
+                "refusalGrantId",
+                "oldCredentialIdentity",
+                "newCredentialIdentity",
+                "refusalDigest",
+                "operatorKeyDigest",
+                "codeCommit",
+                "ledgerSequence",
+                "streamVersion",
+                "notBeforeEpoch",
+                "expiresAtEpoch",
+                "heldTokens",
+                "heldCostUnits"
+              ],
+              "properties": {
+                "accountId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255
+                },
+                "refusalGrantId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255
+                },
+                "oldCredentialIdentity": {
+                  "$ref": "common.schema.json#/$defs/Digest"
+                },
+                "newCredentialIdentity": {
+                  "$ref": "common.schema.json#/$defs/Digest"
+                },
+                "refusalDigest": {
+                  "$ref": "common.schema.json#/$defs/Digest"
+                },
+                "operatorKeyDigest": {
+                  "$ref": "common.schema.json#/$defs/Digest"
+                },
+                "codeCommit": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                },
+                "ledgerSequence": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                },
+                "streamVersion": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                },
+                "notBeforeEpoch": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                },
+                "expiresAtEpoch": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                },
+                "heldTokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "heldCostUnits": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              }
+            },
+            "signature": {
+              "type": "string",
+              "minLength": 88,
+              "maxLength": 88
+            }
           }
         },
         {

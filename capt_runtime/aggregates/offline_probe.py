@@ -19,7 +19,7 @@ STREAM = "offline_probe-manhattan-r0"
 KIND_STREAM = "offline_manifest_probe"
 OPEN = {"reserved", "started"}
 EVENTS = frozenset({
-    "OfflineProbeAccountOpened", "OfflineProbePhaseAttached", "OfflineProbeReserved",
+    "OfflineProbeAccountOpened", "OfflineProbeAccountReopened", "OfflineProbePhaseAttached", "OfflineProbeReserved",
     "OfflineProbeStarted", "OfflineProbeSettled", "OfflineProbePaused", "OfflineProbeWireChunk", "OfflineProbeHTTPObservation",
 })
 # Fixed codes, not provider exception strings (which may contain credentials).
@@ -151,6 +151,20 @@ def reduce_event(current, event):
         if event.get("providerBound") is True:
             state["accounts"][key]["providerBound"] = True
         return state
+    if typ=="OfflineProbeAccountReopened":
+        from ..manifest_account_reopen import check_reopening_state,verify_reopening
+        statement=event["statement"]
+        now=_integer(event["nowEpoch"],1)
+        phase=check_reopening_state(state,statement,now)
+        public=base64.b64decode(phase["providerApprovalPublicKey"],validate=True)
+        message_digest=verify_reopening(statement,signature_b64=event["signature"],public_key=public,now=now)
+        account=state["accounts"][statement["accountId"]]
+        account.setdefault("reopenHistory",[]).append({"messageDigest":message_digest,
+            "refusalDigest":account["refusalDigest"],"oldCredentialIdentity":statement["oldCredentialIdentity"],
+            "newCredentialIdentity":statement["newCredentialIdentity"],"ledgerSequence":statement["ledgerSequence"]})
+        account["credentialIdentity"]=statement["newCredentialIdentity"]
+        del account["refusal"],account["refusalDigest"],account["refusalGrantId"]
+        return state
     key = _string(event["grantId"])
     now = _integer(event["nowEpoch"], 1)
     if typ == "OfflineProbePhaseAttached":
@@ -171,6 +185,9 @@ def reduce_event(current, event):
             "overrun": False, "lastEpoch": now, "pauseReason": None,
         }
         if provider_mode:
+            account=state["accounts"][m["account_identity"]]
+            _require(account.setdefault("credentialIdentity",m["credential_identity"])==m["credential_identity"],
+                     "R0_ACCOUNT_CREDENTIAL")
             state["phases"][key].update({field:event[field] for field in proof_fields})
         return state
     _require(key in state["phases"], "R0_PHASE_MISSING")
@@ -263,7 +280,12 @@ def reduce_event(current, event):
                 _stop_phase(p, plan, "overrun", "not_sent_gate_failed" if c.role == "probe" else "not_sent_phase_ended")
             refusal = observed["refusal"]
             if refusal in {"key_refusal", "balance_refusal"}:
-                a.setdefault("refusal", refusal)
+                if a.get("refusal") is None:
+                    a["refusal"]=refusal
+                    if attempt.get("http",{}).get("providerTransport"):
+                        from ..contracts import digest as payload_digest
+                        a["refusalDigest"]=payload_digest(event)
+                        a["refusalGrantId"]=event["grantId"]
                 for q in state["phases"].values():
                     if q["accountId"] == p["accountId"]:
                         _, other_plan = project(q["manifestRaw"])
@@ -422,6 +444,7 @@ def _http_observation(state, p, plan, c, attempt, event, now):
     _require(kind in fields and set(event) == fields[kind] |
              {"eventType", "grantId", "attemptId", "nowEpoch", "observation"}, "HTTP_EVENT_FIELDS")
     w = _http_wait(attempt)
+    prior_stop=w.stop_scope if w else None
     if kind == "lookup_start":
         _require(w is not None and w.generation_id is not None and h["request"] is not None,
                  "HTTP_LOOKUP_STATE")
@@ -505,7 +528,13 @@ def _http_observation(state, p, plan, c, attempt, event, now):
             _stop_phase(p, plan, "http_probe_error", "not_sent_gate_failed")
         scope = {401: "key_refusal", 402: "balance_refusal"}.get(head.status)
         if scope:
-            state["accounts"][p["accountId"]].setdefault("refusal", scope)
+            account=state["accounts"][p["accountId"]]
+            if account.get("refusal") is None:
+                account["refusal"]=scope
+                if h.get("providerTransport"):
+                    from ..contracts import digest as payload_digest
+                    account["refusalDigest"]=payload_digest(event)
+                    account["refusalGrantId"]=event["grantId"]
             for q in state["phases"].values():
                 if q["accountId"] == p["accountId"]:
                     _stop_phase(q, project(q["manifestRaw"])[1], scope)
@@ -607,8 +636,15 @@ def _http_observation(state, p, plan, c, attempt, event, now):
             p["dispositions"][c.invocation_id] = w.ending
     if c.role == "probe":
         _stop_phase(p, plan, "http_probe_error", "not_sent_gate_failed")
-    if w.stop_scope in {"key_refusal", "balance_refusal"}:
-        state["accounts"][p["accountId"]].setdefault("refusal", w.stop_scope)
+    if w.stop_scope in {"key_refusal", "balance_refusal"} and not (
+            h.get("providerTransport") and prior_stop==w.stop_scope):
+        account=state["accounts"][p["accountId"]]
+        if account.get("refusal") is None:
+            account["refusal"]=w.stop_scope
+            if h.get("providerTransport"):
+                from ..contracts import digest as payload_digest
+                account["refusalDigest"]=payload_digest(event)
+                account["refusalGrantId"]=event["grantId"]
         for q in state["phases"].values():
             if q["accountId"] == p["accountId"]:
                 _stop_phase(q, project(q["manifestRaw"])[1], w.stop_scope)

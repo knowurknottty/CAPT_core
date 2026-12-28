@@ -44,6 +44,7 @@ def validate_context(current, envelope, load_state, load_version):
     actor = envelope["actor"]
     actions = {
         "OfflineProbeAccountOpened": "offline_probe_open_account",
+        "OfflineProbeAccountReopened": "offline_probe_reopen_account",
         "OfflineProbePhaseAttached": "offline_probe_attach",
         "OfflineProbeReserved": "offline_probe_reserve",
         "OfflineProbeStarted": "offline_probe_start",
@@ -63,6 +64,11 @@ def validate_context(current, envelope, load_state, load_version):
         return
     now = event["nowEpoch"]
     _require(envelope["occurredAt"] == utc_timestamp(now), "R0_EVENT_TIME")
+    if typ=="OfflineProbeAccountReopened":
+        statement=event["statement"]
+        _require(statement["ledgerSequence"]+1==envelope["globalSequence"]
+                 and statement["streamVersion"]==load_version(STREAM),"R0_REOPEN_LEDGER_POSITION")
+        return
     phase = event if typ == "OfflineProbePhaseAttached" else current["phases"][event["grantId"]]
     if actor["kind"] == "execution_plane":
         _require(actor["actorId"] == phase["actorId"], "R0_EXECUTION_SUBJECT")
@@ -205,6 +211,12 @@ class OfflineProbeRuntime:
                 event = dict(event, nowEpoch=now)
             if typ == "OfflineProbePhaseAttached":
                 guards = self._guard_grant(event["grantId"], event, now)
+            elif typ=="OfflineProbeAccountReopened":
+                statement=event["statement"]
+                _require(statement["ledgerSequence"]==self.store.head_sequence()
+                         and statement["streamVersion"]==version,"R0_REOPEN_LEDGER_POSITION")
+                def precommit():
+                    _require(now<=self._now()<statement["expiresAtEpoch"],"R0_REOPEN_TIME")
             elif typ != "OfflineProbeAccountOpened":
                 _require(state is not None and event["grantId"] in state["phases"], "R0_PHASE_MISSING")
                 phase = state["phases"][event["grantId"]]

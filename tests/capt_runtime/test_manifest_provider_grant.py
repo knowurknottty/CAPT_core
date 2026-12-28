@@ -20,11 +20,12 @@ from test_manifest_probe_authority import COMMIT,ISSUED,EXPIRES
 from test_manifest_route_probe import sources
 
 
-def provision(store):
+def provision(store,signer_out=None):
     c,p,s=sources()
     plan=compile_probe_plan(call_bytes=c,prompt_bytes=p,settings_bytes=s,expected_call_hash=digest(c),
         expected_prompt_hash=digest(p),expected_settings_hash=digest(s),model_key="FIX",provider_name="Fixture",expected_precision="fp8")
     key=Ed25519PrivateKey.generate()
+    if signer_out is not None: signer_out.append(key)
     pub=key.public_key().public_bytes_raw()
     context=dict(manifest_id="provider-fixture",code_commit=COMMIT,credential_identity=digest(b"fake-key"),
                  account_identity="fixture-account",expires_at_epoch=EXPIRES,max_open=96)
@@ -149,9 +150,9 @@ def _scratch_credential(svc,root):
     return secret
 
 
-def _reserved_provider(store, root, *, reserve_first=True):
+def _reserved_provider(store, root, *, reserve_first=True,signer_out=None):
     from capt_runtime.aggregates.offline_probe import project
-    svc,i,g,opts=provision(store)
+    svc,i,g,opts=provision(store,signer_out)
     svc.issue_provider_probe_grant(i["requestId"],g,grant_meta("provider-grant",g,"fixture-use"),**opts)
     secret=_scratch_credential(svc,root)
     rt=svc.provider_probe_runtime()
@@ -189,7 +190,7 @@ def test_provider_preflight_denials_without_dns(tmp_path,monkeypatch):
         assert store.require_state(STREAM)["phases"][g]["attempts"][c]["state"]=="reserved"
 
 
-@pytest.mark.parametrize("variant",["valid","pause","rotate-before-send","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp","lookup-sweep","lookup-auto"])
+@pytest.mark.parametrize("variant",["valid","pause","rotate-before-send","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp","lookup-sweep","lookup-auto","reopen","reopen-credit"])
 def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monkeypatch,variant):
     """Actual credential, request writer, TLS, SSE and ledger; no TCP qualification.
 
@@ -205,7 +206,8 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
     from test_manifest_https_fixture import contexts
     from test_manifest_probe_stream import stream
     with closing(EventStore(":memory:")) as store:
-        rt,g,c,plan,secret,actor,gov=_reserved_provider(store,tmp_path/"private")
+        signers=[]
+        rt,g,c,plan,secret,actor,gov=_reserved_provider(store,tmp_path/"private",signer_out=signers)
         body=plan.calls[c].request_bytes
         client,server,der=contexts(tmp_path,hostname="openrouter.ai")
         server.num_tickets=0
@@ -221,6 +223,10 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
         if lookup_mode:
             error=b'{"error":{"code":502,"message":"synthetic"}}'
             response=b"HTTP/1.1 502 Bad Gateway\r\nX-Generation-Id: gen-fixture-001\r\n"+f"Content-Length: {len(error)}\r\n\r\n".encode()+error
+        elif variant.startswith("reopen"):
+            # A malformed key/balance refusal fences but does not prove zero.
+            code=b"402 Payment Required" if variant=="reopen-credit" else b"401 Unauthorized"
+            response=b"HTTP/1.1 "+code+b"\r\nX-Generation-Id: gen-fixture-001\r\nContent-Length: 1\r\n\r\nx"
         record=json.dumps({"data":{"id":"gen-fixture-001","native_tokens_prompt":5,
             "native_tokens_completion":0,"native_tokens_reasoning":0,"total_cost":0}}).encode()
         record_response=b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"+f"Content-Length: {len(record)}\r\n\r\n".encode()+record
@@ -359,6 +365,68 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
                 with pytest.raises(ManifestDenied,match="HTTP_LOOKUP_CADENCE"):
                     rt.execute_provider_lookup(g,c,actor=gov,command_id="duplicate")
                 assert store.head_sequence()==head and len(threads)==2
+        elif variant.startswith("reopen"):
+            credit=variant=="reopen-credit"
+            from capt_runtime.manifest_account_reopen import reopening_message
+            from capt_runtime.aggregates.offline_probe import account_liability
+            assert received==[body] and a["state"]=="record_wait"
+            account=state["accounts"]["fixture-account"]
+            held=account_liability(state,"fixture-account")
+            assert account["refusal"]==("balance_refusal" if credit else "key_refusal") and held.tokens>0 and held.cost_units>0
+            signer=signers[0]
+            pub=signer.public_key().public_bytes_raw()
+            stmt={"accountId":"fixture-account","oldCredentialIdentity":digest(b"fake-key"),
+                  "newCredentialIdentity":digest(b"fake-key" if credit else b"next-name"),"refusalDigest":account["refusalDigest"],
+                  "refusalGrantId":g,"ledgerSequence":store.head_sequence(),
+                  "streamVersion":store.aggregate_version(STREAM),"heldTokens":held.tokens,
+                  "heldCostUnits":held.cost_units,"codeCommit":COMMIT,"notBeforeEpoch":ISSUED,
+                  "expiresAtEpoch":ISSUED+60,"operatorKeyDigest":digest(pub)}
+            sign=lambda s:base64.b64encode(signer.sign(reopening_message(s))).decode()
+            before=store.head_sequence()
+            for change,reason in [
+                ({"refusalDigest":digest(b"wrong-refusal")},"R0_REOPEN_REFUSAL_BINDING"),
+                ({"heldTokens":held.tokens-1},"R0_REOPEN_LIABILITY"),
+                ({"heldCostUnits":held.cost_units-1},"R0_REOPEN_LIABILITY"),
+                ({"ledgerSequence":before-1},"R0_REOPEN_LEDGER_POSITION"),
+                ({"streamVersion":stmt["streamVersion"]-1},"R0_REOPEN_LEDGER_POSITION"),
+                ({"codeCommit":"f"*40},"R0_RUNNING_COMMIT"),
+                ({"notBeforeEpoch":ISSUED-60,"expiresAtEpoch":ISSUED},"R0_REOPEN_TIME")]:
+                bad=stmt|change
+                with pytest.raises(ManifestDenied,match=reason):
+                    rt.reopen_account(statement=bad,signature_b64=sign(bad),actor=gov,command_id="bad-reopen")
+                assert store.head_sequence()==before
+            raw=state["phases"][g]["manifestRaw"].encode()
+            run_sig=base64.b64encode(signer.sign(approval_message(ApprovalContext("R0","provider-fixture",
+                raw,COMMIT,g,actor[1],"fixture-account",digest(b"fake-key"),ISSUED,EXPIRES),
+                operator_public_key=pub))).decode()
+            with pytest.raises(ManifestDenied,match="R0_REOPEN_SIGNATURE"):
+                rt.reopen_account(statement=stmt,signature_b64=run_sig,actor=gov,command_id="run-proof-as-reopen")
+            new=secret
+            if not credit:
+                with pytest.raises(ManifestDenied,match="PROVIDER_CREDENTIAL_BINDING"):
+                    rt.reopen_account(statement=stmt,signature_b64=sign(stmt),actor=gov,command_id="not-rotated")
+                new=b"synthetic-rotated-"+os.urandom(32).hex().encode()
+                (rt._credential_root/"provider-fixture-account.key").write_bytes(new)
+                pt.register_service_credential(rt._credential_root,account_id="fixture-account",credential_name="next-name")
+                rt._credential_bindings={"fixture-account":"next-name"}
+            rt.reopen_account(statement=stmt,signature_b64=sign(stmt),actor=gov,command_id="reopen")
+            state=store.require_state(STREAM); account=state["accounts"]["fixture-account"]
+            assert account.get("refusal") is None and account["credentialIdentity"]==stmt["newCredentialIdentity"]
+            assert account_liability(state,"fixture-account")==held and state["phases"][g]["paused"]
+            assert len(account["reopenHistory"])==1
+            with pytest.raises(ManifestDenied,match="R0_REOPEN_NO_REFUSAL"):
+                rt.reopen_account(statement=stmt,signature_b64=sign(stmt),actor=gov,command_id="replay-reopen")
+            with pytest.raises(ManifestDenied,match="PROBE_STOPPED"):
+                rt.reserve(g,"fixture-2",actor=actor,command_id="old-grant")
+            assert new.decode() not in repr(state) and digest(new) not in repr(state)
+            if credit:
+                rt.execute_provider_lookup(g,c,actor=gov,command_id="reconcile-old-hold")
+                for thread in threads: thread.join(6)
+                assert not errors and received==[body,b""]
+                state=store.require_state(STREAM)
+                assert state["accounts"]["fixture-account"].get("refusal") is None
+                assert state["phases"][g]["paused"]
+                assert account_liability(state,"fixture-account").tokens==0
         elif pause:
             assert received==[] and a["http"]["request"] is None
             assert a["receipt"] is not None

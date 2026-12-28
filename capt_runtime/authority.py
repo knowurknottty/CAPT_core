@@ -29,6 +29,7 @@ _PERMITTED: Dict[str, FrozenSet[str]] = {
     "activate_lease": frozenset({GOVERNANCE}),
     "reserve_use": frozenset({EXECUTION}),
     "offline_probe_open_account": frozenset({GOVERNANCE}),
+    "offline_probe_reopen_account": frozenset({GOVERNANCE}),
     "offline_probe_attach": frozenset({GOVERNANCE}),
     "offline_probe_reserve": frozenset({EXECUTION}),
     "offline_probe_start": frozenset({EXECUTION}),

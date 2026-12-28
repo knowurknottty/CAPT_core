@@ -64,6 +64,29 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
             self._credential(m)
             return self._apply("offline_probe_attach",actor,command_id,event)
 
+    def reopen_account(self,*,statement,signature_b64,actor,command_id):
+        """One operator-signed account stop removal. Never creates authority."""
+        from .authority import require_authority
+        from .manifest_account_reopen import check_reopening_state,verify_reopening
+        require_authority("offline_probe_reopen_account",actor[0])
+        with self.store.authority_section():
+            state=self.store.require_state(STREAM)
+            now=self._now()
+            phase=check_reopening_state(state,statement,now)
+            _require(statement["ledgerSequence"]==self.store.head_sequence()
+                     and statement["streamVersion"]==self.store.aggregate_version(STREAM),
+                     "R0_REOPEN_LEDGER_POSITION")
+            _require(statement["codeCommit"]==self.running_commit,"R0_RUNNING_COMMIT")
+            m,_=project(phase["manifestRaw"])
+            _require(self._verifier.key_digest==m["approval_key_digest"],"R0_REOPEN_KEY")
+            verify_reopening(statement,signature_b64=signature_b64,
+                             public_key=self._verifier.public_key_bytes,now=now)
+            self._credential({"account_identity":statement["accountId"],
+                              "credential_identity":statement["newCredentialIdentity"]})
+            return self._apply("offline_probe_reopen_account",actor,command_id,{
+                "eventType":"OfflineProbeAccountReopened","nowEpoch":now,
+                "statement":dict(statement),"signature":signature_b64})
+
     def start(self,grant_id,attempt_id,*,body,actor,command_id,stream_mode=None):
         # All inherited fixture/callback entrypoints must fail before calling
         # their transport, even after a valid provider grant has been attached.
