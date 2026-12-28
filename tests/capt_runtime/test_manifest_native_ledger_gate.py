@@ -95,7 +95,7 @@ def test_gate_holds_until_complete_then_native_pass(run):
 def test_timeout_fails_gate_without_changing_scientific_ending(run):
     phase,event,obs,start,result,call=run
     start(699,1)
-    obs("native_expire",700)
+    obs("expire",700)
     assert phase()["paused"] and phase()["dispositions"]["fixture-2"]=="not_sent_gate_failed"
     result(701,1)
     a=phase()["attempts"]["fixture-1"]

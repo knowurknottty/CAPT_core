@@ -206,8 +206,6 @@ def reduce_event(current, event):
     now = _integer(event["nowEpoch"], 1)
     if typ == "OfflineProbePhaseAttached":
         m, _ = project(event["manifestRaw"])
-        from ..manifest_provider_authority import NATIVE_KIND
-        _require(m.get("schema")!=NATIVE_KIND,"R0_NATIVE_RECORD_RUNTIME_NOT_QUALIFIED")
         _require(key not in state["phases"], "R0_PHASE_EXISTS")
         _require(m["account_identity"] in state["accounts"], "R0_ACCOUNT_MISSING")
         _require(state["accounts"][m["account_identity"]].get("refusal") is None, "R0_ACCOUNT_FENCED")
@@ -509,8 +507,6 @@ def _http_observation(state, p, plan, c, attempt, event, now):
         fields["lookup_start"] = {"lookupSequence", "lookupRequestDigest", "tlsPeerDigest"}
         fields["lookup_result"] = {"lookupSequence", "lookupStatus", "dataBase64", "bodyComplete"}
         fields["lookup_abandon"] = {"lookupSequence"}
-        if _native_wait(attempt) is not None:
-            fields["native_expire"] = set()
         if h.get("providerTransport"):
             fields["lookup_start"] |= {"publicHeaderDigest","accountIdentity","credentialIdentity",
                                        "tlsHost","tlsVersion"}
@@ -522,7 +518,7 @@ def _http_observation(state, p, plan, c, attempt, event, now):
     w = _http_wait(attempt)
     prior_stop=w.stop_scope if w else None
     n = _native_wait(attempt)
-    if kind == "native_expire":
+    if kind == "expire" and n is not None:
         _require(n is not None and n.outcome=="pending" and now>=n.cutoff_epoch,
                  "J13_RECORD_WAIT_NOT_DUE")
         _native_observation(p,plan,c,attempt,native_wait.expire(n,now=now))

@@ -735,7 +735,7 @@ class OfflineProbeRuntime:
                     if a["state"] == "record_wait" and w and self._now() >= w["cutoff_epoch"]:
                         observation="expire"
                     elif n and n["outcome"]=="pending" and self._now()>=n["ended_epoch"]+600:
-                        observation="native_expire"
+                        observation="expire"
                     if observation:
                         self._http_event(gid, aid, observation, actor=actor,
                                          command_id=command_id+"-"+str(len(done)))

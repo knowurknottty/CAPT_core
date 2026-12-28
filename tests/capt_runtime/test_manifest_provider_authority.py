@@ -108,9 +108,9 @@ def test_native_manifest_binds_count_file_and_refuses_authority_until_runtime(se
     with pytest.raises(ManifestDenied, match="R0_PROVIDER_MANIFEST_CONTEXT"):
         verify_provider_manifest(altered, **(args | {"expected_digest":digest(altered)}))
     # The v2 compilation/replay projector is not execution authority.
-    with pytest.raises(ManifestDenied, match="R0_PROVIDER_MANIFEST_KIND"):
+    with pytest.raises(ManifestDenied, match="R0_PROVIDER_APPROVAL_BINDING"):
         verify_provider_authority(**(opts | {"raw":manifest}))
-    with pytest.raises(ManifestDenied, match="R0_NATIVE_RECORD_RUNTIME_NOT_QUALIFIED"):
+    with pytest.raises(ManifestDenied, match="R0_ACCOUNT_MISSING"):
         reduce_event(None, {"eventType":"OfflineProbePhaseAttached", "grantId":"fixture",
                            "nowEpoch":ISSUED, "manifestRaw":manifest.decode()})
 

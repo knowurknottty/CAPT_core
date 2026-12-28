@@ -86,9 +86,12 @@ def verify_provider_manifest(raw, *, call_bytes, prompt_bytes, settings_bytes, m
 
 def verify_provider_authority(*, raw, grant, approval, trusted_verifier, signature_b64, running_commit,
                               expected_actor_id, now_epoch):
+    _require(type(raw) is bytes and 0<len(raw)<=32*1024*1024,"R0_PROVIDER_MANIFEST_KIND")
+    kind=json.loads(raw).get("schema")
+    _require(kind in {KIND,NATIVE_KIND},"R0_PROVIDER_MANIFEST_KIND")
     return _verify_provider_authority(raw=raw,grant=grant,approval=approval,trusted_verifier=trusted_verifier,
         signature_b64=signature_b64,running_commit=running_commit,expected_actor_id=expected_actor_id,
-        now_epoch=now_epoch,kind=KIND)
+        now_epoch=now_epoch,kind=kind)
 
 
 def _verify_provider_authority(*, raw, grant, approval, trusted_verifier, signature_b64, running_commit,

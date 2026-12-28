@@ -20,7 +20,7 @@ from test_manifest_probe_authority import COMMIT,ISSUED,EXPIRES
 from test_manifest_route_probe import sources
 
 
-def provision(store,signer_out=None):
+def provision(store,signer_out=None,*,native=False):
     c,p,s=sources()
     plan=compile_probe_plan(call_bytes=c,prompt_bytes=p,settings_bytes=s,expected_call_hash=digest(c),
         expected_prompt_hash=digest(p),expected_settings_hash=digest(s),model_key="FIX",provider_name="Fixture",expected_precision="fp8")
@@ -29,6 +29,15 @@ def provision(store,signer_out=None):
     pub=key.public_key().public_bytes_raw()
     context=dict(manifest_id="provider-fixture",code_commit=COMMIT,credential_identity=digest(b"fake-key"),
                  account_identity="fixture-account",expires_at_epoch=EXPIRES,max_open=96)
+    count_opts={}
+    if native:
+        from test_manifest_prompt_counts import fixture,raw as count_bytes
+        from capt_runtime.manifest_prompt_counts import build_count_binding
+        rows,plans,policies=fixture()
+        count_file=count_bytes(rows)
+        count_opts=dict(count_file=count_file,count_digest=digest(count_file),count_plans=plans,count_policies=policies)
+        binding=build_count_binding(count_file,expected_digest=digest(count_file),plans=plans,policies=policies,model_key="FIX")
+        context["count_binding"]=binding
     raw=provider_manifest_bytes(plan,approval_key_digest=digest(pub),**context)
     i,pd,g=intent(),policy(),grant()
     signed=ApprovalContext("R0",context["manifest_id"],raw,COMMIT,g["grantId"],"exec-cvw",
@@ -50,6 +59,7 @@ def provision(store,signer_out=None):
     svc.evaluate_policy(pd,meta("policy-provider","governance_kernel","gov-1"))
     opts=dict(use_id="fixture-use",manifest_raw=raw,signature_b64=sig,call_bytes=c,prompt_bytes=p,settings_bytes=s,
               model_key="FIX",provider_name="Fixture",expected_precision="fp8")
+    opts.update(count_opts)
     return svc,i,g,opts
 
 
@@ -150,9 +160,9 @@ def _scratch_credential(svc,root):
     return secret
 
 
-def _reserved_provider(store, root, *, reserve_first=True,signer_out=None):
+def _reserved_provider(store, root, *, reserve_first=True,signer_out=None,native=False):
     from capt_runtime.aggregates.offline_probe import project
-    svc,i,g,opts=provision(store,signer_out)
+    svc,i,g,opts=provision(store,signer_out,native=native)
     svc.issue_provider_probe_grant(i["requestId"],g,grant_meta("provider-grant",g,"fixture-use"),**opts)
     secret=_scratch_credential(svc,root)
     rt=svc.provider_probe_runtime()
@@ -160,6 +170,7 @@ def _reserved_provider(store, root, *, reserve_first=True,signer_out=None):
     m,_=project(opts["manifest_raw"].decode())
     rt.open_account(account_id=m["account_identity"],token_limit=10**9,cost_limit=10**15,actor=gov,command_id="provider-account")
     inputs={k:opts[k] for k in ("manifest_raw","signature_b64","call_bytes","prompt_bytes","settings_bytes","model_key","provider_name","expected_precision")}
+    inputs.update({k:opts[k] for k in ("count_file","count_digest","count_plans","count_policies") if k in opts})
     rt.attach(grant_id=g["grantId"],actor_id=actor[1],actor=gov,command_id="provider-attach",**inputs)
     c,p,s=(opts[k] for k in ("call_bytes","prompt_bytes","settings_bytes"))
     plan=compile_probe_plan(call_bytes=c,prompt_bytes=p,settings_bytes=s,expected_call_hash=digest(c),
@@ -190,7 +201,7 @@ def test_provider_preflight_denials_without_dns(tmp_path,monkeypatch):
         assert store.require_state(STREAM)["phases"][g]["attempts"][c]["state"]=="reserved"
 
 
-@pytest.mark.parametrize("variant",["valid","success-record","success-record-sweep","success-record-unavailable","success-record-mismatch","success-record-wrong-id","pause","rotate-before-send","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp","lookup-sweep","lookup-auto","reopen","reopen-credit","connect-retry","connect-fail","dns-retry","retry-pause"])
+@pytest.mark.parametrize("variant",["valid","success-record","success-record-sweep","success-record-unavailable","success-record-mismatch","success-record-wrong-id","pause","rotate-before-send","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp","lookup-sweep","lookup-auto","reopen","reopen-credit","connect-retry","connect-fail","dns-retry","retry-pause","native-pass","native-expired","native-partial","native-cutoff","native-sweep"])
 def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monkeypatch,variant):
     """Actual credential, request writer, TLS, SSE and ledger; no TCP qualification.
 
@@ -207,7 +218,7 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
     from test_manifest_probe_stream import stream
     with closing(EventStore(":memory:")) as store:
         signers=[]
-        rt,g,c,plan,secret,actor,gov=_reserved_provider(store,tmp_path/"private",signer_out=signers)
+        rt,g,c,plan,secret,actor,gov=_reserved_provider(store,tmp_path/"private",signer_out=signers,native=variant.startswith("native-"))
         body=plan.calls[c].request_bytes
         client,server,der=contexts(tmp_path,hostname="openrouter.ai")
         server.num_tickets=0
@@ -234,6 +245,11 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
                 "native_tokens_prompt":71,"native_tokens_completion":29,"native_tokens_reasoning":3,
                 "tokens_prompt":700 if variant.endswith("mismatch") else 70,"tokens_completion":30,
                 "total_cost":0.00000001001}}).encode()
+        if variant.startswith("native-"):
+            record=json.dumps({"data":{"id":"gen-fixture-001","model":plan.model,"provider_name":"Fixture",
+                       "native_tokens_prompt":71,"native_tokens_completion":29 if variant!="native-partial" else None,
+                       "native_tokens_reasoning":3,"tokens_prompt":700,"tokens_completion":900,
+                       "total_cost":0.00000001001}}).encode()
         record_response=b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"+f"Content-Length: {len(record)}\r\n\r\n".encode()+record
         def peer_worker(sx,right,is_lookup):
             def peer():
@@ -260,6 +276,8 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
                         assert headers[b"Host"]==b"openrouter.ai"
                         received.append(rd.read(int(headers.get(b"Content-Length",b"0"))))
                         assert (b"Content-Length" not in headers)==is_lookup
+                        if variant=="native-expired" and not is_lookup:
+                            rt.clock=lambda:EXPIRES-1
                         sock.sendall(record_response if is_lookup else response)
                 except (BrokenPipeError,ConnectionResetError) as exc:
                     if not pause or first is not None: errors.append(exc)
@@ -391,6 +409,45 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
                 with pytest.raises(ManifestDenied,match="HTTP_LOOKUP_CADENCE"):
                     rt.execute_provider_lookup(g,c,actor=gov,command_id="duplicate")
                 assert store.head_sequence()==head and len(threads)==2
+        elif variant.startswith("native-"):
+            from capt_runtime.aggregates.offline_probe import phase_liability
+            assert receipt["ending"]=="valid" and not receipt["probePassed"]
+            assert a["http"]["nativeRecordWait"]["outcome"]=="pending"
+            assert phase_liability(state["phases"][g]).tokens==plan.calls[c].token_limit
+            with pytest.raises(ManifestDenied):
+                rt.reserve(g,"fixture-2",actor=actor,command_id="gate-blocked")
+            if variant=="native-cutoff":
+                rt.clock=lambda:ISSUED+600
+                assert rt.reconcile_http_waits(actor=gov,command_id="expiry")==((g,c),)
+                with pytest.raises(ManifestDenied):
+                    rt.execute_provider_lookup(g,c,actor=gov,command_id="too-late")
+                assert len(threads)==1
+            else:
+                if variant=="native-expired":
+                    rt.clock=lambda:EXPIRES
+                if variant=="native-sweep":
+                    from capt_runtime.manifest_provider_supervisor import ProviderPhaseSupervisor
+                    sup=ProviderPhaseSupervisor(rt,grant_id=g,actor_id=actor[1],governance_actor_id=gov[1],compiled_plan=plan)
+                    sup.start(start_sweeper=False)
+                    assert sup.dispatch({"op":"receipt","grantId":g,"callId":c})["status"]=="pending"
+                    assert sup.sweep_once()==((c,"observed"),)
+                    assert sup.dispatch({"op":"receipt","grantId":g,"callId":c})["status"]=="recorded"
+                    assert sup.sweep_once()==()
+                    assert sup.stop()
+                else:
+                    result=rt.execute_provider_lookup(g,c,actor=gov,command_id="native-record")
+                for thread in threads:thread.join(6)
+                assert not errors and received==[body,b""]
+                after=store.require_state(STREAM)["phases"][g]["attempts"][c]
+                assert after["http"]["nativeRecordWait"]["outcome"]==("pending" if variant=="native-partial" else "passed")
+                assert after["receipt"]["probePassed"]==(variant!="native-partial")
+                if variant in {"native-pass","native-sweep"}:
+                    rt.reserve(g,"fixture-2",actor=actor,command_id="gate-open")
+                else:
+                    with pytest.raises(ManifestDenied):
+                        rt.reserve(g,"fixture-2",actor=actor,command_id="still-denied")
+            assert full_replay(store).aggregates[STREAM]==store.require_state(STREAM)
+            return
         elif variant.startswith("success-record"):
             before=receipt.copy()
             assert receipt["ending"]=="valid"
@@ -788,3 +845,27 @@ def test_provider_attach_requires_registered_current_key(tmp_path):
         state=store.require_state(STREAM)
         assert secret.decode() not in repr(state) and digest(secret) not in repr(state)
         assert full_replay(store).aggregates[STREAM]==state
+
+
+def test_native_grant_and_attach_require_exact_count_sources(tmp_path):
+    from capt_runtime.aggregates.offline_probe import STREAM
+    with closing(EventStore(":memory:")) as store:
+        svc,i,g,opts=provision(store,native=True)
+        metadata=grant_meta("provider-grant",g,"fixture-use")
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied):
+            svc.issue_provider_probe_grant(i["requestId"],g,metadata,**(opts|{"count_digest":digest(b"wrong")}))
+        assert store.head_sequence()==head
+        svc.issue_provider_probe_grant(i["requestId"],g,metadata,**opts)
+        _scratch_credential(svc,tmp_path/"private")
+        rt=svc.provider_probe_runtime()
+        gov=("governance_kernel","gov-1")
+        rt.open_account(account_id="fixture-account",token_limit=10**9,cost_limit=10**15,actor=gov,command_id="account")
+        inputs={k:v for k,v in opts.items() if k!="use_id"}
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied):
+            rt.attach(grant_id=g["grantId"],actor_id="exec-cvw",actor=gov,command_id="wrong-count",
+                      **(inputs|{"count_file":b"wrong"}))
+        assert store.head_sequence()==head
+        rt.attach(grant_id=g["grantId"],actor_id="exec-cvw",actor=gov,command_id="exact-count",**inputs)
+        assert full_replay(store).aggregates[STREAM]==store.require_state(STREAM)

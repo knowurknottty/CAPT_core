@@ -925,6 +925,7 @@ class RuntimeService(object):
         self, request_id, grant, metadata, *, use_id, manifest_raw, signature_b64,
         call_bytes, prompt_bytes, settings_bytes, model_key, provider_name, expected_precision,
         accepted_model_names=None, deadline_ceiling_seconds=10800,
+        count_file=None, count_digest=None, count_plans=None, count_policies=None,
     ):
         """Trusted-host-only exact, signed provider authorization transfer.
 
@@ -959,7 +960,8 @@ class RuntimeService(object):
                 code_commit=self._provider_running_commit,credential_identity=m["credential_identity"],
                 account_identity=m["account_identity"],expires_at_epoch=m["expires_at_epoch"],
                 max_open=m["max_open"],accepted_model_names=accepted_model_names,
-                deadline_ceiling_seconds=deadline_ceiling_seconds)
+                deadline_ceiling_seconds=deadline_ceiling_seconds,count_file=count_file,
+                count_digest=count_digest,count_plans=count_plans,count_policies=count_policies)
             prospective=(approval if approval["state"]=="consumed" else
                          HumanApprovalAggregate.consume(approval,use_id,now))
             verify_provider_authority(raw=manifest_raw,grant=CapabilityAggregate.grant(grant),
