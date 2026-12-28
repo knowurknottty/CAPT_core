@@ -43,9 +43,11 @@ def project(raw: str) -> tuple[dict, ProbePlan]:
                      m["call_source"], m["prompt_source"], m["settings_source"],
                      MappingProxyType(calls), tuple(m["accepted_model_names"]),
                      tuple(m["accepted_provider_names"]), m["deadline_ceiling_seconds"])
-    from ..manifest_provider_authority import KIND as PROVIDER_KIND, provider_manifest_bytes
-    build = provider_manifest_bytes if m.get("schema")==PROVIDER_KIND else manifest_bytes
+    from ..manifest_provider_authority import KIND as PROVIDER_KIND, NATIVE_KIND, provider_manifest_bytes
+    build = provider_manifest_bytes if m.get("schema") in {PROVIDER_KIND,NATIVE_KIND} else manifest_bytes
     extras = {"approval_key_digest": m["approval_key_digest"]} if build is provider_manifest_bytes else {}
+    if m.get("schema")==NATIVE_KIND:
+        extras["count_binding"]=m["native_count_binding"]
     expected = build(
         plan, manifest_id=m["manifest_id"], code_commit=m["code_commit"],
         credential_identity=m["credential_identity"], account_identity=m["account_identity"],
@@ -174,6 +176,8 @@ def reduce_event(current, event):
     now = _integer(event["nowEpoch"], 1)
     if typ == "OfflineProbePhaseAttached":
         m, _ = project(event["manifestRaw"])
+        from ..manifest_provider_authority import NATIVE_KIND
+        _require(m.get("schema")!=NATIVE_KIND,"R0_NATIVE_RECORD_RUNTIME_NOT_QUALIFIED")
         _require(key not in state["phases"], "R0_PHASE_EXISTS")
         _require(m["account_identity"] in state["accounts"], "R0_ACCOUNT_MISSING")
         _require(state["accounts"][m["account_identity"]].get("refusal") is None, "R0_ACCOUNT_FENCED")

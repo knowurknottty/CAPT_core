@@ -17,22 +17,31 @@ from .manifest_external_approval import ApprovalContext, ApprovalVerifier
 from .manifest_route_probe import compile_probe_plan
 
 KIND="manhattan.r0.provider-manifest.v1"
+NATIVE_KIND="manhattan.r0.provider-manifest.v2"
 OPERATION="manhattan.r0.provider"
 SCOPE={"kind":"network","hosts":["openrouter.ai"]}
 CONDITIONS=[{"kind":"requires_approval","approverRole":"human_operator"}]
 
 
-def provider_manifest_bytes(plan, *, approval_key_digest, **context):
+def provider_manifest_bytes(plan, *, approval_key_digest, count_binding=None, **context):
     """Derive an exact live-intended object; offline raw bytes never qualify."""
     _string(context["credential_identity"],_SHA)
     offline=json.loads(manifest_bytes(plan,**context))
     offline.update(schema=KIND,mode="provider-only",provider_origin="https://openrouter.ai",
                    transport="direct-https-v1",approval_key_digest=_string(approval_key_digest,_SHA))
+    if count_binding is not None:
+        from .manifest_prompt_counts import project_count_binding
+        project_count_binding(count_binding, plan)
+        offline.update(schema=NATIVE_KIND, native_count_binding=count_binding,
+                       record_policy={"version": "native-v1", "cadence_seconds": 5,
+                                      "wait_seconds": 600})
     return canonical_json(offline).encode("utf-8")
 
 
 def provider_commitment(raw, manifest_id):
-    return {"kind":KIND,"digest":digest(raw),"reference":_string(manifest_id)}
+    schema=json.loads(raw).get("schema")
+    _require(schema in {KIND,NATIVE_KIND},"R0_PROVIDER_MANIFEST_KIND")
+    return {"kind":schema,"digest":digest(raw),"reference":_string(manifest_id)}
 
 
 def provider_proof_commitment(signature_b64,grant_id):
@@ -49,13 +58,27 @@ def provider_proof_commitment(signature_b64,grant_id):
 
 def verify_provider_manifest(raw, *, call_bytes, prompt_bytes, settings_bytes, model_key, provider_name,
                              expected_precision, expected_digest, approval_key_digest, accepted_model_names=None,
-                             deadline_ceiling_seconds=10800, **context):
+                             deadline_ceiling_seconds=10800,
+                             count_file=None, count_digest=None, count_plans=None, count_policies=None, **context):
     _require(type(raw) is bytes and digest(raw)==_string(expected_digest,_SHA),"R0_PROVIDER_MANIFEST_DIGEST")
     plan=compile_probe_plan(call_bytes=call_bytes,prompt_bytes=prompt_bytes,settings_bytes=settings_bytes,
         expected_call_hash=digest(call_bytes),expected_prompt_hash=digest(prompt_bytes),expected_settings_hash=digest(settings_bytes),
         model_key=model_key,provider_name=provider_name,expected_precision=expected_precision,
         accepted_model_names=accepted_model_names,deadline_ceiling_seconds=deadline_ceiling_seconds)
-    _require(raw==provider_manifest_bytes(plan,approval_key_digest=approval_key_digest,**context),
+    m=json.loads(raw)
+    binding=None
+    if m.get("schema")==NATIVE_KIND:
+        from .manifest_prompt_counts import build_count_binding
+        _require(type(count_plans) is dict and type(count_policies) is dict
+                 and count_plans.get(model_key)==plan,
+                 "J13_COUNT_PLANS")
+        binding=build_count_binding(count_file, expected_digest=count_digest,
+                                    plans=count_plans, policies=count_policies, model_key=model_key)
+    else:
+        _require(all(v is None for v in (count_file,count_digest,count_plans,count_policies)),
+                 "J13_COUNT_LEGACY_MANIFEST")
+    _require(raw==provider_manifest_bytes(plan,approval_key_digest=approval_key_digest,
+                                          count_binding=binding,**context),
              "R0_PROVIDER_MANIFEST_CONTEXT")
     return plan
 

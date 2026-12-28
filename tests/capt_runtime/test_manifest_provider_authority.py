@@ -75,3 +75,41 @@ def test_expiry_and_unconsumed_refused(setup):
         verify_provider_authority(**(opts|{"now_epoch":EXPIRES}))
     with pytest.raises(ManifestDenied):
         verify_provider_authority(**(opts|{"approval":opts["approval"]|{"state":"approved","remainingUses":1}}))
+
+
+def test_native_manifest_binds_count_file_and_refuses_authority_until_runtime(setup):
+    from capt_runtime.manifest_prompt_counts import build_count_binding
+    from capt_runtime.aggregates.offline_probe import project, reduce_event
+    from capt_runtime.contracts import canonical_json
+    from test_manifest_prompt_counts import fixture, raw as count_bytes
+    plan, opts, sourceopts, context = setup
+    rows, plans, policies = fixture()
+    body = count_bytes(rows)
+    binding = build_count_binding(body, expected_digest=digest(body), plans=plans,
+                                  policies=policies, model_key="FIX")
+    manifest = provider_manifest_bytes(plan, approval_key_digest=sourceopts["approval_key_digest"],
+                                       count_binding=binding, **context)
+    projected, projected_plan = project(manifest.decode())
+    assert projected["native_count_binding"] == binding
+    assert projected["record_policy"] == {"version":"native-v1", "cadence_seconds":5, "wait_seconds":600}
+    assert projected_plan.calls.keys() == plan.calls.keys()
+    assert provider_commitment(manifest, context["manifest_id"])["kind"].endswith(".v2")
+    args = sourceopts | {"expected_digest":digest(manifest), "count_file":body,
+                         "count_digest":digest(body), "count_plans":plans, "count_policies":policies}
+    assert verify_provider_manifest(manifest, **args).calls == plan.calls
+    for changed in ({"count_file":None}, {"count_digest":digest(b"wrong")},
+                    {"count_plans":{}}, {"count_policies":{}}):
+        with pytest.raises(ManifestDenied):
+            verify_provider_manifest(manifest, **(args | changed))
+    # A forged count with an unchanged file hash must not verify.
+    forged = copy.deepcopy(projected)
+    forged["native_count_binding"]["counts"][0]["promptTokens"] += 1
+    altered = canonical_json(forged).encode()
+    with pytest.raises(ManifestDenied, match="R0_PROVIDER_MANIFEST_CONTEXT"):
+        verify_provider_manifest(altered, **(args | {"expected_digest":digest(altered)}))
+    # The v2 compilation/replay projector is not execution authority.
+    with pytest.raises(ManifestDenied, match="R0_PROVIDER_MANIFEST_KIND"):
+        verify_provider_authority(**(opts | {"raw":manifest}))
+    with pytest.raises(ManifestDenied, match="R0_NATIVE_RECORD_RUNTIME_NOT_QUALIFIED"):
+        reduce_event(None, {"eventType":"OfflineProbePhaseAttached", "grantId":"fixture",
+                           "nowEpoch":ISSUED, "manifestRaw":manifest.decode()})
