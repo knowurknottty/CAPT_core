@@ -456,7 +456,7 @@ class OfflineProbeRuntime:
             if transport._tls:
                 transport.qualify_tls(deadline=time.monotonic()+min(timeout,5))
             self.start(grant_id, attempt_id, body=body, actor=actor, command_id=command_id+"-start",
-                       stream_mode="offline_https_request_v2" if transport._tls else "offline_http_request_v1")
+                       stream_mode="offline_https_request_v3" if transport._tls else "offline_http_request_v1")
             started = True
             with self._owned_streams_lock:
                 self._owned_streams[(grant_id, attempt_id)] = transport
@@ -776,7 +776,7 @@ class OfflineProbeRuntime:
                 for (i, body, transport), c in zip(entries, expected):
                     self.start(grant_id, i, body=body, actor=actor,
                                command_id=command_id+"-"+str(c.sequence)+"-start",
-                               stream_mode="offline_https_request_v2" if https else "offline_pipe_sse_v2")
+                               stream_mode="offline_https_request_v3" if https else "offline_pipe_sse_v2")
                     with self._owned_streams_lock:
                         self._owned_streams[(grant_id, i)] = transport
                     owned_starts.add(i)

@@ -202,20 +202,22 @@ def reduce_event(current, event):
                      "R0_SEND_ORDER")
             attempt.update(state="started", startedEpoch=now)
             if event.get("streamMode") is not None:
-                _require(event["streamMode"] in {"offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1", "offline_http_sse_v1", "offline_http_request_v1", "offline_https_request_v1", "offline_https_request_v2"}, "WIRE_MODE")
+                _require(event["streamMode"] in {"offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1", "offline_http_sse_v1", "offline_http_request_v1", "offline_https_request_v1", "offline_https_request_v2", "offline_https_request_v3"}, "WIRE_MODE")
                 if event["streamMode"] == "offline_http_error_v1":
                     attempt["http"] = {"head": None, "wait": None}
-                elif event["streamMode"] in {"offline_http_sse_v1", "offline_http_request_v1", "offline_https_request_v1", "offline_https_request_v2"}:
+                elif event["streamMode"] in {"offline_http_sse_v1", "offline_http_request_v1", "offline_https_request_v1", "offline_https_request_v2", "offline_https_request_v3"}:
                     attempt["http"] = {"head": None, "wait": None, "stream": True,
                                        "framingValid": False, "streamErrorEpoch": None}
                     attempt["wire"] = wire.initial(c.token_limit, normalize_cost=True)
                     attempt["wire"]["errorEvent"] = None
-                    if event["streamMode"] in {"offline_http_request_v1", "offline_https_request_v1", "offline_https_request_v2"}:
+                    if event["streamMode"] in {"offline_http_request_v1", "offline_https_request_v1", "offline_https_request_v2", "offline_https_request_v3"}:
                         attempt["http"].update(requestRequired=True, request=None)
-                        if event["streamMode"] in {"offline_https_request_v1", "offline_https_request_v2"}:
+                        if event["streamMode"] in {"offline_https_request_v1", "offline_https_request_v2", "offline_https_request_v3"}:
                             attempt["http"]["tlsRequired"] = True
-                        if event["streamMode"] == "offline_https_request_v2":
+                        if event["streamMode"] in {"offline_https_request_v2", "offline_https_request_v3"}:
                             attempt["http"].update(lookupRequired=True, lookupAttempts=[])
+                        if event["streamMode"] == "offline_https_request_v3":
+                            attempt["http"]["ordinaryAbandonNoStop"] = True
                 else:
                     attempt["wire"] = wire.initial(c.token_limit, normalize_cost=event["streamMode"] == "offline_pipe_sse_v2")
         elif typ == "OfflineProbeHTTPObservation":
@@ -502,7 +504,15 @@ def _http_observation(state, p, plan, c, attempt, event, now):
                            "reason": "http_unqualified_response", "probePassed": False,
                            "generationId": head.generation_id if head else None})
             p["dispositions"][c.invocation_id] = "indeterminate"
-            _stop_phase(p, plan, "http_unqualified_response")
+            # R0 route test: ordinary loss during a burst preserves the
+            # reservation but must not stop other rows. Preserve historical
+            # replay, and retain conservative phase stop for a response whose
+            # head was observed but did not qualify.
+            if c.role == "probe":
+                _stop_phase(p, plan, "http_unqualified_response",
+                            "not_sent_gate_failed" if h.get("ordinaryAbandonNoStop") else "not_sent_phase_ended")
+            elif not h.get("ordinaryAbandonNoStop") or head is not None:
+                _stop_phase(p, plan, "http_unqualified_response")
             return
     else:
         _require(w is not None, "HTTP_WAIT_MISSING")
