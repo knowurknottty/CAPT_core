@@ -18,6 +18,8 @@ from .manifest_execution_contract import (
 from .manifest_route_probe import ProbePlan, compile_probe_plan
 
 CAPABILITY = "cap.manhattan.r0.offline"
+# Reserved until the distinct provider-only grant/ledger is integrated.
+PROVIDER_CAPABILITY = "cap.manhattan.r0.provider"
 OPERATION = "manhattan.r0.offline"
 SCOPE = {"kind": "tool", "toolIds": ["manhattan.r0.offline"]}
 KIND = "manhattan.r0.offline-manifest.v1"

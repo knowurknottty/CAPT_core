@@ -811,6 +811,9 @@ class RuntimeService(object):
         require("CapabilityGrant", grant)
         require("CommandMetadata", metadata)
         require_authority("issue_grant", metadata["actor"]["kind"])
+        from .manifest_probe_authority import PROVIDER_CAPABILITY
+        if grant["capabilityId"] == PROVIDER_CAPABILITY:
+            raise AuthorityViolation("MANHATTAN_PROVIDER_GRANT_NOT_ENABLED")
 
         if grant["issuedBy"]["kind"] != "governance_kernel":
             raise AuthorityViolation(
@@ -882,6 +885,9 @@ class RuntimeService(object):
         require("CapabilityGrant", grant)
         require("CommandMetadata", metadata)
         require_authority("issue_grant", metadata["actor"]["kind"])
+        from .manifest_probe_authority import PROVIDER_CAPABILITY
+        if grant["capabilityId"] == PROVIDER_CAPABILITY:
+            raise AuthorityViolation("MANHATTAN_PROVIDER_GRANT_NOT_ENABLED")
         expected_fingerprint = commands.fingerprint(
             "issue_grant_from_human_approval",
             {"requestId": request_id, "grant": grant, "useId": use_id},
