@@ -171,13 +171,15 @@ def state_key() -> bytes:
 
 
 class AtRestProtector:
-    def __init__(self, enabled: bool = True) -> None:
+    def __init__(self, enabled: bool = True, *, explicit_key: bytes | None = None) -> None:
         self.enabled = enabled
-        self._aes = AESGCM(state_key()) if enabled else None
+        if explicit_key is not None and (type(explicit_key) is not bytes or len(explicit_key) != 32):
+            raise AtRestProtectionError("STATE_KEY_INVALID_LENGTH")
+        self._aes = AESGCM(explicit_key if explicit_key is not None else state_key()) if enabled else None
 
     @classmethod
-    def for_path(cls, path: str) -> "AtRestProtector":
-        return cls(enabled=path != ":memory:")
+    def for_path(cls, path: str, *, explicit_key: bytes | None = None) -> "AtRestProtector":
+        return cls(enabled=path != ":memory:", explicit_key=explicit_key)
 
     @staticmethod
     def is_sealed(value: str) -> bool:

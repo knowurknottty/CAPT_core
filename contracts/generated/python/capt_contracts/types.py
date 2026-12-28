@@ -4,7 +4,7 @@
 # regenerate:     python3 contracts/tools/generate.py
 # drift check:    python3 contracts/tools/check_drift.py
 # schema version: 1.0.0
-# source digest:  sha256:a5ad1c4c74b65188944bfbed63394c5b9459ada5f3d5eed8bfec79eb65393d31
+# source digest:  sha256:3adb5f2ef920513ec8f44c6270842ca83c003d4971e55e1f7369510b7561a775
 #
 # The JSON Schema source is normative (ADR-0101). Edits made here are
 # erased on the next generation and will fail the CI drift check.
@@ -518,6 +518,7 @@ class CheckpointManifest(object):
     delegateAssignmentVersions: List[StreamVersionEntry] = field(default_factory=list)
     humanApprovalVersions: List[StreamVersionEntry] = field(default_factory=list)
     labBoardVersions: List[StreamVersionEntry] = field(default_factory=list)
+    offlineProbeVersions: List[StreamVersionEntry] = field(default_factory=list)
     promptProposalVersions: List[StreamVersionEntry] = field(default_factory=list)
     replayForkVersions: List[StreamVersionEntry] = field(default_factory=list)
     sandboxLeaseVersions: List[StreamVersionEntry] = field(default_factory=list)
@@ -2108,6 +2109,127 @@ class LabBoardItemTransitionedPayload(object):
 
 
 @dataclass(frozen=True)
+class ManifestPhaseAttachedPayload(object):
+    """ManifestPhaseAttachedPayload"""
+
+    accountId: str
+    actorId: str
+    callListBase64: str
+    eventType: Literal["ManifestPhaseAttached"]
+    grantId: str
+    manifestBase64: str
+    manifestDigest: str
+    nowEpoch: int
+    operatorKeyDigest: str
+    operatorPublicKey: str
+    runningCommit: str
+    scheduleBase64: str
+    signature: str
+
+
+@dataclass(frozen=True)
+class ManifestPhaseClosedPayload(object):
+    """ManifestPhaseClosedPayload"""
+
+    eventType: Literal["ManifestPhaseClosed"]
+    grantId: str
+    nowEpoch: int
+    logicalPolicy: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class ManifestPhaseOmittedPayload(object):
+    """ManifestPhaseOmittedPayload"""
+
+    eventType: Literal["ManifestPhaseOmitted"]
+    grantId: str
+    invocationId: str
+    nowEpoch: int
+
+
+@dataclass(frozen=True)
+class ManifestPhasePausedPayload(object):
+    """ManifestPhasePausedPayload"""
+
+    eventType: Literal["ManifestPhasePaused"]
+    grantId: str
+    nowEpoch: int
+
+
+@dataclass(frozen=True)
+class ManifestPhaseRecoveredPayload(object):
+    """ManifestPhaseRecoveredPayload"""
+
+    eventType: Literal["ManifestPhaseRecovered"]
+    grantId: str
+    nowEpoch: int
+
+
+@dataclass(frozen=True)
+class ManifestPhaseReservationReleasedPayload(object):
+    """ManifestPhaseReservationReleasedPayload"""
+
+    attemptId: str
+    eventType: Literal["ManifestPhaseReservationReleased"]
+    grantId: str
+    nowEpoch: int
+
+
+@dataclass(frozen=True)
+class ManifestPhaseReservedPayload(object):
+    """ManifestPhaseReservedPayload"""
+
+    attemptId: str
+    eventType: Literal["ManifestPhaseReserved"]
+    grantId: str
+    nowEpoch: int
+
+
+@dataclass(frozen=True)
+class ManifestPhaseRowStoppedPayload(object):
+    """ManifestPhaseRowStoppedPayload"""
+
+    eventType: Literal["ManifestPhaseRowStopped"]
+    grantId: str
+    nowEpoch: int
+    rowId: str
+
+
+@dataclass(frozen=True)
+class ManifestPhaseStartedPayload(object):
+    """ManifestPhaseStartedPayload"""
+
+    attemptId: str
+    eventType: Literal["ManifestPhaseStarted"]
+    grantId: str
+    nowEpoch: int
+    fixtureRequestDigest: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ManifestPhaseWireChunkPayload(object):
+    """ManifestPhaseWireChunkPayload"""
+
+    attemptId: str
+    dataBase64: str
+    eventType: Literal["ManifestPhaseWireChunk"]
+    grantId: str
+    nowEpoch: int
+    sequence: int
+
+
+@dataclass(frozen=True)
+class ManifestPhaseWireClosedPayload(object):
+    """ManifestPhaseWireClosedPayload"""
+
+    attemptId: str
+    eventType: Literal["ManifestPhaseWireClosed"]
+    fault: Any
+    grantId: str
+    nowEpoch: int
+
+
+@dataclass(frozen=True)
 class MeetingContributionRecordedPayload(object):
     """MeetingContributionRecordedPayload"""
 
@@ -2206,6 +2328,135 @@ class MissionStateChangedPayload(object):
     fromState: MissionState
     reason: str
     toState: MissionState
+
+
+@dataclass(frozen=True)
+class OfflineProbeAccountOpenedPayload(object):
+    """OfflineProbeAccountOpenedPayload"""
+
+    accountId: str
+    costLimit: int
+    eventType: Literal["OfflineProbeAccountOpened"]
+    tokenLimit: int
+    providerBound: Optional[bool] = None
+
+
+@dataclass(frozen=True)
+class OfflineProbeAccountReopenedPayload(object):
+    """OfflineProbeAccountReopenedPayload"""
+
+    eventType: Literal["OfflineProbeAccountReopened"]
+    nowEpoch: int
+    signature: str
+    statement: Dict[str, Any]
+
+
+@dataclass(frozen=True)
+class OfflineProbeHTTPObservationPayload(object):
+    """OfflineProbeHTTPObservationPayload"""
+
+    attemptId: str
+    eventType: Literal["OfflineProbeHTTPObservation"]
+    grantId: str
+    nowEpoch: int
+    observation: str
+    accountIdentity: Optional[str] = None
+    bodyComplete: Optional[bool] = None
+    connectedToSendMs: Optional[int] = None
+    contentType: Optional[str] = None
+    credentialIdentity: Optional[Digest] = None
+    dataBase64: Optional[str] = None
+    frameDigest: Optional[Digest] = None
+    framingValid: Optional[bool] = None
+    generationId: Optional[str] = None
+    headerDigest: Optional[Digest] = None
+    lookupRequestDigest: Optional[Digest] = None
+    lookupSequence: Optional[int] = None
+    lookupStatus: Optional[int] = None
+    observedEpoch: Optional[int] = None
+    publicHeaderDigest: Optional[Digest] = None
+    requestBytes: Optional[int] = None
+    requestDigest: Optional[Digest] = None
+    status: Optional[int] = None
+    tlsHost: Optional[str] = None
+    tlsPeerDigest: Optional[Digest] = None
+    tlsVersion: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class OfflineProbePausedPayload(object):
+    """OfflineProbePausedPayload"""
+
+    eventType: Literal["OfflineProbePaused"]
+    grantId: str
+    nowEpoch: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class OfflineProbePhaseAttachedPayload(object):
+    """OfflineProbePhaseAttachedPayload"""
+
+    actorId: str
+    eventType: Literal["OfflineProbePhaseAttached"]
+    grantId: str
+    manifestRaw: str
+    nowEpoch: int
+    providerApprovalPublicKey: Optional[str] = None
+    providerApprovalSignature: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class OfflineProbeReservedPayload(object):
+    """OfflineProbeReservedPayload"""
+
+    attemptId: str
+    eventType: Literal["OfflineProbeReserved"]
+    grantId: str
+    nowEpoch: int
+
+
+@dataclass(frozen=True)
+class OfflineProbeSettledPayload(object):
+    """OfflineProbeSettledPayload"""
+
+    attemptId: str
+    eventType: Literal["OfflineProbeSettled"]
+    evidenceDigest: Optional[str]
+    grantExpiredAtSettlement: bool
+    grantId: str
+    grantStateAtSettlement: str
+    grantVersionAtSettlement: int
+    nowEpoch: int
+    outcome: str
+    reason: str
+    reportedCostUnits: Optional[int]
+    reportedTokens: Optional[int]
+    recovered: Optional[bool] = None
+
+
+@dataclass(frozen=True)
+class OfflineProbeStartedPayload(object):
+    """OfflineProbeStartedPayload"""
+
+    attemptId: str
+    eventType: Literal["OfflineProbeStarted"]
+    grantId: str
+    nowEpoch: int
+    requestDigest: Digest
+    streamMode: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class OfflineProbeWireChunkPayload(object):
+    """OfflineProbeWireChunkPayload"""
+
+    attemptId: str
+    dataBase64: str
+    eventType: Literal["OfflineProbeWireChunk"]
+    grantId: str
+    nowEpoch: int
+    sequence: int
 
 
 @dataclass(frozen=True)
@@ -2365,7 +2616,7 @@ class ToolExecutionTerminatedPayload(object):
 
 
 # discriminated on 'eventType'
-EventPayload = Union[MissionCreatedPayload, PolicyEvaluatedPayload, MissionStateChangedPayload, CheckpointCreatedPayload, MissionResumedPayload, TaskCreatedPayload, TaskTransitionedPayload, TaskResultSubmittedPayload, CapabilityGrantedPayload, CapabilityLeaseActivatedPayload, CapabilityUseReservedPayload, CapabilityUseFinalizedPayload, CapabilityReservationReconciledPayload, CapabilityGrantRevokedPayload, CapabilityLeaseRevokedPayload, DriverRunCreatedPayload, DriverRunStateChangedPayload, DriverRunDispatchBoundaryRecordedPayload, ClaimCreatedPayload, EvidenceRecordedPayload, ClaimVerifiedPayload, ClaimGuardDecidedPayload, HumanApprovalRequestedPayload, HumanApprovalDecidedPayload, HumanApprovalRevokedPayload, HumanApprovalConsumedPayload, HumanApprovalConsumedForCapabilityPayload, ArtifactPromotionPreparedPayload, ArtifactPromotionAuthorizedPayload, ArtifactPromotionAdoptedPayload, ArtifactPromotionDiscardedPayload, CohortCreatedPayload, CohortSnapshotPersistedPayload, CohortSteeredPayload, CouncilAdmittedPayload, CouncilAnalysisRecordedPayload, ReplayForkCreatedPayload, ToolExecutionPreparedPayload, ToolExecutionAdmittedPayload, ToolExecutionDispatchingPayload, ToolExecutionEffectObservedPayload, ToolExecutionSettlingPayload, ToolExecutionTerminatedPayload, PromptProposalCreatedPayload, PromptProposalRevisedPayload, PromptProposalCancelledPayload, BotRegisteredPayload, CognitiveCandidateProposedPayload, CognitiveCandidateDecidedPayload, SkillCandidateCreatedPayload, SkillCandidateTransitionedPayload, LabBoardItemCreatedPayload, LabBoardItemTransitionedPayload, DelegateAssignedPayload, DelegateAssignmentTransitionedPayload, CloudflareResourceAdoptionApprovalConsumedPayload, CloudflareResourceBindingCreatedPayload, SandboxLeaseReservedPayload, SandboxLeaseTransitionedPayload, MeetingLedgerBoundPayload, MeetingConvenedPayload, MeetingJoinedPayload, MeetingContributionRecordedPayload, MeetingEndedPayload]
+EventPayload = Union[ManifestPhaseReservationReleasedPayload, ManifestPhaseRowStoppedPayload, ManifestPhaseOmittedPayload, ManifestPhaseClosedPayload, ManifestPhaseWireChunkPayload, ManifestPhaseWireClosedPayload, ManifestPhaseAttachedPayload, ManifestPhaseReservedPayload, ManifestPhaseStartedPayload, ManifestPhaseRecoveredPayload, ManifestPhasePausedPayload, OfflineProbeAccountOpenedPayload, OfflineProbeAccountReopenedPayload, OfflineProbePhaseAttachedPayload, OfflineProbeReservedPayload, OfflineProbeStartedPayload, OfflineProbeWireChunkPayload, OfflineProbeHTTPObservationPayload, OfflineProbeSettledPayload, OfflineProbePausedPayload, MissionCreatedPayload, PolicyEvaluatedPayload, MissionStateChangedPayload, CheckpointCreatedPayload, MissionResumedPayload, TaskCreatedPayload, TaskTransitionedPayload, TaskResultSubmittedPayload, CapabilityGrantedPayload, CapabilityLeaseActivatedPayload, CapabilityUseReservedPayload, CapabilityUseFinalizedPayload, CapabilityReservationReconciledPayload, CapabilityGrantRevokedPayload, CapabilityLeaseRevokedPayload, DriverRunCreatedPayload, DriverRunStateChangedPayload, DriverRunDispatchBoundaryRecordedPayload, ClaimCreatedPayload, EvidenceRecordedPayload, ClaimVerifiedPayload, ClaimGuardDecidedPayload, HumanApprovalRequestedPayload, HumanApprovalDecidedPayload, HumanApprovalRevokedPayload, HumanApprovalConsumedPayload, HumanApprovalConsumedForCapabilityPayload, ArtifactPromotionPreparedPayload, ArtifactPromotionAuthorizedPayload, ArtifactPromotionAdoptedPayload, ArtifactPromotionDiscardedPayload, CohortCreatedPayload, CohortSnapshotPersistedPayload, CohortSteeredPayload, CouncilAdmittedPayload, CouncilAnalysisRecordedPayload, ReplayForkCreatedPayload, ToolExecutionPreparedPayload, ToolExecutionAdmittedPayload, ToolExecutionDispatchingPayload, ToolExecutionEffectObservedPayload, ToolExecutionSettlingPayload, ToolExecutionTerminatedPayload, PromptProposalCreatedPayload, PromptProposalRevisedPayload, PromptProposalCancelledPayload, BotRegisteredPayload, CognitiveCandidateProposedPayload, CognitiveCandidateDecidedPayload, SkillCandidateCreatedPayload, SkillCandidateTransitionedPayload, LabBoardItemCreatedPayload, LabBoardItemTransitionedPayload, DelegateAssignedPayload, DelegateAssignmentTransitionedPayload, CloudflareResourceAdoptionApprovalConsumedPayload, CloudflareResourceBindingCreatedPayload, SandboxLeaseReservedPayload, SandboxLeaseTransitionedPayload, MeetingLedgerBoundPayload, MeetingConvenedPayload, MeetingJoinedPayload, MeetingContributionRecordedPayload, MeetingEndedPayload]
 
 
 class EventType(str, Enum):
@@ -2435,6 +2686,26 @@ class EventType(str, Enum):
     MEETINGJOINED = "MeetingJoined"
     MEETINGCONTRIBUTIONRECORDED = "MeetingContributionRecorded"
     MEETINGENDED = "MeetingEnded"
+    OFFLINEPROBEACCOUNTOPENED = "OfflineProbeAccountOpened"
+    OFFLINEPROBEACCOUNTREOPENED = "OfflineProbeAccountReopened"
+    OFFLINEPROBEPHASEATTACHED = "OfflineProbePhaseAttached"
+    OFFLINEPROBERESERVED = "OfflineProbeReserved"
+    OFFLINEPROBESTARTED = "OfflineProbeStarted"
+    OFFLINEPROBEWIRECHUNK = "OfflineProbeWireChunk"
+    OFFLINEPROBEHTTPOBSERVATION = "OfflineProbeHTTPObservation"
+    OFFLINEPROBESETTLED = "OfflineProbeSettled"
+    OFFLINEPROBEPAUSED = "OfflineProbePaused"
+    MANIFESTPHASEATTACHED = "ManifestPhaseAttached"
+    MANIFESTPHASERESERVED = "ManifestPhaseReserved"
+    MANIFESTPHASESTARTED = "ManifestPhaseStarted"
+    MANIFESTPHASERECOVERED = "ManifestPhaseRecovered"
+    MANIFESTPHASEPAUSED = "ManifestPhasePaused"
+    MANIFESTPHASEWIRECHUNK = "ManifestPhaseWireChunk"
+    MANIFESTPHASEWIRECLOSED = "ManifestPhaseWireClosed"
+    MANIFESTPHASEROWSTOPPED = "ManifestPhaseRowStopped"
+    MANIFESTPHASEOMITTED = "ManifestPhaseOmitted"
+    MANIFESTPHASECLOSED = "ManifestPhaseClosed"
+    MANIFESTPHASERESERVATIONRELEASED = "ManifestPhaseReservationReleased"
 
 
 @dataclass(frozen=True)

@@ -260,7 +260,7 @@ def load_manifest(raw: bytes, *, expected_digest: str, running_commit: str,
     _require(len(attempts) == caps["attempt_ceiling"], "MANIFEST_ATTEMPT_CEILING")
     _require(sum(c.token_limit for c in calls.values()) == caps["token_ceiling"],
              "MANIFEST_TOKEN_CEILING")
-    _require(sum(c.max_cost_units for c in calls.values()) <= caps["cost_ceiling_units"],
+    _require(sum(c.max_cost_units for c in calls.values()) == caps["cost_ceiling_units"],
              "MANIFEST_COST_CEILING")
     _require(caps["max_open_tasks"] <= len(task_sequences)
              and caps["max_open_calls"] <= len(calls), "MANIFEST_CONCURRENCY_CEILING")

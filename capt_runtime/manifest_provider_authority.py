@@ -1,0 +1,102 @@
+"""Provider-only R0 manifest and exact grant/approval verification.
+
+Separate domain from offline fixtures; does not issue a grant or allow a
+network call. Runtime integration must validate this boundary at attach and
+at each send using authoritative committed snapshots and a host-pinned
+external approval verifier, never data authored by the study driver.
+"""
+from __future__ import annotations
+
+import json
+import base64
+import binascii
+from .contracts import canonical_json
+from .manifest_execution_contract import _require, _string, _SHA, digest
+from .manifest_probe_authority import manifest_bytes, utc_timestamp, PROVIDER_CAPABILITY
+from .manifest_external_approval import ApprovalContext, ApprovalVerifier
+from .manifest_route_probe import compile_probe_plan
+
+KIND="manhattan.r0.provider-manifest.v1"
+OPERATION="manhattan.r0.provider"
+SCOPE={"kind":"network","hosts":["openrouter.ai"]}
+CONDITIONS=[{"kind":"requires_approval","approverRole":"human_operator"}]
+
+
+def provider_manifest_bytes(plan, *, approval_key_digest, **context):
+    """Derive an exact live-intended object; offline raw bytes never qualify."""
+    _string(context["credential_identity"],_SHA)
+    offline=json.loads(manifest_bytes(plan,**context))
+    offline.update(schema=KIND,mode="provider-only",provider_origin="https://openrouter.ai",
+                   transport="direct-https-v1",approval_key_digest=_string(approval_key_digest,_SHA))
+    return canonical_json(offline).encode("utf-8")
+
+
+def provider_commitment(raw, manifest_id):
+    return {"kind":KIND,"digest":digest(raw),"reference":_string(manifest_id)}
+
+
+def provider_proof_commitment(signature_b64,grant_id):
+    _require(type(signature_b64) is str and len(signature_b64)==88,"MEA_APPROVAL_SIGNATURE")
+    try:
+        signature=base64.b64decode(signature_b64,validate=True)
+    except (ValueError,binascii.Error) as exc:
+        from .manifest_execution_contract import ManifestDenied
+        raise ManifestDenied("MEA_APPROVAL_SIGNATURE") from exc
+    _require(len(signature)==64 and base64.b64encode(signature).decode("ascii")==signature_b64,
+             "MEA_APPROVAL_SIGNATURE")
+    return {"kind":"manhattan.operator-proof.v1","digest":digest(signature),"reference":_string(grant_id)}
+
+
+def verify_provider_manifest(raw, *, call_bytes, prompt_bytes, settings_bytes, model_key, provider_name,
+                             expected_precision, expected_digest, approval_key_digest, accepted_model_names=None,
+                             deadline_ceiling_seconds=10800, **context):
+    _require(type(raw) is bytes and digest(raw)==_string(expected_digest,_SHA),"R0_PROVIDER_MANIFEST_DIGEST")
+    plan=compile_probe_plan(call_bytes=call_bytes,prompt_bytes=prompt_bytes,settings_bytes=settings_bytes,
+        expected_call_hash=digest(call_bytes),expected_prompt_hash=digest(prompt_bytes),expected_settings_hash=digest(settings_bytes),
+        model_key=model_key,provider_name=provider_name,expected_precision=expected_precision,
+        accepted_model_names=accepted_model_names,deadline_ceiling_seconds=deadline_ceiling_seconds)
+    _require(raw==provider_manifest_bytes(plan,approval_key_digest=approval_key_digest,**context),
+             "R0_PROVIDER_MANIFEST_CONTEXT")
+    return plan
+
+
+def verify_provider_authority(*, raw, grant, approval, trusted_verifier, signature_b64, running_commit,
+                              expected_actor_id, now_epoch):
+    """Read-only check of a consumed approval plus the exact provider grant.
+
+    Caller must derive grant and approval from the store and verify the
+    manifest sources at attach. The signed context prevents forged ledger
+    history from establishing provider authority by itself.
+    """
+    _require(type(trusted_verifier) is ApprovalVerifier,"R0_PROVIDER_VERIFIER")
+    _require(type(raw) is bytes and 0<len(raw)<=32*1024*1024,"R0_PROVIDER_MANIFEST_KIND")
+    m=json.loads(raw)
+    _require(m.get("phase")=="R0" and m.get("schema")==KIND and m.get("mode")=="provider-only"
+             and m.get("provider_origin")=="https://openrouter.ai"
+             and m.get("transport")=="direct-https-v1","R0_PROVIDER_MANIFEST_KIND")
+    _require(m["code_commit"]==running_commit,"R0_RUNNING_COMMIT")
+    bindings=[provider_commitment(raw,m["manifest_id"]),provider_proof_commitment(signature_b64,grant["grantId"])]
+    _require(grant.get("capabilityId")==PROVIDER_CAPABILITY and approval.get("requestedCapability")==PROVIDER_CAPABILITY
+             and grant.get("operations")==approval.get("operations")==[OPERATION]
+             and grant.get("scope")==approval.get("scope")==SCOPE
+             and grant.get("conditions")==approval.get("capabilityConditions")==CONDITIONS,
+             "R0_PROVIDER_CAPABILITY")
+    _require(grant.get("grantState")=="granted" and grant.get("revocation") is None and grant.get("lease") is None
+             and approval.get("state")=="consumed" and approval.get("remainingUses")==0
+             and grant.get("approvalRequestId")==approval.get("requestId"),"R0_PROVIDER_GRANT_STATE")
+    _require(grant.get("externalCommitments")==approval.get("externalCommitments")==bindings,
+             "R0_PROVIDER_APPROVAL_BINDING")
+    _require(grant.get("subjectActorId")==expected_actor_id
+             and approval.get("capabilitySubject")=={"actorId":expected_actor_id,"kind":"execution_plane"},
+             "R0_PROVIDER_SUBJECT")
+    _require(grant.get("maxUses")==approval.get("capabilityMaxUses")==99
+             and grant.get("validUntil")==approval.get("expiresAt")==utc_timestamp(m["expires_at_epoch"]),
+             "R0_PROVIDER_GRANT_BOUND")
+    from datetime import datetime
+    start=int(datetime.fromisoformat(grant["validFrom"].replace("Z","+00:00")).timestamp())
+    _require(grant["validFrom"]==utc_timestamp(start),"R0_PROVIDER_GRANT_TIME")
+    proof=trusted_verifier.verify(ApprovalContext("R0",m["manifest_id"],raw,running_commit,
+                grant["grantId"],expected_actor_id,m["account_identity"],m["credential_identity"],start,m["expires_at_epoch"]),
+                signature_b64=signature_b64,now_epoch=now_epoch)
+    _require(proof["operatorKeyDigest"]==m["approval_key_digest"],"R0_PROVIDER_APPROVAL_KEY")
+    return proof

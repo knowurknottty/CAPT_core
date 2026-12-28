@@ -1,0 +1,40 @@
+{
+  "cases": [
+    {
+      "id": "manifest-phase-reserve-accepted",
+      "type": "EventPayload",
+      "expectValid": true,
+      "value": {
+        "eventType": "ManifestPhaseReserved",
+        "grantId": "synthetic-grant",
+        "nowEpoch": 1790564420,
+        "attemptId": "c1"
+      }
+    },
+    {
+      "id": "manifest-phase-reserve-rejects-caller-zero-proof",
+      "type": "EventPayload",
+      "expectValid": false,
+      "value": {
+        "eventType": "ManifestPhaseReserved",
+        "grantId": "synthetic-grant",
+        "nowEpoch": 1790564420,
+        "attemptId": "c1",
+        "zeroProven": true
+      }
+    },
+    {
+      "id": "manifest-phase-recover-rejects-caller-attempt-list",
+      "type": "EventPayload",
+      "expectValid": false,
+      "value": {
+        "eventType": "ManifestPhaseRecovered",
+        "grantId": "synthetic-grant",
+        "nowEpoch": 1790564420,
+        "attempts": [
+          "c1"
+        ]
+      }
+    }
+  ]
+}

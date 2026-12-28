@@ -18,6 +18,7 @@ from .replay_fork import ReplayForkAggregate
 from .sandbox_lease import SandboxLeaseAggregate
 from .skill_candidate import SkillCandidateAggregate
 from .tool_execution import ToolExecutionAggregate
+from .offline_probe import OfflineProbeAggregate
 
 ALL_AGGREGATES = (
     MissionAggregate,
@@ -39,6 +40,7 @@ ALL_AGGREGATES = (
     ArtifactPromotionAggregate,
     ToolExecutionAggregate,
     SandboxLeaseAggregate,
+    OfflineProbeAggregate,
 )
 
 __all__ = [
@@ -62,5 +64,6 @@ __all__ = [
     "TaskAggregate",
     "ToolExecutionAggregate",
     "SandboxLeaseAggregate",
+    "OfflineProbeAggregate",
     "scope_contains",
 ]

@@ -147,7 +147,7 @@ class AppendRequest(object):
 class EventStore(object):
     """Transactional aggregate + ledger + outbox store."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, explicit_state_key: bytes | None = None) -> None:
         self.path = path
         if path != ":memory:":
             parent = Path(path).parent
@@ -158,7 +158,7 @@ class EventStore(object):
                 except OSError:
                     pass
         self._lock = threading.RLock()
-        self._protector = AtRestProtector.for_path(path)
+        self._protector = AtRestProtector.for_path(path, explicit_key=explicit_state_key)
         self._conn = sqlite3.connect(
             path, isolation_level=None, check_same_thread=False, timeout=5.0
         )
@@ -263,10 +263,25 @@ class EventStore(object):
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self._conn
-            except BaseException:
-                self._conn.execute("ROLLBACK")
+                self._conn.execute("COMMIT")
+            except BaseException as original:
+                # SQLITE_FULL, IOERR and several other errors can already
+                # have rolled back the transaction. Do not mask the actual
+                # cause with a second ROLLBACK. A failed COMMIT can also
+                # leave a transaction active; clean that up before reuse.
+                if self._conn.in_transaction:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.Error as rollback_error:
+                        # Never let an uncertain transaction be reused.
+                        try:
+                            self._conn.close()
+                        except sqlite3.Error:
+                            pass
+                        if hasattr(original, "add_note"):
+                            original.add_note("EventStore rollback failed; connection closed: "
+                                              + type(rollback_error).__name__)
                 raise
-            self._conn.execute("COMMIT")
 
     # -- reads -------------------------------------------------------------
 
@@ -355,8 +370,9 @@ class EventStore(object):
     def pending_outbox(self) -> List[str]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT event_id FROM outbox WHERE status = 'pending' "
-                "ORDER BY global_sequence ASC"
+                "SELECT o.event_id FROM outbox o LEFT JOIN events e ON e.event_id=o.event_id "
+                "WHERE o.status = 'pending' AND (e.stream_id IS NULL OR e.stream_id != 'offline_probe-manhattan-r0') "
+                "ORDER BY o.global_sequence ASC"
             ).fetchall()
             return [r["event_id"] for r in rows]
 
@@ -625,6 +641,21 @@ class EventStore(object):
             or envelope["payload"]["eventType"] in MEETING_EVENT_TYPES
         ):
             raise IntegrityViolation("meeting event requires a bound private ledger")
+        from .manifest_probe_runtime import STREAM, KIND_STREAM, EVENTS, reduce_event, validate_context
+        relevant = (append.stream_id.startswith("offline_probe-")
+                    or envelope["streamId"].startswith("offline_probe-")
+                    or append.kind == KIND_STREAM or envelope["eventType"] in EVENTS
+                    or envelope["payload"]["eventType"] in EVENTS)
+        if relevant:
+            if not (append.stream_id == envelope["streamId"] == STREAM
+                    and append.kind == KIND_STREAM and envelope["eventType"] in EVENTS
+                    and envelope["payload"]["eventType"] == envelope["eventType"]):
+                raise IntegrityViolation("offline probe event/stream mismatch")
+            current = self.load_state(STREAM)
+            validate_context(current, envelope, self.load_state, self.aggregate_version)
+            expected = reduce_event(current, envelope["payload"])
+            if expected != append.state:
+                raise IntegrityViolation("offline probe state does not follow event")
 
     def commit_command(
         self,
@@ -632,6 +663,8 @@ class EventStore(object):
         idempotency_key: str,
         operation_fingerprint: str,
         command_id: str,
+        *, expected_versions: Optional[Dict[str, int]] = None,
+        authority_precommit: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         """Steps 1-6 of the transaction rule, atomically.
 
@@ -684,6 +717,20 @@ class EventStore(object):
                     replayed["status"] = "idempotent"
                     replayed["replayed"] = True
                     return replayed
+
+                # Read-only authority streams are guarded in the same write
+                # transaction as the effect ledger. A concurrent revocation
+                # cannot slip between snapshot validation and commit.
+                for stream_id, expected in (expected_versions or {}).items():
+                    row = conn.execute(
+                        "SELECT version FROM aggregates WHERE stream_id = ?", (stream_id,)
+                    ).fetchone()
+                    actual = int(row["version"]) if row else 0
+                    if actual != expected:
+                        raise ConcurrencyConflict(stream_id, expected, actual)
+
+                if authority_precommit is not None:
+                    authority_precommit()
 
                 chain = self.head_chain()
                 written: List[Dict[str, Any]] = []
@@ -757,11 +804,14 @@ class EventStore(object):
                         ),
                     )
 
-                    conn.execute(
-                        "INSERT INTO outbox (event_id, global_sequence, status, attempts) "
-                        "VALUES (?,?, 'pending', 0)",
-                        (envelope["eventId"], global_sequence),
-                    )
+                    # This scratch stream is ledger-only, not a publishable
+                    # capability/event feed; admission already binds its kind.
+                    if append.stream_id != "offline_probe-manhattan-r0":
+                        conn.execute(
+                            "INSERT INTO outbox (event_id, global_sequence, status, attempts) "
+                            "VALUES (?,?, 'pending', 0)",
+                            (envelope["eventId"], global_sequence),
+                        )
 
                     written.append(envelope)
 
@@ -790,6 +840,8 @@ class EventStore(object):
                         written[-1]["globalSequence"] if written else None,
                     ),
                 )
+                if authority_precommit is not None:
+                    authority_precommit()
 
             return result
 
@@ -807,12 +859,16 @@ class EventStore(object):
         for event_id in self.pending_outbox():
             with self._lock:
                 row = self._conn.execute(
-                    "SELECT event_id, envelope_json FROM events WHERE event_id = ?", (event_id,)
+                    "SELECT event_id, envelope_json, stream_id FROM events WHERE event_id = ?", (event_id,)
                 ).fetchone()
                 if row is None:
                     raise IntegrityViolation(
                         "outbox references event %s with no ledger row" % event_id
                     )
+                if row["stream_id"] == "offline_probe-manhattan-r0":
+                    # Defense in depth for historical pending rows; do not
+                    # dispatch or mark delivered anything from this stream.
+                    continue
                 envelope = self._open_json(
                     row["envelope_json"], table="events", column="envelope_json", key=row["event_id"]
                 )

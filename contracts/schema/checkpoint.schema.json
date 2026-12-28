@@ -333,6 +333,13 @@
             "$ref": "checkpoint.schema.json#/$defs/StreamVersionEntry"
           }
         },
+        "offlineProbeVersions": {
+          "type": "array",
+          "maxItems": 4096,
+          "items": {
+            "$ref": "checkpoint.schema.json#/$defs/StreamVersionEntry"
+          }
+        },
         "cloudflareResourceBindingVersions": {
           "type": "array",
           "maxItems": 4096,

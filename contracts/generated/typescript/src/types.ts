@@ -4,7 +4,7 @@
 // regenerate:     python3 contracts/tools/generate.py
 // drift check:    python3 contracts/tools/check_drift.py
 // schema version: 1.0.0
-// source digest:  sha256:a5ad1c4c74b65188944bfbed63394c5b9459ada5f3d5eed8bfec79eb65393d31
+// source digest:  sha256:3adb5f2ef920513ec8f44c6270842ca83c003d4971e55e1f7369510b7561a775
 //
 // The JSON Schema source is normative (ADR-0101). Edits made here are
 // erased on the next generation and will fail the CI drift check.
@@ -457,6 +457,7 @@ export interface CheckpointManifest {
   readonly delegateAssignmentVersions?: readonly StreamVersionEntry[];
   readonly humanApprovalVersions?: readonly StreamVersionEntry[];
   readonly labBoardVersions?: readonly StreamVersionEntry[];
+  readonly offlineProbeVersions?: readonly StreamVersionEntry[];
   readonly promptProposalVersions?: readonly StreamVersionEntry[];
   readonly replayForkVersions?: readonly StreamVersionEntry[];
   readonly sandboxLeaseVersions?: readonly StreamVersionEntry[];
@@ -1758,6 +1759,26 @@ export interface EventEnvelope {
 /** Discriminated union on eventType. Ledger Finding C: no arbitrary event payload is permitted. */
 /** Discriminated on `eventType`. */
 export type EventPayload =
+  | ManifestPhaseReservationReleasedPayload
+  | ManifestPhaseRowStoppedPayload
+  | ManifestPhaseOmittedPayload
+  | ManifestPhaseClosedPayload
+  | ManifestPhaseWireChunkPayload
+  | ManifestPhaseWireClosedPayload
+  | ManifestPhaseAttachedPayload
+  | ManifestPhaseReservedPayload
+  | ManifestPhaseStartedPayload
+  | ManifestPhaseRecoveredPayload
+  | ManifestPhasePausedPayload
+  | OfflineProbeAccountOpenedPayload
+  | OfflineProbeAccountReopenedPayload
+  | OfflineProbePhaseAttachedPayload
+  | OfflineProbeReservedPayload
+  | OfflineProbeStartedPayload
+  | OfflineProbeWireChunkPayload
+  | OfflineProbeHTTPObservationPayload
+  | OfflineProbeSettledPayload
+  | OfflineProbePausedPayload
   | MissionCreatedPayload
   | PolicyEvaluatedPayload
   | MissionStateChangedPayload
@@ -1824,7 +1845,7 @@ export type EventPayload =
   | MeetingEndedPayload;
 
 /** Closed set of authoritative event types. A driver-supplied name is not a member and is rejected by the store (ADR-0110). */
-export type EventType = "MissionCreated" | "PolicyEvaluated" | "MissionStateChanged" | "CheckpointCreated" | "MissionResumed" | "TaskCreated" | "TaskTransitioned" | "TaskResultSubmitted" | "CapabilityGranted" | "CapabilityLeaseActivated" | "CapabilityUseReserved" | "CapabilityUseFinalized" | "CapabilityReservationReconciled" | "CapabilityGrantRevoked" | "CapabilityLeaseRevoked" | "DriverRunCreated" | "DriverRunStateChanged" | "DriverRunDispatchBoundaryRecorded" | "ClaimCreated" | "EvidenceRecorded" | "ClaimVerified" | "ClaimGuardDecided" | "HumanApprovalRequested" | "HumanApprovalDecided" | "HumanApprovalRevoked" | "HumanApprovalConsumed" | "HumanApprovalConsumedForCapability" | "PromptProposalCreated" | "PromptProposalRevised" | "PromptProposalCancelled" | "ArtifactPromotionPrepared" | "ArtifactPromotionAuthorized" | "ArtifactPromotionAdopted" | "ArtifactPromotionDiscarded" | "CohortCreated" | "CohortSnapshotPersisted" | "CohortSteered" | "CouncilAdmitted" | "CouncilAnalysisRecorded" | "ReplayForkCreated" | "ToolExecutionPrepared" | "ToolExecutionAdmitted" | "ToolExecutionDispatching" | "ToolExecutionEffectObserved" | "ToolExecutionSettling" | "ToolExecutionTerminated" | "BotRegistered" | "CognitiveCandidateProposed" | "CognitiveCandidateDecided" | "SkillCandidateCreated" | "SkillCandidateTransitioned" | "LabBoardItemCreated" | "LabBoardItemTransitioned" | "DelegateAssigned" | "DelegateAssignmentTransitioned" | "CloudflareResourceAdoptionApprovalConsumed" | "CloudflareResourceBindingCreated" | "SandboxLeaseReserved" | "SandboxLeaseTransitioned" | "MeetingLedgerBound" | "MeetingConvened" | "MeetingJoined" | "MeetingContributionRecorded" | "MeetingEnded";
+export type EventType = "MissionCreated" | "PolicyEvaluated" | "MissionStateChanged" | "CheckpointCreated" | "MissionResumed" | "TaskCreated" | "TaskTransitioned" | "TaskResultSubmitted" | "CapabilityGranted" | "CapabilityLeaseActivated" | "CapabilityUseReserved" | "CapabilityUseFinalized" | "CapabilityReservationReconciled" | "CapabilityGrantRevoked" | "CapabilityLeaseRevoked" | "DriverRunCreated" | "DriverRunStateChanged" | "DriverRunDispatchBoundaryRecorded" | "ClaimCreated" | "EvidenceRecorded" | "ClaimVerified" | "ClaimGuardDecided" | "HumanApprovalRequested" | "HumanApprovalDecided" | "HumanApprovalRevoked" | "HumanApprovalConsumed" | "HumanApprovalConsumedForCapability" | "PromptProposalCreated" | "PromptProposalRevised" | "PromptProposalCancelled" | "ArtifactPromotionPrepared" | "ArtifactPromotionAuthorized" | "ArtifactPromotionAdopted" | "ArtifactPromotionDiscarded" | "CohortCreated" | "CohortSnapshotPersisted" | "CohortSteered" | "CouncilAdmitted" | "CouncilAnalysisRecorded" | "ReplayForkCreated" | "ToolExecutionPrepared" | "ToolExecutionAdmitted" | "ToolExecutionDispatching" | "ToolExecutionEffectObserved" | "ToolExecutionSettling" | "ToolExecutionTerminated" | "BotRegistered" | "CognitiveCandidateProposed" | "CognitiveCandidateDecided" | "SkillCandidateCreated" | "SkillCandidateTransitioned" | "LabBoardItemCreated" | "LabBoardItemTransitioned" | "DelegateAssigned" | "DelegateAssignmentTransitioned" | "CloudflareResourceAdoptionApprovalConsumed" | "CloudflareResourceBindingCreated" | "SandboxLeaseReserved" | "SandboxLeaseTransitioned" | "MeetingLedgerBound" | "MeetingConvened" | "MeetingJoined" | "MeetingContributionRecorded" | "MeetingEnded" | "OfflineProbeAccountOpened" | "OfflineProbeAccountReopened" | "OfflineProbePhaseAttached" | "OfflineProbeReserved" | "OfflineProbeStarted" | "OfflineProbeWireChunk" | "OfflineProbeHTTPObservation" | "OfflineProbeSettled" | "OfflineProbePaused" | "ManifestPhaseAttached" | "ManifestPhaseReserved" | "ManifestPhaseStarted" | "ManifestPhaseRecovered" | "ManifestPhasePaused" | "ManifestPhaseWireChunk" | "ManifestPhaseWireClosed" | "ManifestPhaseRowStopped" | "ManifestPhaseOmitted" | "ManifestPhaseClosed" | "ManifestPhaseReservationReleased";
 export const EventTypeValues = [
   "MissionCreated",
   "PolicyEvaluated",
@@ -1890,6 +1911,26 @@ export const EventTypeValues = [
   "MeetingJoined",
   "MeetingContributionRecorded",
   "MeetingEnded",
+  "OfflineProbeAccountOpened",
+  "OfflineProbeAccountReopened",
+  "OfflineProbePhaseAttached",
+  "OfflineProbeReserved",
+  "OfflineProbeStarted",
+  "OfflineProbeWireChunk",
+  "OfflineProbeHTTPObservation",
+  "OfflineProbeSettled",
+  "OfflineProbePaused",
+  "ManifestPhaseAttached",
+  "ManifestPhaseReserved",
+  "ManifestPhaseStarted",
+  "ManifestPhaseRecovered",
+  "ManifestPhasePaused",
+  "ManifestPhaseWireChunk",
+  "ManifestPhaseWireClosed",
+  "ManifestPhaseRowStopped",
+  "ManifestPhaseOmitted",
+  "ManifestPhaseClosed",
+  "ManifestPhaseReservationReleased",
 ] as const;
 
 /** EvidenceRecordedPayload */
@@ -1942,6 +1983,105 @@ export interface LabBoardItemTransitionedPayload {
   readonly itemId: Identifier;
   readonly toState: LabBoardState;
   readonly reason?: string | null;
+}
+
+/** ManifestPhaseAttachedPayload */
+export interface ManifestPhaseAttachedPayload {
+  readonly accountId: string;
+  readonly actorId: string;
+  readonly callListBase64: string;
+  readonly eventType: "ManifestPhaseAttached";
+  readonly grantId: string;
+  readonly manifestBase64: string;
+  readonly manifestDigest: string;
+  readonly nowEpoch: number;
+  readonly operatorKeyDigest: string;
+  readonly operatorPublicKey: string;
+  readonly runningCommit: string;
+  readonly scheduleBase64: string;
+  readonly signature: string;
+}
+
+/** ManifestPhaseClosedPayload */
+export interface ManifestPhaseClosedPayload {
+  readonly eventType: "ManifestPhaseClosed";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+  readonly logicalPolicy?: number;
+}
+
+/** ManifestPhaseOmittedPayload */
+export interface ManifestPhaseOmittedPayload {
+  readonly eventType: "ManifestPhaseOmitted";
+  readonly grantId: string;
+  readonly invocationId: string;
+  readonly nowEpoch: number;
+}
+
+/** ManifestPhasePausedPayload */
+export interface ManifestPhasePausedPayload {
+  readonly eventType: "ManifestPhasePaused";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+}
+
+/** ManifestPhaseRecoveredPayload */
+export interface ManifestPhaseRecoveredPayload {
+  readonly eventType: "ManifestPhaseRecovered";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+}
+
+/** ManifestPhaseReservationReleasedPayload */
+export interface ManifestPhaseReservationReleasedPayload {
+  readonly attemptId: string;
+  readonly eventType: "ManifestPhaseReservationReleased";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+}
+
+/** ManifestPhaseReservedPayload */
+export interface ManifestPhaseReservedPayload {
+  readonly attemptId: string;
+  readonly eventType: "ManifestPhaseReserved";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+}
+
+/** ManifestPhaseRowStoppedPayload */
+export interface ManifestPhaseRowStoppedPayload {
+  readonly eventType: "ManifestPhaseRowStopped";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+  readonly rowId: string;
+}
+
+/** ManifestPhaseStartedPayload */
+export interface ManifestPhaseStartedPayload {
+  readonly attemptId: string;
+  readonly eventType: "ManifestPhaseStarted";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+  readonly fixtureRequestDigest?: string;
+}
+
+/** ManifestPhaseWireChunkPayload */
+export interface ManifestPhaseWireChunkPayload {
+  readonly attemptId: string;
+  readonly dataBase64: string;
+  readonly eventType: "ManifestPhaseWireChunk";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+  readonly sequence: number;
+}
+
+/** ManifestPhaseWireClosedPayload */
+export interface ManifestPhaseWireClosedPayload {
+  readonly attemptId: string;
+  readonly eventType: "ManifestPhaseWireClosed";
+  readonly fault: unknown;
+  readonly grantId: string;
+  readonly nowEpoch: number;
 }
 
 /** MeetingArenaSubject */
@@ -2053,6 +2193,117 @@ export interface MissionStateChangedPayload {
   readonly fromState: MissionState;
   readonly reason: string;
   readonly toState: MissionState;
+}
+
+/** OfflineProbeAccountOpenedPayload */
+export interface OfflineProbeAccountOpenedPayload {
+  readonly accountId: string;
+  readonly costLimit: number;
+  readonly eventType: "OfflineProbeAccountOpened";
+  readonly tokenLimit: number;
+  readonly providerBound?: boolean;
+}
+
+/** OfflineProbeAccountReopenedPayload */
+export interface OfflineProbeAccountReopenedPayload {
+  readonly eventType: "OfflineProbeAccountReopened";
+  readonly nowEpoch: number;
+  readonly signature: string;
+  readonly statement: Readonly<Record<string, unknown>>;
+}
+
+/** OfflineProbeHTTPObservationPayload */
+export interface OfflineProbeHTTPObservationPayload {
+  readonly attemptId: string;
+  readonly eventType: "OfflineProbeHTTPObservation";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+  readonly observation: string;
+  readonly accountIdentity?: string;
+  readonly bodyComplete?: boolean;
+  readonly connectedToSendMs?: number;
+  readonly contentType?: string | null;
+  readonly credentialIdentity?: Digest;
+  readonly dataBase64?: string;
+  readonly frameDigest?: Digest;
+  readonly framingValid?: boolean;
+  readonly generationId?: string | null;
+  readonly headerDigest?: Digest;
+  readonly lookupRequestDigest?: Digest;
+  readonly lookupSequence?: number;
+  readonly lookupStatus?: number | null;
+  readonly observedEpoch?: number;
+  readonly publicHeaderDigest?: Digest;
+  readonly requestBytes?: number;
+  readonly requestDigest?: Digest;
+  readonly status?: number;
+  readonly tlsHost?: string;
+  readonly tlsPeerDigest?: Digest;
+  readonly tlsVersion?: string;
+}
+
+/** OfflineProbePausedPayload */
+export interface OfflineProbePausedPayload {
+  readonly eventType: "OfflineProbePaused";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+  readonly reason: string;
+}
+
+/** OfflineProbePhaseAttachedPayload */
+export interface OfflineProbePhaseAttachedPayload {
+  readonly actorId: string;
+  readonly eventType: "OfflineProbePhaseAttached";
+  readonly grantId: string;
+  readonly manifestRaw: string;
+  readonly nowEpoch: number;
+  readonly providerApprovalPublicKey?: string;
+  readonly providerApprovalSignature?: string;
+}
+
+/** OfflineProbeReservedPayload */
+export interface OfflineProbeReservedPayload {
+  readonly attemptId: string;
+  readonly eventType: "OfflineProbeReserved";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+}
+
+/** OfflineProbeSettledPayload */
+export interface OfflineProbeSettledPayload {
+  readonly attemptId: string;
+  readonly eventType: "OfflineProbeSettled";
+  readonly evidenceDigest: string | null;
+  readonly grantExpiredAtSettlement: boolean;
+  readonly grantId: string;
+  readonly grantStateAtSettlement: string;
+  readonly grantVersionAtSettlement: number;
+  readonly nowEpoch: number;
+  readonly outcome: string;
+  readonly reason: string;
+  readonly reportedCostUnits: number | null;
+  readonly reportedTokens: number | null;
+  readonly recovered?: boolean;
+}
+
+/** OfflineProbeStartedPayload */
+export interface OfflineProbeStartedPayload {
+  readonly attemptId: string;
+  readonly eventType: "OfflineProbeStarted";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+  readonly requestDigest: Digest;
+  readonly streamMode?: string;
+}
+
+/** OfflineProbeWireChunkPayload */
+export interface OfflineProbeWireChunkPayload {
+  readonly attemptId: string;
+  readonly dataBase64: string;
+  readonly eventType: "OfflineProbeWireChunk";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+  readonly sequence: number;
 }
 
 /** PolicyEvaluatedPayload */

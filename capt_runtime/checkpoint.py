@@ -47,6 +47,7 @@ _KIND_TO_FIELD = {
     "lab_board": "labBoardVersions",
     "sandbox_lease": "sandboxLeaseVersions",
     "cloudflare_resource_binding": "cloudflareResourceBindingVersions",
+    "offline_manifest_probe": "offlineProbeVersions",
 }
 
 
@@ -96,6 +97,9 @@ def create_checkpoint(
             if lease is not None and lease["state"] == "active":
                 active_lease_ids.append(lease["leaseId"])
             open_reservation_ids.extend(CapabilityAggregate.unresolved_reservations(state))
+        elif kind == "offline_manifest_probe":
+            from .manifest_probe_runtime import unresolved_ids
+            open_reservation_ids.extend(unresolved_ids(store.require_state(stream_id)))
 
     if open_reservation_ids:
         recovery_state: Dict[str, Any] = {
@@ -161,6 +165,7 @@ def create_checkpoint(
                 "cloudflareResourceBindingVersions",
             )
         },
+        **({"offlineProbeVersions": versions["offlineProbeVersions"]} if versions["offlineProbeVersions"] else {}),
         "activeLeaseIds": sorted(active_lease_ids),
         "activeReservationIds": sorted(open_reservation_ids),
         "pendingOutboxEventIds": store.pending_outbox(),

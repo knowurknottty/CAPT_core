@@ -79,11 +79,14 @@ def read_authenticated_release_readiness(state_root: Path, candidate_source: str
         active_tools: list[str] = []
         for ref in client.list_aggregates():
             kind = ref.get("kind")
-            if kind not in ("capability", "driverrun", "tool_execution"):
+            if kind not in ("capability", "driverrun", "tool_execution", "offline_manifest_probe"):
                 continue
             state = client.get_state(ref["streamId"])
             if kind == "capability":
                 unresolved.extend(CapabilityAggregate.unresolved_reservations(state))
+            elif kind == "offline_manifest_probe":
+                from capt_runtime.manifest_probe_runtime import unresolved_ids
+                unresolved.extend(unresolved_ids(state))
             elif kind == "driverrun" and state.get("state") in ("created", "submitted", "running", "queued"):
                 active_runs.append(ref["streamId"])
             elif kind == "tool_execution" and state.get("state") in ("created", "submitted", "running", "queued"):
