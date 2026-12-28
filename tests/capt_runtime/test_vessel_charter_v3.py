@@ -140,3 +140,21 @@ def test_contract_text_carries_v3_rules_and_plan():
     assert "Vessel Charter contract v3 additions" in text
     assert "R4-v0003: release manager" in text
     assert "arithmetic sequence" in text and "SELECTED_BECAUSE" in text
+
+
+def test_frozen_prepared_spec_renormalizes_like_the_approved_spec(tmp_path):
+    """Regression: approved runs freeze lists to tuples, and post-run validation
+    re-normalized that frozen spec, raising VESSEL_CHARTER_V3_PERSONA_PLAN_INVALID
+    after a successful provider call and leaving the task open."""
+    from capt_runtime.prepared_execution import freeze
+    from capt_runtime.vessel_charter import validate_vessel_artifact
+    approved = normalize_cohort_spec(spec(personaPlan=PERSONAS, problemTerms=["sealed", "holdout"]))
+    frozen = freeze({"cohortSpec": approved})["cohortSpec"]
+    assert isinstance(frozen["vesselCharterPolicy"]["personaPlan"], tuple)
+    assert normalize_cohort_spec(dict(frozen)) == approved
+    artifact = tmp_path / "ledger.md"
+    artifact.write_text(ledger())
+    from_frozen = validate_vessel_artifact(artifact, dict(frozen))
+    from_approved = validate_vessel_artifact(artifact, approved)
+    assert from_frozen == from_approved
+    assert from_frozen["required"] is True
