@@ -471,6 +471,7 @@
             "tlsVersion": {"type": "string", "enum": ["TLSv1.2", "TLSv1.3"]},
             "tlsHost": {"type": "string", "enum": ["fixture.invalid","openrouter.ai"]},
             "publicHeaderDigest": {"$ref": "common.schema.json#/$defs/Digest"},
+            "connectedToSendMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
             "accountIdentity": {"type": "string", "minLength": 1, "maxLength": 255},
             "credentialIdentity": {"$ref": "common.schema.json#/$defs/Digest"},
             "lookupSequence": {"type": "integer", "minimum": 1, "maximum": 256},

@@ -190,7 +190,7 @@ def test_provider_preflight_denials_without_dns(tmp_path,monkeypatch):
         assert store.require_state(STREAM)["phases"][g]["attempts"][c]["state"]=="reserved"
 
 
-@pytest.mark.parametrize("variant",["valid","pause","rotate-before-send","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp","lookup-sweep","lookup-auto","reopen","reopen-credit"])
+@pytest.mark.parametrize("variant",["valid","pause","rotate-before-send","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp","lookup-sweep","lookup-auto","reopen","reopen-credit","connect-retry","connect-fail","dns-retry","retry-pause"])
 def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monkeypatch,variant):
     """Actual credential, request writer, TLS, SSE and ledger; no TCP qualification.
 
@@ -261,7 +261,12 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
                 except BaseException as exc:
                     errors.append(exc)
             thread=threading.Thread(target=peer,daemon=True); thread.start(); threads.append(thread)
+        connect_count=[]; dns_count=[]
         def connect(req,resolution,*,deadline):
+            connect_count.append(1)
+            if variant=="connect-fail" or (variant in {"connect-retry","retry-pause"} and len(connect_count)==1):
+                if variant=="retry-pause": rt.pause(g,actor=gov,command_id="pause-during-retry")
+                raise ConnectionResetError("synthetic before TLS")
             is_lookup=bool(threads)
             cx,sx=(cc2,sc2) if is_lookup else (client,server)
             left,right=socket.socketpair()
@@ -291,7 +296,11 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
             monkeypatch.setattr(pt,"_public_address",lambda f,a:f==socket.AF_INET and a in addresses)
             monkeypatch.setattr(pt,"_tls_context",lambda:cc2 if len(threads)==2 else client)
         else:
-            monkeypatch.setattr(pr,"resolve_fixed_host",lambda **kw:(socket.AF_INET,("1.1.1.1",443)))
+            def resolve(**kw):
+                dns_count.append(1)
+                if variant=="dns-retry" and len(dns_count)==1: raise ManifestDenied("PROVIDER_DNS_FAILURE")
+                return socket.AF_INET,("1.1.1.1",443)
+            monkeypatch.setattr(pr,"resolve_fixed_host",resolve)
             monkeypatch.setattr(pt.DirectHTTPSRequest,"connect",connect)
             monkeypatch.setattr(pt,"_ProviderHTTPResponse",OfflineHTTPResponse)
         if pause:
@@ -304,6 +313,16 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
                     (rt._credential_root/"provider-fixture-account.key").write_bytes(b"synthetic-rotated-"+os.urandom(32).hex().encode())
                 return result
             monkeypatch.setattr(rt,"start",paused_start)
+        if variant in {"connect-fail","retry-pause"}:
+            with pytest.raises((ConnectionResetError,ManifestDenied)):
+                rt.execute_provider_request(g,c,body=body,actor=actor,command_id="provider-http")
+            state=store.require_state(STREAM); phase=state["phases"][g]
+            assert not threads and not received and phase["paused"]
+            assert len(connect_count)==(3 if variant=="connect-fail" else 1)
+            assert phase["attempts"][c]["receipt"]["ending"]=="reissue_exhausted"
+            assert phase["attempts"][c]["startedEpoch"] is None
+            assert full_replay(store).aggregates[STREAM]==state
+            return
         try:
             receipt=rt.execute_provider_request(g,c,body=body,actor=actor,command_id="provider-http")
         finally:
@@ -435,12 +454,15 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
             proof=a["http"]["request"]
             assert proof["tlsHost"]=="openrouter.ai" and proof["tlsPeerDigest"]==digest(der)
             assert proof["credentialIdentity"]==digest(b"fake-key")
+            assert proof["connectedToSendMs"]>=0
+            if variant=="connect-retry": assert len(connect_count)==2
+            if variant=="dns-retry": assert len(dns_count)==2
             assert proof["publicHeaderDigest"]==digest(pt.provider_request_header(len(body)))
         assert secret.decode() not in repr(state) and digest(secret) not in repr(state)
         assert full_replay(store).aggregates[STREAM]==state
 
 
-@pytest.mark.parametrize("lane",["socketpair","tcp","prestart-pause","mixed","supervised"])
+@pytest.mark.parametrize("lane",["socketpair","tcp","prestart-pause","mixed","supervised","connection-retry","connection-permanent"])
 def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
     """Three actual probe streams followed by 96 exact concurrent requests.
 
@@ -516,7 +538,7 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
                         elif n==11: response=http(403,error(403,error_type="content_policy_violation"))
                     sock.sendall(response)
             except (BrokenPipeError,ConnectionResetError) as exc:
-                if lane!="prestart-pause" or n is not None: errors.append(exc)
+                if lane not in {"prestart-pause","connection-permanent"} or n is not None: errors.append(exc)
             except BaseException as exc: errors.append(exc)
             finally: raw.close()
         def launch(raw):
@@ -543,7 +565,16 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
             resolution=(socket.AF_INET,addr)
         else:
             resolution=(socket.AF_INET,("1.1.1.1",443))
+            connection_attempts=[]; failed_thread=[]; failed_attempts=[]
             def connect(req,resolution,*,deadline):
+                with lock:
+                    connection_attempts.append(1)
+                    if lane=="connection-permanent" and len(connection_attempts)==4:
+                        failed_thread.append(threading.get_ident())
+                    failure=(lane=="connection-retry" and len(connection_attempts)==4) or (
+                        lane=="connection-permanent" and failed_thread==[threading.get_ident()] and len(failed_attempts)<3)
+                    if failure: failed_attempts.append(1)
+                if failure: raise ConnectionResetError("synthetic burst connection failure")
                 left,right=socket.socketpair()
                 launch(right)
                 left.settimeout(10)
@@ -602,9 +633,14 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
                 receipts=[dispatch("receipt",i)["receipt"] for i,_ in entries]
                 with pytest.raises(ManifestDenied,match="R0_IPC_ALREADY_USED"):
                     dispatch("run_burst",BURST_ID)
+            elif lane=="connection-permanent":
+                with pytest.raises(ConnectionResetError):
+                    rt.execute_provider_burst(g,requests=entries,actor=actor,command_id="burst")
+                receipts=()
+                assert len(failed_attempts)==3
             else:
                 receipts=rt.execute_provider_burst(g,requests=entries,actor=actor,command_id="burst")
-            assert len(receipts)==96 and len(lookup_count)==4
+            assert len(receipts)==(0 if lane=="connection-permanent" else 96) and len(lookup_count)==4
         finally:
             allow_reply.set()
             if supervisor: supervisor.stop(timeout=15)
@@ -624,14 +660,16 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
             assert len(rt.reconcile_http_waits(actor=gov,command_id="expire"))==3
             state=store.require_state(STREAM); p=state["phases"][g]
             assert len(p["dispositions"])==99 and account_liability(state,"fixture-account")==before
-        elif lane=="prestart-pause":
+        elif lane in {"prestart-pause","connection-permanent"}:
             assert set(received)=={1,2,3}
             assert all(p["dispositions"][i]=="reissue_exhausted" for i,_ in entries)
-            assert all(p["attempts"][i]["http"]["request"] is None for i,_ in entries)
+            assert all(p["attempts"][i].get("http",{}).get("request") is None for i,_ in entries)
             assert account_liability(state,"fixture-account").tokens==300
         else:
             assert set(received)==set(range(1,100)) and len(threads)==99
+            if lane=="connection-retry": assert len(connection_attempts)==100
             assert all(a["receipt"]["ending"]=="valid" for a in p["attempts"].values())
+            assert all(a["http"]["request"]["connectedToSendMs"]>=0 for a in p["attempts"].values())
             assert account_liability(state,"fixture-account").tokens==9900
         assert secret.decode() not in repr(state) and digest(secret) not in repr(state)
         assert full_replay(store).aggregates[STREAM]==state

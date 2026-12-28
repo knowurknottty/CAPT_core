@@ -261,6 +261,7 @@ class DirectHTTPSRequest:
         self._offset=0
         self._lookup_start=self._lookup_observation=None
         self._deadline=self._send_deadline=None
+        self._connected_mono=None
         self.started=self.closed=self.finished=self.response_taken=False
         self._connect_attempted=self._finish_attempted=False
 
@@ -287,6 +288,7 @@ class DirectHTTPSRequest:
                      and sock.context.check_hostname and sock.context.verify_mode==ssl.CERT_REQUIRED
                      and sock.selected_alpn_protocol() in {None,"http/1.1"}, "PROVIDER_TLS_PEER")
             self._peer={"tlsPeerDigest":digest(cert),"tlsVersion":version,"tlsHost":HOST}
+            self._connected_mono=time.monotonic()
         except BaseException:
             raw.close()
             self.close()
@@ -302,6 +304,8 @@ class DirectHTTPSRequest:
                      "credentialIdentity":self._credential.identity,"publicHeaderDigest":digest(public),
                      "requestDigest":digest(body) if body is not None else digest(generation.encode()),
                      "requestBytes":len(body) if body is not None else 0}
+        if body is not None and self._connected_mono is not None:
+            self._proof["connectedToSendMs"]=max(0,int((time.monotonic()-self._connected_mono)*1000))
         self._sock.setblocking(False)
         self.started=True
         try:

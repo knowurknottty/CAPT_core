@@ -541,8 +541,10 @@ class OfflineProbeRuntime:
                 self._guard_grant(grant_id, phase, fresh)
                 if phase["attempts"][attempt_id]["http"].get("providerTransport"):
                     self._guard_transport_credential(phase,transport)
-                    _,plan=project(phase["manifestRaw"])
+                    manifest,plan=project(phase["manifestRaw"])
                     call=plan.calls[attempt_id]
+                    _require(fresh+call.execution_seconds+600<=manifest["expires_at_epoch"],
+                             "R0_PROVIDER_EXPIRY_MARGIN")
                     _require(call.role=="probe" or all(
                         phase["attempts"].get(c.invocation_id,{}).get("startedEpoch") is not None
                         for c in plan.calls.values() if c.role!="probe"),"R0_BURST_PRESTART_REQUIRED")

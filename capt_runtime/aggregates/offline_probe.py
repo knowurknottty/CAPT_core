@@ -428,6 +428,9 @@ def _http_observation(state, p, plan, c, attempt, event, now):
         if h.get("providerTransport"):
             fields["request"] = {"requestDigest","requestBytes","publicHeaderDigest",
                                  "accountIdentity","credentialIdentity"}
+            if "connectedToSendMs" in event:
+                _integer(event["connectedToSendMs"],0,2**53-1)
+                fields["request"].add("connectedToSendMs")
         if h.get("tlsRequired"):
             fields["request"] |= {"tlsPeerDigest", "tlsVersion", "tlsHost"}
     if h.get("lookupRequired"):

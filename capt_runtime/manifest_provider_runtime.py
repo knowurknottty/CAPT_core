@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import ssl
 import time
 
 from .aggregates.offline_probe import STREAM,project
@@ -113,6 +114,50 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
         fresh=self._credential(m)
         _require(fresh==transport._credential,"PROVIDER_CREDENTIAL_BINDING")
 
+    def _prestart_guard(self,grant_id,attempt_id):
+        from .aggregates.offline_probe import _account_fenced
+        with self.store.authority_section():
+            state=self.store.require_state(STREAM)
+            phase=state["phases"][grant_id]
+            now=self._now()
+            self._guard_grant(grant_id,phase,now)
+            _require(not phase["paused"] and not self._storage_fenced.is_set()
+                     and not _account_fenced(state,phase["accountId"])
+                     and phase["attempts"][attempt_id]["state"]=="reserved","R0_DISPATCH_FENCED")
+            m,plan=project(phase["manifestRaw"])
+            _require(now+plan.calls[attempt_id].execution_seconds+600<=m["expires_at_epoch"],
+                     "R0_PROVIDER_EXPIRY_MARGIN")
+
+    def _prestart_resolve(self,grant_id,attempt_id,deadline):
+        for attempt in range(3):
+            self._prestart_guard(grant_id,attempt_id)
+            try:
+                return resolve_fixed_host(deadline=min(deadline,time.monotonic()+5))
+            except (OSError,ManifestDenied) as exc:
+                if isinstance(exc,ManifestDenied) and str(exc)!="PROVIDER_DNS_FAILURE":
+                    raise
+                if attempt==2 or time.monotonic()>=deadline: raise
+
+    def _prestart_connect(self,grant_id,attempt_id,transport,resolution,deadline):
+        for attempt in range(3):
+            self._prestart_guard(grant_id,attempt_id)
+            try:
+                transport.connect(resolution,deadline=min(deadline,time.monotonic()+10))
+                transport._connected_mono=time.monotonic()
+                return transport
+            except OSError as exc:
+                transport.close()
+                # Trust failures are not transient availability failures.
+                if isinstance(exc,ssl.SSLError) and not isinstance(exc,ssl.SSLEOFError):
+                    raise
+                if attempt==2 or time.monotonic()>=deadline: raise
+                replacement=DirectHTTPSRequest(transport._credential)
+                with self._owned_streams_lock:
+                    _require(self._owned_streams.get((grant_id,attempt_id)) is transport,
+                             "R0_PROVIDER_TRANSPORT_OWNER")
+                    self._owned_streams[(grant_id,attempt_id)]=replacement
+                transport=replacement
+
     def execute_provider_request(self,grant_id,attempt_id,*,body,actor,command_id):
         """Real direct HTTPS single-call path, only for an existing reservation.
 
@@ -139,12 +184,14 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
         owned=False
         started=False
         try:
-            deadline=time.monotonic()+min(10,call.execution_seconds)
-            transport.connect(resolve_fixed_host(deadline=deadline),deadline=deadline)
+            deadline=time.monotonic()+30
             with self._owned_streams_lock:
                 _require((grant_id,attempt_id) not in self._owned_streams,"R0_PROVIDER_TRANSPORT_OWNER")
                 self._owned_streams[(grant_id,attempt_id)]=transport
                 owned=True
+            resolution=self._prestart_resolve(grant_id,attempt_id,deadline)
+            transport=self._prestart_connect(grant_id,attempt_id,transport,resolution,deadline)
+            self._prestart_guard(grant_id,attempt_id)
             self.start(grant_id,attempt_id,body=body,actor=actor,command_id=command_id+"-start",
                        stream_mode="provider_https_v1")
             started=True
@@ -153,11 +200,14 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
         except Exception as primary:
             if started or not isinstance(primary,ManifestDenied):
                 self._record_worker_fault(grant_id,actor,command_id,primary)
+            elif owned and not self.store.require_state(STREAM)["phases"][grant_id]["paused"]:
+                self._record_worker_fault(grant_id,actor,command_id,primary)
             raise
         finally:
             if owned:
                 with self._owned_streams_lock:
-                    self._owned_streams.pop((grant_id,attempt_id),None)
+                    current=self._owned_streams.pop((grant_id,attempt_id),None)
+                if current is not None: current.close()
             transport.close()
 
 
@@ -195,12 +245,12 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
                          "R0_PROVIDER_TRANSPORT_OWNER")
                 self._owned_streams.update({(grant_id,i):t for i,_,t in owned_entries})
                 owned=True
-            deadline=time.monotonic()+10
-            resolution=resolve_fixed_host(deadline=deadline)
+            deadline=time.monotonic()+30
+            resolution=self._prestart_resolve(grant_id,owned_entries[0][0],deadline)
             with ThreadPoolExecutor(max_workers=96) as pool:
-                tasks=[pool.submit(t.connect,resolution,deadline=deadline) for _,_,t in owned_entries]
-                for task in tasks: task.result()
-            return self._execute_burst(grant_id,requests=owned_entries,actor=actor,
+                tasks=[pool.submit(self._prestart_connect,grant_id,i,t,resolution,deadline) for i,_,t in owned_entries]
+                qualified=tuple((i,body,task.result()) for (i,body,_),task in zip(owned_entries,tasks))
+            return self._execute_burst(grant_id,requests=qualified,actor=actor,
                                        command_id=command_id,https=True,provider=True)
         except Exception as primary:
             if owned:
@@ -209,9 +259,8 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
         finally:
             if owned:
                 with self._owned_streams_lock:
-                    for i,_,t in owned_entries:
-                        if self._owned_streams.get((grant_id,i)) is t:
-                            self._owned_streams.pop((grant_id,i),None)
+                    remaining=[self._owned_streams.pop((grant_id,i),None) for i,_,_ in owned_entries]
+                close_transports(t for t in remaining if t is not None)
             close_transports(t for _,_,t in owned_entries)
 
     def execute_provider_lookup(self,grant_id,attempt_id,*,actor,command_id):
