@@ -86,7 +86,9 @@
         "ManifestPhaseReserved",
         "ManifestPhaseStarted",
         "ManifestPhaseRecovered",
-        "ManifestPhasePaused"
+        "ManifestPhasePaused",
+        "ManifestPhaseWireChunk",
+        "ManifestPhaseWireClosed"
       ]
     },
     "EventPayload": {
@@ -94,6 +96,93 @@
       "description": "Discriminated union on eventType. Ledger Finding C: no arbitrary event payload is permitted.",
       "x-discriminator": "eventType",
       "oneOf": [
+        {
+          "title": "ManifestPhaseWireChunkPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "nowEpoch",
+            "attemptId",
+            "sequence",
+            "dataBase64"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "ManifestPhaseWireChunk"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 253402300799
+            },
+            "attemptId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "sequence": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "dataBase64": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 87384
+            }
+          }
+        },
+        {
+          "title": "ManifestPhaseWireClosedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "nowEpoch",
+            "attemptId",
+            "fault"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "ManifestPhaseWireClosed"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 253402300799
+            },
+            "attemptId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "fault": {
+              "enum": [
+                null,
+                "deadline",
+                "connection_lost",
+                "worker_lost",
+                "dispatch_fenced",
+                "wire_bound"
+              ]
+            }
+          }
+        },
         {
           "title": "ManifestPhaseAttachedPayload",
           "type": "object",
@@ -238,7 +327,8 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 255
-            }
+            },
+            "fixtureRequestDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
           }
         },
         {

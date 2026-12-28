@@ -187,3 +187,70 @@ def test_precommit_clock_fault_rolls_back_and_fences():
         rt.recover(gid,actor=GOV,command_id="recover")
         assert store.require_state(stream_id(gid))["paused"]
         assert full_replay(store).aggregates[stream_id(gid)]==store.require_state(stream_id(gid))
+
+@pytest.mark.parametrize("kind",["complete","partial","empty","overrun"])
+def test_real_offline_pipe_wire_events_and_replay(kind):
+    from capt_runtime.aggregates.manifest_phase import fixture_body,project
+    from test_manifest_phase_wire import chunks
+    from test_manifest_probe_stream import Peer
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts);gid=g["grantId"];sid=stream_id(gid)
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve-c1")
+        s=store.require_state(sid);m=project(s)
+        raw=(chunks(m) if kind=="complete" else chunks(m,finish=None,usage=False,done=False) if kind=="partial"
+             else b"" if kind=="empty" else chunks(m,completion=20))
+        peer=Peer([raw] if raw else [])
+        try:
+            receipt=rt.execute_offline_fixture(gid,"c1",transport=peer.transport,actor=ACTOR,command_id="pipe")
+            assert peer.received==[fixture_body(s,"c1")]
+        finally:peer.close()
+        s=store.require_state(sid)
+        assert s["wireCandidates"]["c1"]==receipt
+        assert s["fixtureRequests"]["c1"]==digest(fixture_body(s,"c1"))
+        if kind=="complete":
+            assert receipt["ending"]=="wire_complete" and receipt["visible"]=="héllo"
+            assert s["attempts"]["c1"]["state"]=="started"  # no scientific validation yet
+            assert s["liability"]=={"tokens":10,"cost_units":100}
+        elif kind=="partial":
+            assert receipt["ending"]=="failed" and s["attempts"]["c1"]["state"]=="failed"
+            assert receipt["visible"] is None and s["liability"]=={"tokens":10,"cost_units":100}
+        elif kind=="empty":
+            assert receipt["ending"]=="indeterminate" and s["liability"]=={"tokens":10,"cost_units":100}
+        else:
+            assert receipt["ending"]=="failed" and s["paused"]
+            assert s["liability"]["tokens"]==22
+        assert full_replay(store).aggregates[sid]==s
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied,match="WIRE_OWNER"):
+            rt._apply(dict(eventType="ManifestPhaseWireChunk",grantId=gid,attemptId="c1",
+                          sequence=999,dataBase64="eA=="),ACTOR,"forged-chunk")
+        assert store.head_sequence()==head
+
+def test_recovery_refuses_active_fixture_owner_and_preserves_after_pause():
+    import threading,time
+    from capt_runtime.aggregates.manifest_phase import project
+    from test_manifest_probe_stream import Peer
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts);gid=g["grantId"];sid=stream_id(gid)
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve-c1")
+        peer=Peer([],stall=2); results=[]; errors=[]
+        def worker():
+            try:results.append(rt.execute_offline_fixture(gid,"c1",transport=peer.transport,actor=ACTOR,
+                                                          command_id="pipe",local_timeout=0.5))
+            except BaseException as exc:errors.append(exc)
+        t=threading.Thread(target=worker);t.start()
+        try:
+            deadline=time.monotonic()+2
+            while not peer.received and time.monotonic()<deadline:time.sleep(.005)
+            assert peer.received
+            other=svc.manifest_phase_runtime()
+            head=store.head_sequence()
+            with pytest.raises(ManifestDenied,match="WORKER_ACTIVE"):
+                other.recover(gid,actor=GOV,command_id="active-recovery")
+            assert store.head_sequence()==head
+            other.pause(gid,actor=GOV,command_id="operator-pause")
+            t.join(2);assert not t.is_alive() and not errors
+            assert results[0]["ending"]=="indeterminate"
+            s=store.require_state(sid);assert s["paused"] and s["liability"]=={"tokens":10,"cost_units":100}
+            assert full_replay(store).aggregates[sid]==s
+        finally:peer.close();t.join(2)

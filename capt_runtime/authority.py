@@ -31,6 +31,7 @@ _PERMITTED: Dict[str, FrozenSet[str]] = {
     "manifest_phase_attach": frozenset({GOVERNANCE}),
     "manifest_phase_reserve": frozenset({EXECUTION}),
     "manifest_phase_start": frozenset({EXECUTION}),
+    "manifest_phase_observe": frozenset({EXECUTION}),
     "manifest_phase_recover": frozenset({GOVERNANCE}),
     "manifest_phase_pause": frozenset({GOVERNANCE, HUMAN}),
     "offline_probe_open_account": frozenset({GOVERNANCE}),

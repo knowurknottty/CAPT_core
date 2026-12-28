@@ -1,14 +1,16 @@
 """Trusted, offline-only lifecycle. No driver or transport entrypoint."""
 import base64
+import time
 from . import commands
 from .aggregates import CapabilityAggregate, HumanApprovalAggregate
-from .aggregates.manifest_phase import EVENTS,KIND_STREAM,stream_id,source_bytes,decode,reduce_event
+from .aggregates.manifest_phase import EVENTS,KIND_STREAM,stream_id,source_bytes,decode,reduce_event,fixture_body,project
 from .authority import require_authority
 from .manifest_execution_contract import _require,digest,_integer
 from .manifest_external_approval import ApprovalVerifier
 from .manifest_phase_authority import verify_authority
 from .manifest_probe_authority import utc_timestamp
 from .store import AppendRequest
+from .offline_probe_pipe import OfflinePipe,PipeDeadline
 
 ACTIVE={"ManifestPhaseAttached","ManifestPhaseReserved","ManifestPhaseStarted"}
 
@@ -50,6 +52,10 @@ class ManifestPhaseRuntime:
         # Only successful attachment by this instance opens the offline lane.
         self._attached=set()
         self._storage_fenced=False
+        with self.store.authority_section():
+            if not hasattr(self.store,"_manifest_phase_owners"):
+                self.store._manifest_phase_owners={}
+        self._owners=self.store._manifest_phase_owners
         _require(type(self.verifier) is ApprovalVerifier and callable(self.clock),"MEA_PHASE_HOST_NOT_CONFIGURED")
 
     def _apply(self,event,actor,command_id):
@@ -67,7 +73,15 @@ class ManifestPhaseRuntime:
             if actor[0]=="execution_plane":
                 _require(actor[1]==s["actorId"],"MEA_PHASE_SUBJECT")
                 _require(not self._storage_fenced,"MEA_PHASE_STORAGE_FENCED")
-                _require(e["grantId"] in self._attached,"MEA_PHASE_RECOVERY_REQUIRED")
+                if typ in ACTIVE:
+                    _require(e["grantId"] in self._attached,"MEA_PHASE_RECOVERY_REQUIRED")
+            if typ in {"ManifestPhaseWireChunk","ManifestPhaseWireClosed"} or (
+                    typ=="ManifestPhaseStarted" and "fixtureRequestDigest" in e):
+                owner=self._owners.get((e["grantId"],e["attemptId"]))
+                _require(type(owner) is OfflinePipe and (typ!="ManifestPhaseWireChunk" or owner.started),
+                         "MEA_PHASE_WIRE_OWNER")
+            if typ=="ManifestPhaseRecovered":
+                _require(not any(k[0]==e["grantId"] for k in self._owners),"MEA_PHASE_WORKER_ACTIVE")
             guards={}
             if typ in ACTIVE:
                 guards={i:self.store.aggregate_version(i) for i in guard(s,self.store.load_state,self.verifier,self.commit,now)}
@@ -107,3 +121,68 @@ class ManifestPhaseRuntime:
 
     def recover(self,grant_id,*,actor,command_id):
         return self._apply(dict(eventType="ManifestPhaseRecovered",grantId=grant_id),actor,command_id)
+
+    def execute_offline_fixture(self,grant_id,attempt_id,*,transport,actor,command_id,local_timeout=5):
+        """One deterministic local pipe witness, never a study/model prompt.
+
+        No arbitrary request body, callback, network or credential is accepted.
+        The complete visible wire candidate is retained for later validation;
+        it is never marked succeeded here. Recovery is blocked while the
+        in-process transport owner exists. Cross-process service ownership
+        is a separate qualification requirement.
+        """
+        _require(type(transport) is OfflinePipe and not transport.started and not transport.closed,
+                 "MEA_PHASE_PIPE_ONLY")
+        key=(grant_id,attempt_id); owned=False; started=False
+        try:
+            with self.store.authority_section():
+                s=self.store.require_state(stream_id(grant_id)); m=project(s)
+                _require(attempt_id in m.attempts,"MEA_PHASE_ATTEMPT")
+                c=m.calls[m.attempts[attempt_id]]
+                _require(type(local_timeout) in {float,int} and 0<local_timeout<=min(5,c.execution_seconds),
+                         "MEA_PHASE_FIXTURE_TIMEOUT")
+                _require(key not in self._owners,"MEA_PHASE_WIRE_OWNER")
+                self._owners[key]=transport; owned=True
+                body=fixture_body(s,attempt_id)
+                self._apply(dict(eventType="ManifestPhaseStarted",grantId=grant_id,attemptId=attempt_id,
+                                 fixtureRequestDigest=digest(body)),actor,command_id+"-start")
+                started=True
+            deadline=time.monotonic()+local_timeout
+            fault=None
+            try:
+                # Recheck authority as close to the first possible write as
+                # possible. The local pipe is bounded to five seconds.
+                with self.store.authority_section():
+                    s=self.store.require_state(stream_id(grant_id))
+                    _require(not s["paused"] and not self._storage_fenced,"MEA_PHASE_DISPATCH_FENCED")
+                    guard(s,self.store.load_state,self.verifier,self.commit,self.clock())
+                    transport.send(body,deadline)
+            except ManifestDenied:
+                fault="dispatch_fenced"
+            except PipeDeadline:
+                fault="deadline"
+            except OSError:
+                fault="connection_lost"
+            sequence=0
+            while fault is None:
+                raw,fault=transport.read_batch(deadline)
+                if raw:
+                    sequence+=1
+                    self._apply(dict(eventType="ManifestPhaseWireChunk",grantId=grant_id,attemptId=attempt_id,
+                                     sequence=sequence,dataBase64=encode(raw)),actor,command_id+"-chunk-"+str(sequence))
+                    state=self.store.require_state(stream_id(grant_id))["wires"][attempt_id]
+                    if state["terminal"] is not None: break
+            self._apply(dict(eventType="ManifestPhaseWireClosed",grantId=grant_id,attemptId=attempt_id,
+                             fault=fault),actor,command_id+"-close")
+            return self.store.require_state(stream_id(grant_id))["wireCandidates"][attempt_id]
+        except BaseException:
+            if started:self._storage_fenced=True
+            raise
+        finally:
+            try:transport.close()
+            except BaseException:
+                if started:self._storage_fenced=True
+                raise
+            finally:
+                if owned:
+                    with self.store.authority_section():self._owners.pop(key,None)
