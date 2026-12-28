@@ -223,7 +223,7 @@
             },
             "streamMode": {
               "type": "string",
-              "enum": ["offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1", "offline_http_sse_v1", "offline_http_request_v1"]
+              "enum": ["offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1", "offline_http_sse_v1", "offline_http_request_v1", "offline_https_request_v1"]
             },
             "requestDigest": {
               "$ref": "common.schema.json#/$defs/Digest"
@@ -355,7 +355,10 @@
             "requestDigest": {"$ref": "common.schema.json#/$defs/Digest"},
             "requestBytes": {"type": "integer", "minimum": 1, "maximum": 33554432},
             "headerDigest": {"$ref": "common.schema.json#/$defs/Digest"},
-            "frameDigest": {"$ref": "common.schema.json#/$defs/Digest"}
+            "frameDigest": {"$ref": "common.schema.json#/$defs/Digest"},
+            "tlsPeerDigest": {"$ref": "common.schema.json#/$defs/Digest"},
+            "tlsVersion": {"type": "string", "enum": ["TLSv1.2", "TLSv1.3"]},
+            "tlsHost": {"type": "string", "const": "fixture.invalid"}
           }
         },
         {

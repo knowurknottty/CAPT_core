@@ -202,16 +202,18 @@ def reduce_event(current, event):
                      "R0_SEND_ORDER")
             attempt.update(state="started", startedEpoch=now)
             if event.get("streamMode") is not None:
-                _require(event["streamMode"] in {"offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1", "offline_http_sse_v1", "offline_http_request_v1"}, "WIRE_MODE")
+                _require(event["streamMode"] in {"offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1", "offline_http_sse_v1", "offline_http_request_v1", "offline_https_request_v1"}, "WIRE_MODE")
                 if event["streamMode"] == "offline_http_error_v1":
                     attempt["http"] = {"head": None, "wait": None}
-                elif event["streamMode"] in {"offline_http_sse_v1", "offline_http_request_v1"}:
+                elif event["streamMode"] in {"offline_http_sse_v1", "offline_http_request_v1", "offline_https_request_v1"}:
                     attempt["http"] = {"head": None, "wait": None, "stream": True,
                                        "framingValid": False, "streamErrorEpoch": None}
                     attempt["wire"] = wire.initial(c.token_limit, normalize_cost=True)
                     attempt["wire"]["errorEvent"] = None
-                    if event["streamMode"] == "offline_http_request_v1":
+                    if event["streamMode"] in {"offline_http_request_v1", "offline_https_request_v1"}:
                         attempt["http"].update(requestRequired=True, request=None)
+                        if event["streamMode"] == "offline_https_request_v1":
+                            attempt["http"]["tlsRequired"] = True
                 else:
                     attempt["wire"] = wire.initial(c.token_limit, normalize_cost=event["streamMode"] == "offline_pipe_sse_v2")
         elif typ == "OfflineProbeHTTPObservation":
@@ -379,6 +381,8 @@ def _http_observation(state, p, plan, c, attempt, event, now):
     if h.get("requestRequired"):
         fields["request"] = {"requestDigest", "requestBytes", "headerDigest", "frameDigest"}
         fields["unsent"] = set()
+        if h.get("tlsRequired"):
+            fields["request"] |= {"tlsPeerDigest", "tlsVersion", "tlsHost"}
     if h.get("stream"):
         fields["head"] = fields["head"] | {"framingValid"}
         fields["stream_error"] = set()
@@ -392,6 +396,10 @@ def _http_observation(state, p, plan, c, attempt, event, now):
         size = _integer(event["requestBytes"], 1, REQUEST_LIMIT)
         _require(event["headerDigest"] == digest(request_header(size)), "HTTP_REQUEST_HEADER")
         _string(event["frameDigest"], _SHA)
+        if h.get("tlsRequired"):
+            _require(event["tlsHost"] == "fixture.invalid" and event["tlsVersion"] in {"TLSv1.2", "TLSv1.3"},
+                     "HTTP_TLS_PEER")
+            _string(event["tlsPeerDigest"], _SHA)
         h["request"] = {k: event[k] for k in fields["request"]}
         return
     if kind == "unsent":

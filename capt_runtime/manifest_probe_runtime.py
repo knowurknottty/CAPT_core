@@ -444,8 +444,12 @@ class OfflineProbeRuntime:
             call = plan.calls[attempt_id]
             timeout = call.execution_seconds if local_timeout is None else local_timeout
             _require(type(timeout) in {int,float} and 0 < timeout <= call.execution_seconds, "HTTP_DEADLINE")
+            # The fixture handshake conveys no approved request bytes. It is
+            # bounded and verified before the possible-send start event.
+            if transport._tls:
+                transport.qualify_tls(deadline=time.monotonic()+min(timeout,5))
             self.start(grant_id, attempt_id, body=body, actor=actor, command_id=command_id+"-start",
-                       stream_mode="offline_http_request_v1")
+                       stream_mode="offline_https_request_v1" if transport._tls else "offline_http_request_v1")
             started = True
             with self._owned_streams_lock:
                 self._owned_streams[(grant_id, attempt_id)] = transport

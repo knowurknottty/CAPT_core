@@ -11,6 +11,7 @@ import http.client
 import io
 import re
 import socket
+import ssl
 import time
 
 from .manifest_execution_contract import _require
@@ -65,8 +66,12 @@ class _Source:
 
 class OfflineHTTPResponse:
     def __init__(self, sock, *, deadline):
-        _require(type(sock) is socket.socket and sock.family == socket.AF_UNIX
+        _require(type(sock) in {socket.socket, ssl.SSLSocket} and sock.family == socket.AF_UNIX
                  and sock.type == socket.SOCK_STREAM, "HTTP_OFFLINE_ONLY")
+        if type(sock) is ssl.SSLSocket:
+            _require(sock.version() in {"TLSv1.2", "TLSv1.3"} and bool(sock.getpeercert(binary_form=True))
+                     and sock.context.check_hostname and sock.context.verify_mode == ssl.CERT_REQUIRED,
+                     "HTTP_TLS_PEER")
         # A peer may already have closed after writing buffered response
         # bytes. getpeername() is then unreliable on macOS. An unconnected
         # socket fails at recv; this constructor cannot connect.
@@ -212,6 +217,8 @@ class OfflineHTTPRequest:
         self._finished = False
         self._proof = None
         self._response_taken = False
+        self._tls = False
+        self._tls_proof = None
 
     @classmethod
     def pair(cls):
@@ -219,10 +226,50 @@ class OfflineHTTPRequest:
         peer, request._peer = request._peer, None
         return request, peer
 
+    @classmethod
+    def pair_tls(cls, context):
+        """Real TLS over unnamed local sockets, with fixed fixture hostname.
+
+        The caller supplies a test trust store; this is not a production trust
+        anchor or credential. The other socket is the independent test server.
+        """
+        _require(type(context) is ssl.SSLContext and context.check_hostname
+                 and context.verify_mode == ssl.CERT_REQUIRED
+                 and context.minimum_version >= ssl.TLSVersion.TLSv1_2, "HTTP_TLS_CONTEXT")
+        request, peer = cls.pair()
+        try:
+            request._sock = context.wrap_socket(request._sock, server_hostname="fixture.invalid",
+                                                do_handshake_on_connect=False)
+            request._tls = True
+            return request, peer
+        except BaseException:
+            request.close()
+            peer.close()
+            raise
+
+    def qualify_tls(self, *, deadline):
+        from .manifest_execution_contract import digest, ManifestDenied
+        _require(self._tls and not self.started and not self.closed and self._tls_proof is None,
+                 "HTTP_TLS_STATE")
+        left = deadline-time.monotonic()
+        _require(left > 0, "HTTP_DEADLINE")
+        self._sock.settimeout(left)
+        try:
+            self._sock.do_handshake()
+            peer = self._sock.getpeercert(binary_form=True)
+            version = self._sock.version()
+        except (OSError, ValueError) as exc:
+            raise ManifestDenied("HTTP_TLS_HANDSHAKE") from exc
+        _require(time.monotonic() < deadline and peer and version in {"TLSv1.2", "TLSv1.3"}
+                 and self._sock.context.check_hostname and self._sock.context.verify_mode == ssl.CERT_REQUIRED,
+                 "HTTP_TLS_PEER")
+        self._tls_proof = {"tlsPeerDigest": digest(peer), "tlsVersion": version, "tlsHost": "fixture.invalid"}
+
     def begin(self, body, *, deadline):
         from .manifest_execution_contract import digest
         _require(self._peer is None and not self.started and not self.closed, "HTTP_REQUEST_STATE")
         _require(type(body) is bytes, "R0_REQUEST_BYTES")
+        _require(not self._tls or self._tls_proof is not None, "HTTP_TLS_STATE")
         prefix = request_header(len(body))
         _require(deadline > time.monotonic(), "HTTP_DEADLINE")
         self._frame = prefix + body
@@ -234,7 +281,7 @@ class OfflineHTTPRequest:
         # Once attempted, never assert no-send, even if send raises.
         try:
             self._offset = self._sock.send(self._frame)
-        except BlockingIOError:
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
             self._offset = 0
 
     def finish(self):
@@ -254,7 +301,8 @@ class OfflineHTTPRequest:
             raise HTTPDeadline()
         self._finished = True
         proof = {"requestDigest": self._body_digest, "requestBytes": self._size,
-                 "headerDigest": digest(request_header(self._size)), "frameDigest": digest(self._frame)}
+                 "headerDigest": digest(request_header(self._size)), "frameDigest": digest(self._frame),
+                 **(self._tls_proof or {})}
         self._frame = None
         self._proof = proof
         return dict(proof)
