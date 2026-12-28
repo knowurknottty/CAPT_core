@@ -48,7 +48,7 @@ class Peer:
                         gid=f"gen-fixture-{n:03}".encode()
                         data=stream(h).replace(b"gen-fixture-001",gid)
                         sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Generation-Id: "+gid+b"\r\n"+f"Content-Length: {len(data)}\r\n\r\n".encode()+data)
-            except BrokenPipeError as e:
+            except (BrokenPipeError, ConnectionResetError) as e:
                 if self.seen.is_set():
                     self.errors.append(e)
             except BaseException as e:

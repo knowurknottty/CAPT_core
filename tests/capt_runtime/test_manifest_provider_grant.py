@@ -179,15 +179,15 @@ def test_provider_preflight_denials_without_dns(tmp_path,monkeypatch):
         assert store.require_state(STREAM)["phases"][g]["attempts"][c]["state"]=="reserved"
 
 
-@pytest.mark.parametrize("pause",[False,True])
-def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monkeypatch,pause):
+@pytest.mark.parametrize("variant",["valid","pause","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp"])
+def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monkeypatch,variant):
     """Actual credential, request writer, TLS, SSE and ledger; no TCP qualification.
 
     The test alone replaces connection establishment with authenticated AF_UNIX
     TLS and uses the corresponding bounded response constructor. All other
     service dispatch and durable proof paths are the production code.
     """
-    import socket,threading,ssl
+    import socket,threading,ssl,json
     from types import SimpleNamespace
     from capt_runtime import manifest_provider_runtime as pr,manifest_provider_transport as pt
     from capt_runtime.aggregates.offline_probe import STREAM
@@ -199,19 +199,36 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
         body=plan.calls[c].request_bytes
         client,server,der=contexts(tmp_path,hostname="openrouter.ai")
         server.num_tickets=0
+        lookup_mode=variant.startswith("lookup")
+        pause=variant=="pause"
+        next_cert=tmp_path/"next-cert"; next_cert.mkdir()
+        cc2,sc2,der2=contexts(next_cert,hostname="openrouter.ai")
+        sc2.num_tickets=0
+        assert der!=der2
         received=[]; errors=[]; threads=[]
         raw_sse=stream(SimpleNamespace(plan=plan))
         response=b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Generation-Id: gen-fixture-001\r\n"+f"Content-Length: {len(raw_sse)}\r\n\r\n".encode()+raw_sse
-        def connect(req,resolution,*,deadline):
-            left,right=socket.socketpair()
+        if lookup_mode:
+            error=b'{"error":{"code":502,"message":"synthetic"}}'
+            response=b"HTTP/1.1 502 Bad Gateway\r\nX-Generation-Id: gen-fixture-001\r\n"+f"Content-Length: {len(error)}\r\n\r\n".encode()+error
+        record=json.dumps({"data":{"id":"gen-fixture-001","native_tokens_prompt":5,
+            "native_tokens_completion":0,"native_tokens_reasoning":0,"total_cost":0}}).encode()
+        record_response=b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"+f"Content-Length: {len(record)}\r\n\r\n".encode()+record
+        def peer_worker(sx,right,is_lookup):
             def peer():
                 first=None
                 try:
-                    with server.wrap_socket(right,server_side=True) as sock,sock.makefile("rb") as rd:
+                    if type(right) is tuple:
+                        listener=right[0]
+                        try: raw,_=listener.accept()
+                        finally: listener.close()
+                    else:
+                        raw=right
+                    with sx.wrap_socket(raw,server_side=True) as sock,sock.makefile("rb") as rd:
                         sock.settimeout(5)
                         first=rd.readline()
                         if not first:return
-                        assert first==b"POST /api/v1/chat/completions HTTP/1.1\r\n"
+                        assert first==(b"GET /api/v1/generation?id=gen-fixture-001 HTTP/1.1\r\n" if is_lookup else b"POST /api/v1/chat/completions HTTP/1.1\r\n")
                         headers={}
                         while True:
                             line=rd.readline()
@@ -220,22 +237,47 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
                             k,v=line.split(b":",1); assert k not in headers; headers[k]=v.strip()
                         assert headers[b"Authorization"]==b"Bearer "+secret
                         assert headers[b"Host"]==b"openrouter.ai"
-                        received.append(rd.read(int(headers[b"Content-Length"])))
-                        sock.sendall(response)
-                except BrokenPipeError as exc:
+                        received.append(rd.read(int(headers.get(b"Content-Length",b"0"))))
+                        assert (b"Content-Length" not in headers)==is_lookup
+                        sock.sendall(record_response if is_lookup else response)
+                except (BrokenPipeError,ConnectionResetError) as exc:
                     if not pause or first is not None: errors.append(exc)
                 except BaseException as exc:
                     errors.append(exc)
             thread=threading.Thread(target=peer,daemon=True); thread.start(); threads.append(thread)
+        def connect(req,resolution,*,deadline):
+            is_lookup=bool(threads)
+            cx,sx=(cc2,sc2) if is_lookup else (client,server)
+            left,right=socket.socketpair()
+            peer_worker(sx,right,is_lookup)
             left.settimeout(5)
-            sock=client.wrap_socket(left,server_hostname="openrouter.ai")
+            sock=cx.wrap_socket(left,server_hostname="openrouter.ai")
             req._sock=sock
             assert sock.context.check_hostname and sock.context.verify_mode==ssl.CERT_REQUIRED
             req._peer={"tlsHost":sock.server_hostname,"tlsVersion":sock.version(),"tlsPeerDigest":digest(sock.getpeercert(binary_form=True))}
             req._connect_attempted=True
-        monkeypatch.setattr(pr,"resolve_fixed_host",lambda **kw:(socket.AF_INET,("1.1.1.1",443)))
-        monkeypatch.setattr(pt.DirectHTTPSRequest,"connect",connect)
-        monkeypatch.setattr(pt,"_ProviderHTTPResponse",OfflineHTTPResponse)
+        if variant=="lookup-tcp":
+            # Real TCP/TLS transport end to end with only address/trust
+            # policy substituted by the test. No provider route is used.
+            addresses=[]
+            def resolve(**kw):
+                listener=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+                try: listener.bind(("127.0.0.1",0))
+                except PermissionError:
+                    listener.close()
+                    pytest.skip("host denies local TCP bind; joined path requires qualified isolated host")
+                listener.listen(1); listener.settimeout(5)
+                is_lookup=bool(threads)
+                addr=listener.getsockname(); addresses.append(addr)
+                peer_worker(sc2 if is_lookup else server,(listener,),is_lookup)
+                return socket.AF_INET,addr
+            monkeypatch.setattr(pr,"resolve_fixed_host",resolve)
+            monkeypatch.setattr(pt,"_public_address",lambda f,a:f==socket.AF_INET and a in addresses)
+            monkeypatch.setattr(pt,"_tls_context",lambda:cc2 if len(threads)==2 else client)
+        else:
+            monkeypatch.setattr(pr,"resolve_fixed_host",lambda **kw:(socket.AF_INET,("1.1.1.1",443)))
+            monkeypatch.setattr(pt.DirectHTTPSRequest,"connect",connect)
+            monkeypatch.setattr(pt,"_ProviderHTTPResponse",OfflineHTTPResponse)
         if pause:
             start=rt.start
             def paused_start(*a,**kw):
@@ -250,7 +292,43 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
         assert len(threads)==1 and not threads[0].is_alive() and not errors
         state=store.require_state(STREAM)
         a=state["phases"][g]["attempts"][c]
-        if pause:
+        if lookup_mode:
+            assert received==[body] and receipt["status"]=="record_wait" and a["state"]=="record_wait"
+            head=store.head_sequence()
+            with pytest.raises(ManifestDenied,match="HTTP_LOOKUP_AUTHORITY"):
+                rt.execute_provider_lookup(g,c,actor=actor,command_id="not-governance")
+            with pytest.raises(ManifestDenied,match="HTTP_LOOKUP_OWNER"):
+                rt._http_event(g,c,"lookup_start",actor=gov,command_id="fake")
+            with pytest.raises(ManifestDenied):
+                rt.observe_http_record_fixture(g,c,status=200,raw=record,actor=gov,command_id="fake-record")
+            assert store.head_sequence()==head and len(threads)==1
+            if variant=="lookup-expired":
+                rt.clock=lambda:EXPIRES
+                with pytest.raises(ManifestDenied):
+                    rt.execute_provider_lookup(g,c,actor=gov,command_id="expired")
+                assert store.head_sequence()==head and len(threads)==1
+            elif variant=="lookup-wrong-key":
+                rt._credential_bindings={"fixture-account":("fake-key",digest(b"wrong"))}
+                with pytest.raises(ManifestDenied,match="PROVIDER_CREDENTIAL_BINDING"):
+                    rt.execute_provider_lookup(g,c,actor=gov,command_id="wrong-key")
+                assert store.head_sequence()==head and len(threads)==1
+            else:
+                if variant=="lookup-late":
+                    rt.clock=lambda:ISSUED+600
+                result=rt.execute_provider_lookup(g,c,actor=gov,command_id="lookup")
+                for thread in threads: thread.join(6)
+                assert len(threads)==2 and all(not t.is_alive() for t in threads) and not errors
+                assert received==[body,b""] and result["outcome"]=="record"
+                assert result["peerDigest"]==digest(der2) and result["peerDigest"]!=digest(der)
+                assert result["publicHeaderDigest"]==digest(pt.provider_lookup_header("gen-fixture-001"))
+                state=store.require_state(STREAM)
+                a=state["phases"][g]["attempts"][c]
+                assert a["receipt"]["ending"]==("indeterminate" if variant=="lookup-late" else "reissue_exhausted")
+                head=store.head_sequence()
+                with pytest.raises(ManifestDenied,match="HTTP_LOOKUP_CADENCE"):
+                    rt.execute_provider_lookup(g,c,actor=gov,command_id="duplicate")
+                assert store.head_sequence()==head and len(threads)==2
+        elif pause:
             assert received==[] and a["http"]["request"] is None
             assert a["receipt"] is not None
         else:

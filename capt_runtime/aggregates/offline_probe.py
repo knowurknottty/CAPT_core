@@ -414,10 +414,8 @@ def _http_observation(state, p, plan, c, attempt, event, now):
         fields["lookup_result"] = {"lookupSequence", "lookupStatus", "dataBase64", "bodyComplete"}
         fields["lookup_abandon"] = {"lookupSequence"}
         if h.get("providerTransport"):
-            # Provider lookup requires the real credential-bound GET owner.
-            del fields["lookup_start"]
-            del fields["lookup_result"]
-            del fields["lookup_abandon"]
+            fields["lookup_start"] |= {"publicHeaderDigest","accountIdentity","credentialIdentity",
+                                       "tlsHost","tlsVersion"}
     if h.get("stream"):
         fields["head"] = fields["head"] | {"framingValid"}
         fields["stream_error"] = set()
@@ -431,11 +429,23 @@ def _http_observation(state, p, plan, c, attempt, event, now):
         _require(len(entries) < 256 and event["lookupSequence"] == len(entries)+1
                  and (not entries or (entries[-1]["outcome"] is not None and now >= entries[-1]["epoch"]+5)),
                  "HTTP_LOOKUP_CADENCE")
-        _require(event["lookupRequestDigest"] == digest(lookup_frame(w.generation_id))
-                 and event["tlsPeerDigest"] == h["request"]["tlsPeerDigest"], "HTTP_LOOKUP_IDENTITY")
-        entries.append({"sequence": event["lookupSequence"], "epoch": now,
-                        "requestDigest": event["lookupRequestDigest"], "peerDigest": event["tlsPeerDigest"],
-                        "outcome": None})
+        entry={"sequence": event["lookupSequence"], "epoch": now,
+               "requestDigest": event["lookupRequestDigest"], "peerDigest": event["tlsPeerDigest"],
+               "outcome": None}
+        if h.get("providerTransport"):
+            from ..manifest_provider_transport import provider_lookup_header
+            _require(event["lookupRequestDigest"]==digest(w.generation_id.encode())
+                     and event["publicHeaderDigest"]==digest(provider_lookup_header(w.generation_id))
+                     and event["accountIdentity"]==h["request"]["accountIdentity"]
+                     and event["credentialIdentity"]==h["request"]["credentialIdentity"]
+                     and event["tlsHost"]=="openrouter.ai"
+                     and event["tlsVersion"] in {"TLSv1.2","TLSv1.3"},"HTTP_LOOKUP_IDENTITY")
+            _string(event["tlsPeerDigest"],_SHA)
+            entry.update({k:event[k] for k in ("publicHeaderDigest","accountIdentity","credentialIdentity","tlsHost","tlsVersion")})
+        else:
+            _require(event["lookupRequestDigest"] == digest(lookup_frame(w.generation_id))
+                     and event["tlsPeerDigest"] == h["request"]["tlsPeerDigest"], "HTTP_LOOKUP_IDENTITY")
+        entries.append(entry)
         return
     if kind == "request":
         _require(attempt["state"] == "started" and h["request"] is None and h["head"] is None

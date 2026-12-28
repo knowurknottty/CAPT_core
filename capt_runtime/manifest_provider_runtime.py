@@ -8,6 +8,7 @@ No caller-selected HTTP transport or callback can authorize the start.
 from __future__ import annotations
 
 import base64
+import http.client
 import time
 
 from .aggregates.offline_probe import STREAM,project
@@ -16,7 +17,7 @@ from .manifest_execution_contract import ManifestDenied, _require, digest
 from .manifest_external_approval import ApprovalVerifier
 from .manifest_probe_runtime import OfflineProbeRuntime,verify_bound_provider
 from .manifest_provider_authority import verify_provider_manifest
-from .manifest_provider_transport import DirectHTTPSRequest,open_service_credential,resolve_fixed_host
+from .manifest_provider_transport import DirectHTTPSRequest,open_service_credential,resolve_fixed_host,provider_lookup_header
 
 
 class ProviderProbeRuntime(OfflineProbeRuntime):
@@ -121,4 +122,100 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
             if owned:
                 with self._owned_streams_lock:
                     self._owned_streams.pop((grant_id,attempt_id),None)
+            transport.close()
+
+    def execute_provider_lookup(self,grant_id,attempt_id,*,actor,command_id):
+        """Exact read-only GET for a ledger-owned generation, never caller-selected.
+
+        A paused phase can reconcile an existing hold. An expired/revoked
+        provider grant cannot initiate new network traffic in this lane; retain
+        unresolved liabilities for a separately authorized reconciliation.
+        No retry or fallback within this method.
+        """
+        _require(actor[0]=="governance_kernel","HTTP_LOOKUP_AUTHORITY")
+        def eligible():
+            state=self.store.require_state(STREAM)
+            p=state["phases"][grant_id]
+            a=p["attempts"][attempt_id]
+            h=a.get("http",{})
+            w=h.get("wait")
+            now=self._now()
+            _require(not self._storage_fenced.is_set(),"R0_STORAGE_FENCED")
+            self._guard_grant(grant_id,p,now)
+            _require(h.get("providerTransport") and h.get("lookupRequired")
+                     and w and w["generation_id"] and h["request"],"HTTP_LOOKUP_STATE")
+            entries=h["lookupAttempts"]
+            _require(len(entries)<256 and (not entries or
+                     (entries[-1]["outcome"] is not None and now>=entries[-1]["epoch"]+5)),
+                     "HTTP_LOOKUP_CADENCE")
+            return p,h,w["generation_id"],len(entries)+1
+        with self.store.authority_section():
+            p,h,generation,seq=eligible()
+            m,_=project(p["manifestRaw"])
+        transport=DirectHTTPSRequest(self._credential(m))
+        owned=False
+        durable=False
+        try:
+            deadline=time.monotonic()+5
+            transport.connect(resolve_fixed_host(deadline=deadline),deadline=deadline)
+            with self._owned_streams_lock:
+                _require((grant_id,attempt_id) not in self._owned_lookups,"HTTP_LOOKUP_OWNER")
+                self._owned_lookups[(grant_id,attempt_id)]=transport
+                owned=True
+            with self.store.authority_section():
+                _,h,fresh_id,fresh_seq=eligible()
+                _require((fresh_id,fresh_seq)==(generation,seq),"HTTP_LOOKUP_STATE")
+                transport._lookup_start={
+                    "lookupSequence":seq,"lookupRequestDigest":digest(generation.encode()),
+                    "publicHeaderDigest":digest(provider_lookup_header(generation)),
+                    "accountIdentity":transport._credential.account_id,
+                    "credentialIdentity":transport._credential.identity,**transport._peer}
+                self._http_event(grant_id,attempt_id,"lookup_start",actor=actor,
+                    command_id=command_id+"-start",**transport._lookup_start)
+                durable=True
+                # Same authority section prevents grant revocation between the
+                # final verified check and the possible-send first syscall.
+                begin_ok=False
+                try:
+                    self._guard_grant(grant_id,p,self._now())
+                    transport.begin(generation=generation,deadline=deadline)
+                    begin_ok=True
+                except (ManifestDenied,OSError,TimeoutError):
+                    pass
+            status,raw,complete=None,b"",False
+            if begin_ok:
+                try:
+                    proof=transport.finish()
+                    _require(proof["requestDigest"]==digest(generation.encode())
+                         and proof["requestBytes"]==0
+                         and all(proof[k]==transport._lookup_start[k] for k in
+                             ("publicHeaderDigest","accountIdentity","credentialIdentity","tlsHost","tlsVersion","tlsPeerDigest")),
+                         "HTTP_LOOKUP_IDENTITY")
+                    response=transport.response()
+                    try:
+                        response.read_head(clock=self._now)
+                        raw,complete=response.read_bounded_body()
+                    except (ManifestDenied,OSError,http.client.HTTPException,ValueError):
+                        pass
+                    finally:
+                        if response.observed_head is not None: status=response.observed_head.status
+                        response.close()
+                except (ManifestDenied,OSError,http.client.HTTPException,ValueError):
+                    pass
+            if transport._credential.secret in raw:
+                raw,complete=b"",False
+            transport.close()
+            transport._lookup_observation={"lookupSequence":seq,"lookupStatus":status,
+                "dataBase64":base64.b64encode(raw).decode(),"bodyComplete":complete}
+            self._http_event(grant_id,attempt_id,"lookup_result",actor=actor,
+                command_id=command_id+"-result",**transport._lookup_observation)
+            return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["http"]["lookupAttempts"][-1]
+        except Exception:
+            if durable:
+                self._storage_fenced.set()
+            raise
+        finally:
+            if owned:
+                with self._owned_streams_lock:
+                    self._owned_lookups.pop((grant_id,attempt_id),None)
             transport.close()

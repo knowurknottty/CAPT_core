@@ -81,7 +81,9 @@ def validate_context(current, envelope, load_state, load_version):
                  and event.get("grantStateAtSettlement") == grant["grantState"]
                  and event.get("grantExpiredAtSettlement") is (now >= m["expires_at_epoch"]),
                  "R0_SETTLEMENT_GRANT_EVIDENCE")
-    if typ in {"OfflineProbePhaseAttached", "OfflineProbeReserved", "OfflineProbeStarted"}:
+    provider_lookup = (typ=="OfflineProbeHTTPObservation" and event.get("observation")=="lookup_start"
+                       and phase["attempts"][event["attemptId"]].get("http",{}).get("providerTransport"))
+    if typ in {"OfflineProbePhaseAttached", "OfflineProbeReserved", "OfflineProbeStarted"} or provider_lookup:
         grant = load_state(CapabilityAggregate.stream_id(event["grantId"]))
         _require(grant is not None, "R0_GRANT_MISSING")
         m, _ = project(phase["manifestRaw"])
@@ -222,6 +224,10 @@ class OfflineProbeRuntime:
                                 "reason": "grant_revoked" if revoked else "grant_expired", "nowEpoch": now})
                         _require(False, "R0_GRANT_INACTIVE" if revoked else "R0_EXPIRED")
                     guards = self._guard_grant(event["grantId"], phase, now)
+                elif (typ=="OfflineProbeHTTPObservation" and event.get("observation")=="lookup_start"
+                      and phase["attempts"][event["attemptId"]].get("http",{}).get("providerTransport")):
+                    _require(not self._storage_fenced.is_set(),"R0_STORAGE_FENCED")
+                    guards=self._guard_grant(event["grantId"],phase,now)
                 elif typ == "OfflineProbeSettled":
                     stream = CapabilityAggregate.stream_id(event["grantId"])
                     v = self.store.aggregate_version(stream)
@@ -234,7 +240,8 @@ class OfflineProbeRuntime:
                 elif typ == "OfflineProbePaused" and event["reason"] in {"grant_expired", "grant_revoked"}:
                     stream = CapabilityAggregate.stream_id(event["grantId"])
                     guards = {stream: self.store.aggregate_version(stream)}
-            if guards and typ in {"OfflineProbePhaseAttached", "OfflineProbeReserved", "OfflineProbeStarted"}:
+            if guards and (typ in {"OfflineProbePhaseAttached", "OfflineProbeReserved", "OfflineProbeStarted"} or
+                           (typ=="OfflineProbeHTTPObservation" and event.get("observation")=="lookup_start")):
                 bound_phase = event if typ == "OfflineProbePhaseAttached" else phase
                 manifest, _ = project(bound_phase["manifestRaw"])
                 def precommit():
@@ -394,10 +401,10 @@ class OfflineProbeRuntime:
 
     def _http_event(self, grant_id, attempt_id, observation, *, actor, command_id, **fields):
         if observation in {"request", "unsent"}:
+            h=self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["http"]
             with self._owned_streams_lock:
                 owner = self._owned_streams.get((grant_id, attempt_id))
                 from .manifest_provider_transport import DirectHTTPSRequest
-                h=self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["http"]
                 if h.get("providerTransport"):
                     valid=type(owner) is DirectHTTPSRequest and (owner.finished and owner._proof==fields if observation=="request" else not owner.started)
                 else:
@@ -405,10 +412,17 @@ class OfflineProbeRuntime:
                 _require(valid,
                          "HTTP_REQUEST_OWNER")
         if observation in {"lookup_start", "lookup_result"}:
+            h=self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["http"]
             with self._owned_streams_lock:
                 lookup = self._owned_lookups.get((grant_id, attempt_id))
-                _require(type(lookup) is OfflineGenerationLookup and
-                         (observation == "lookup_result" or not lookup.started), "HTTP_LOOKUP_OWNER")
+                if h.get("providerTransport"):
+                    from .manifest_provider_transport import DirectHTTPSRequest
+                    valid=type(lookup) is DirectHTTPSRequest and (
+                        (not lookup.started and lookup._lookup_start==fields) if observation=="lookup_start"
+                        else lookup._lookup_observation==fields)
+                else:
+                    valid=type(lookup) is OfflineGenerationLookup and (observation=="lookup_result" or not lookup.started)
+                _require(valid,"HTTP_LOOKUP_OWNER")
         action = ("offline_probe_http_observe" if observation in {"head", "error", "stream_error", "request", "unsent"}
                   else "offline_probe_http_close" if observation == "abandon"
                   else "offline_probe_http_reconcile")

@@ -141,6 +141,14 @@ def provider_request_header(size):
             b"Accept-Encoding: identity\r\nConnection: close\r\n")
 
 
+def provider_lookup_header(generation):
+    _require(type(generation) is str and GENERATION_ID.fullmatch(generation) is not None,
+             "PROVIDER_GENERATION")
+    return (b"GET /api/v1/generation?id="+quote(generation,safe="").encode("ascii")+
+            b" HTTP/1.1\r\nHost: openrouter.ai\r\nAccept: application/json\r\n"
+            b"Accept-Encoding: identity\r\nConnection: close\r\n")
+
+
 def _request_frame(credential, *, body=None, generation=None):
     _require(type(credential) is _Credential and _KEY.fullmatch(credential.secret) is not None
              and digest(credential.secret)==credential._secret_digest,"PROVIDER_CREDENTIAL_BINDING")
@@ -150,13 +158,8 @@ def _request_frame(credential, *, body=None, generation=None):
         public=provider_request_header(len(body))
         payload=body
     else:
-        _require(type(generation) is str and GENERATION_ID.fullmatch(generation) is not None,
-                 "PROVIDER_GENERATION")
-        public=(b"GET /api/v1/generation?id="+quote(generation,safe="").encode("ascii")+
-                b" HTTP/1.1\r\nHost: openrouter.ai\r\nAccept: application/json\r\n")
+        public=provider_lookup_header(generation)
         payload=b""
-    if generation is not None:
-        public+=b"Accept-Encoding: identity\r\nConnection: close\r\n"
     return public,public+b"Authorization: Bearer "+credential.secret+b"\r\n\r\n"+payload
 
 
@@ -171,6 +174,7 @@ class DirectHTTPSRequest:
         self._credential=credential
         self._sock=self._peer=self._frame=self._proof=None
         self._offset=0
+        self._lookup_start=self._lookup_observation=None
         self._deadline=self._send_deadline=None
         self.started=self.closed=self.finished=self.response_taken=False
         self._connect_attempted=self._finish_attempted=False
