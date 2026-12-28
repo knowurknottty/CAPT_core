@@ -183,3 +183,32 @@ def test_reserved_provider_grant_cannot_use_generic_issuance(monkeypatch):
         assert store.head_sequence()==head
         assert store.require_state(HumanApprovalAggregate.stream_id(i["requestId"]))["state"]=="approved"
         assert store.load_state(CapabilityAggregate.stream_id(g["grantId"])) is None
+
+
+def test_private_registry_is_name_unique_and_rotation_does_not_rebind(credential):
+    root,path,secret,c=credential
+    opts=dict(account_id="fixture",credential_name="fixture-name")
+    name=provider.register_service_credential(root,**opts)
+    assert name==digest(b"fixture-name") and name!=digest(secret)
+    assert provider.open_registered_service_credential(root,expected_identity=name,**opts)==c
+    # Even the same bytes cannot re-register an existing name.
+    with pytest.raises(ManifestDenied,match="PROVIDER_CREDENTIAL_NAME_USED"):
+        provider.register_service_credential(root,**opts)
+    other=root/"provider-second.key"; other.write_bytes(secret); other.chmod(0o600)
+    with pytest.raises(ManifestDenied,match="PROVIDER_CREDENTIAL_NAME_USED"):
+        provider.register_service_credential(root,account_id="second",credential_name="fixture-name")
+    with pytest.raises(ManifestDenied,match="PROVIDER_CREDENTIAL_BINDING"):
+        provider.open_registered_service_credential(root,account_id="second",credential_name="fixture-name",expected_identity=name)
+    new=b"synthetic-rotated-"+os.urandom(32).hex().encode()
+    path.write_bytes(new)
+    with pytest.raises(ManifestDenied,match="PROVIDER_CREDENTIAL_BINDING"):
+        provider.open_registered_service_credential(root,expected_identity=name,**opts)
+    with pytest.raises(ManifestDenied,match="PROVIDER_CREDENTIAL_NAME_USED"):
+        provider.register_service_credential(root,**opts)
+    next_name=provider.register_service_credential(root,account_id="fixture",credential_name="next-name")
+    assert next_name==digest(b"next-name") and next_name!=name
+    assert provider.open_registered_service_credential(root,account_id="fixture",credential_name="next-name",expected_identity=next_name).secret==new
+    bind=root/("binding-"+next_name.removeprefix("sha256:")+".json")
+    bind.chmod(0o600)
+    with pytest.raises(ManifestDenied,match="PROVIDER_CREDENTIAL_FILE"):
+        provider.open_registered_service_credential(root,account_id="fixture",credential_name="next-name",expected_identity=next_name)

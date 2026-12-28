@@ -528,6 +528,7 @@ class OfflineProbeRuntime:
                 fresh = self._now()
                 self._guard_grant(grant_id, phase, fresh)
                 if phase["attempts"][attempt_id]["http"].get("providerTransport"):
+                    self._guard_transport_credential(phase,transport)
                     _,plan=project(phase["manifestRaw"])
                     call=plan.calls[attempt_id]
                     _require(call.role=="probe" or all(

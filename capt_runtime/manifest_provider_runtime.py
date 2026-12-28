@@ -17,7 +17,7 @@ from .manifest_execution_contract import ManifestDenied, _require, digest
 from .manifest_external_approval import ApprovalVerifier
 from .manifest_probe_runtime import OfflineProbeRuntime,verify_bound_provider,close_transports
 from .manifest_provider_authority import verify_provider_manifest
-from .manifest_provider_transport import DirectHTTPSRequest,open_service_credential,resolve_fixed_host,provider_lookup_header
+from .manifest_provider_transport import DirectHTTPSRequest,open_registered_service_credential,resolve_fixed_host,provider_lookup_header
 
 
 class ProviderProbeRuntime(OfflineProbeRuntime):
@@ -53,11 +53,16 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
             expected_digest=digest(manifest_raw),manifest_id=m["manifest_id"],code_commit=self.running_commit,
             credential_identity=m["credential_identity"],account_identity=m["account_identity"],
             expires_at_epoch=m["expires_at_epoch"],max_open=m["max_open"],**sources)
-        return self._apply("offline_probe_attach",actor,command_id,{
-            "eventType":"OfflineProbePhaseAttached","grantId":grant_id,
+        from .authority import require_authority
+        require_authority("offline_probe_attach",actor[0])
+        event={"eventType":"OfflineProbePhaseAttached","grantId":grant_id,
             "manifestRaw":manifest_raw.decode(),"actorId":actor_id,"nowEpoch":self._now(),
             "providerApprovalSignature":signature_b64,
-            "providerApprovalPublicKey":base64.b64encode(self._verifier.public_key_bytes).decode("ascii")})
+            "providerApprovalPublicKey":base64.b64encode(self._verifier.public_key_bytes).decode("ascii")}
+        with self.store.authority_section():
+            self._guard_grant(grant_id,event,self._now())
+            self._credential(m)
+            return self._apply("offline_probe_attach",actor,command_id,event)
 
     def start(self,grant_id,attempt_id,*,body,actor,command_id,stream_mode=None):
         # All inherited fixture/callback entrypoints must fail before calling
@@ -71,12 +76,19 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
                              command_id=command_id,stream_mode=stream_mode)
 
     def _credential(self,m):
-        binding=self._credential_bindings.get(m["account_identity"])
-        _require(self._credential_root is not None and type(binding) is tuple and len(binding)==2,
+        name=self._credential_bindings.get(m["account_identity"])
+        _require(self._credential_root is not None and type(name) is str,
                  "R0_PROVIDER_CREDENTIAL_NOT_CONFIGURED")
-        name,private_digest=binding
-        return open_service_credential(self._credential_root,account_id=m["account_identity"],
-            credential_name=name,expected_identity=m["credential_identity"],private_secret_digest=private_digest)
+        try:
+            return open_registered_service_credential(self._credential_root,account_id=m["account_identity"],
+                credential_name=name,expected_identity=m["credential_identity"])
+        except OSError as exc:
+            raise ManifestDenied("PROVIDER_CREDENTIAL_UNAVAILABLE") from exc
+
+    def _guard_transport_credential(self,phase,transport):
+        m,_=project(phase["manifestRaw"])
+        fresh=self._credential(m)
+        _require(fresh==transport._credential,"PROVIDER_CREDENTIAL_BINDING")
 
     def execute_provider_request(self,grant_id,attempt_id,*,body,actor,command_id):
         """Real direct HTTPS single-call path, only for an existing reservation.
@@ -233,6 +245,7 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
                 begin_ok=False
                 try:
                     self._guard_grant(grant_id,p,self._now())
+                    self._guard_transport_credential(p,transport)
                     transport.begin(generation=generation,deadline=deadline)
                     begin_ok=True
                 except (ManifestDenied,OSError,TimeoutError):

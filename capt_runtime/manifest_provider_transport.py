@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import http.client
 import ipaddress
+import json
 import math
 import os
 from pathlib import Path
@@ -42,40 +43,124 @@ class _Credential:
         return "<CAPT provider credential redacted>"
 
 
-def open_service_credential(root, *, account_id, credential_name, expected_identity, private_secret_digest):
-    """Read an explicit private file, never create or discover credentials.
-
-    The operator must provision the service-owned directory and attest the
-    dedicated provider account independently. The manifest commits to the
-    non-secret name hash; the host-private pin binds the actual key. Neither
-    the secret nor its digest enters ledger evidence.
-    """
-    _require(type(account_id) is str and _ID.fullmatch(account_id) is not None
-             and type(credential_name) is str and _ID.fullmatch(credential_name) is not None
-             and type(expected_identity) is str and digest(credential_name.encode())==expected_identity
-             and type(private_secret_digest) is str and re.fullmatch(r"sha256:[0-9a-f]{64}",private_secret_digest),
-             "PROVIDER_CREDENTIAL_BINDING")
+def _credential_dir(root):
     root=Path(root)
     _require(root.is_absolute() and root.resolve(strict=True)==root and os.geteuid()!=0
-             and os.getuid()==os.geteuid(), "PROVIDER_CREDENTIAL_ROOT")
-    dirfd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+             and os.getuid()==os.geteuid(),"PROVIDER_CREDENTIAL_ROOT")
+    fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
     try:
-        st=os.fstat(dirfd)
+        st=os.fstat(fd)
         _require(stat.S_ISDIR(st.st_mode) and st.st_uid==os.geteuid() and not (st.st_mode & 0o077),
                  "PROVIDER_CREDENTIAL_ROOT")
-        fd=os.open("provider-"+account_id+".key",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=dirfd)
-        try:
-            st=os.fstat(fd)
-            _require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_nlink==1
-                     and not (st.st_mode & 0o077) and 32<=st.st_size<=512, "PROVIDER_CREDENTIAL_FILE")
-            data=os.read(fd,513)
-            _require(len(data)==st.st_size and _KEY.fullmatch(data) is not None
-                     and digest(data)==private_secret_digest, "PROVIDER_CREDENTIAL_BINDING")
-        finally:
-            os.close(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _private_bytes(dirfd,name,*,minimum,maximum,readonly=False):
+    fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=dirfd)
+    try:
+        st=os.fstat(fd)
+        _require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_nlink==1
+                 and not (st.st_mode & (0o277 if readonly else 0o077))
+                 and minimum<=st.st_size<=maximum,"PROVIDER_CREDENTIAL_FILE")
+        data=os.read(fd,maximum+1)
+        _require(len(data)==st.st_size,"PROVIDER_CREDENTIAL_FILE")
+        return data
+    finally:
+        os.close(fd)
+
+
+def _binding_ids(account_id,credential_name):
+    _require(type(account_id) is str and _ID.fullmatch(account_id) is not None
+             and type(credential_name) is str and _ID.fullmatch(credential_name) is not None,
+             "PROVIDER_CREDENTIAL_BINDING")
+    identity=digest(credential_name.encode())
+    return identity,"binding-"+identity.removeprefix("sha256:")+".json"
+
+
+def _key_bytes(dirfd,account_id):
+    data=_private_bytes(dirfd,"provider-"+account_id+".key",minimum=32,maximum=512)
+    _require(_KEY.fullmatch(data) is not None,"PROVIDER_CREDENTIAL_BINDING")
+    return data
+
+
+def open_service_credential(root, *, account_id, credential_name, expected_identity, private_secret_digest):
+    """Low-level exact private pin check; never create or discover credentials."""
+    identity,_=_binding_ids(account_id,credential_name)
+    _require(identity==expected_identity and type(private_secret_digest) is str
+             and re.fullmatch(r"sha256:[0-9a-f]{64}",private_secret_digest),"PROVIDER_CREDENTIAL_BINDING")
+    dirfd=_credential_dir(root)
+    try:
+        data=_key_bytes(dirfd,account_id)
+        _require(digest(data)==private_secret_digest,"PROVIDER_CREDENTIAL_BINDING")
     finally:
         os.close(dirfd)
-    return _Credential(account_id,expected_identity,data,private_secret_digest)
+    return _Credential(account_id,identity,data,private_secret_digest)
+
+
+def register_service_credential(root,*,account_id,credential_name):
+    """Trusted provisioning only: append a write-once private name binding.
+
+    Never invoked by attach, dispatch, IPC or startup. The caller must already
+    have operator authorization for provisioning and host/account attestation.
+    A crash leaving a partial file poisons that name rather than permitting
+    reuse. The returned identity is ONLY the nonsecret name hash.
+    """
+    identity,path=_binding_ids(account_id,credential_name)
+    dirfd=_credential_dir(root)
+    try:
+        data=_key_bytes(dirfd,account_id)
+        record=json.dumps({"schema":"capt.provider.credential.v1","account":account_id,
+                           "name":credential_name,"privateDigest":digest(data)},
+                          sort_keys=True,separators=(",",":")).encode()
+        try:
+            fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o400,dir_fd=dirfd)
+        except FileExistsError as exc:
+            raise ManifestDenied("PROVIDER_CREDENTIAL_NAME_USED") from exc
+        try:
+            view=memoryview(record)
+            while view:
+                n=os.write(fd,view)
+                _require(n>0,"PROVIDER_CREDENTIAL_REGISTRY_WRITE")
+                view=view[n:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(dirfd)
+        return identity
+    finally:
+        os.close(dirfd)
+
+
+def open_registered_service_credential(root,*,account_id,credential_name,expected_identity):
+    """Read private immutable-by-protocol name/account/key-digest record.
+
+    The dedicated service-owned root is a trust prerequisite, not protection
+    against arbitrary privileged modification of that directory.
+    """
+    identity,path=_binding_ids(account_id,credential_name)
+    _require(identity==expected_identity,"PROVIDER_CREDENTIAL_BINDING")
+    dirfd=_credential_dir(root)
+    try:
+        raw=_private_bytes(dirfd,path,minimum=1,maximum=1024,readonly=True)
+        try:
+            record=json.loads(raw)
+            canonical=json.dumps(record,sort_keys=True,separators=(",",":")).encode()
+        except (ValueError,TypeError,UnicodeError) as exc:
+            raise ManifestDenied("PROVIDER_CREDENTIAL_REGISTRY") from exc
+        _require(type(record) is dict and set(record)=={"schema","account","name","privateDigest"}
+                 and raw==canonical and record["schema"]=="capt.provider.credential.v1"
+                 and record["account"]==account_id and record["name"]==credential_name
+                 and type(record["privateDigest"]) is str
+                 and re.fullmatch(r"sha256:[0-9a-f]{64}",record["privateDigest"]),
+                 "PROVIDER_CREDENTIAL_BINDING")
+        data=_key_bytes(dirfd,account_id)
+        _require(digest(data)==record["privateDigest"],"PROVIDER_CREDENTIAL_BINDING")
+        return _Credential(account_id,identity,data,record["privateDigest"])
+    finally:
+        os.close(dirfd)
 
 
 def _left(deadline):

@@ -85,11 +85,12 @@ def test_real_atomic_specialized_transfer_then_offline_denial():
                 **{k:opts[k] for k in ("call_bytes","prompt_bytes","settings_bytes","model_key","provider_name","expected_precision")})
 
 
-def test_provider_attach_reserve_replay_and_no_fixture_callback():
+def test_provider_attach_reserve_replay_and_no_fixture_callback(tmp_path):
     from capt_runtime.aggregates.offline_probe import STREAM,project
     with closing(EventStore(":memory:")) as store:
         svc,i,g,opts=provision(store)
         svc.issue_provider_probe_grant(i["requestId"],g,grant_meta("provider-grant",g,"fixture-use"),**opts)
+        _scratch_credential(svc,tmp_path/"private")
         rt=svc.provider_probe_runtime()
         gov=("governance_kernel","gov-1"); actor=("execution_plane","exec-cvw")
         m,plan=project(opts["manifest_raw"].decode())
@@ -120,12 +121,13 @@ def test_provider_attach_reserve_replay_and_no_fixture_callback():
         assert store.head_sequence()==head
 
 
-def test_provider_cannot_attach_offline_budget():
+def test_provider_cannot_attach_offline_budget(tmp_path):
     from capt_runtime.aggregates.offline_probe import STREAM
     with closing(EventStore(":memory:")) as store:
         svc,i,g,opts=provision(store)
         svc.issue_provider_probe_grant(i["requestId"],g,grant_meta("provider-grant",g,"fixture-use"),**opts)
         gov=("governance_kernel","gov-1")
+        _scratch_credential(svc,tmp_path/"private")
         svc.offline_probe_runtime(running_commit=COMMIT,clock=lambda:ISSUED).open_account(
             account_id="fixture-account",token_limit=10**9,cost_limit=10**15,actor=gov,command_id="offline-account")
         head=store.head_sequence()
@@ -135,16 +137,23 @@ def test_provider_cannot_attach_offline_budget():
         assert store.head_sequence()==head and not store.require_state(STREAM)["phases"]
 
 
-def _reserved_provider(store, root, *, reserve_first=True):
-    from capt_runtime.aggregates.offline_probe import project
-    svc,i,g,opts=provision(store)
-    svc.issue_provider_probe_grant(i["requestId"],g,grant_meta("provider-grant",g,"fixture-use"),**opts)
+def _scratch_credential(svc,root):
+    from capt_runtime.manifest_provider_transport import register_service_credential
     secret=b"synthetic-test-only-"+os.urandom(32).hex().encode()
     root.mkdir(mode=0o700)
     path=root/"provider-fixture-account.key"
     path.write_bytes(secret); path.chmod(0o600)
+    assert register_service_credential(root.resolve(),account_id="fixture-account",credential_name="fake-key")==digest(b"fake-key")
     svc._provider_credential_root=root.resolve()
-    svc._provider_credential_bindings={"fixture-account":("fake-key",digest(secret))}
+    svc._provider_credential_bindings={"fixture-account":"fake-key"}
+    return secret
+
+
+def _reserved_provider(store, root, *, reserve_first=True):
+    from capt_runtime.aggregates.offline_probe import project
+    svc,i,g,opts=provision(store)
+    svc.issue_provider_probe_grant(i["requestId"],g,grant_meta("provider-grant",g,"fixture-use"),**opts)
+    secret=_scratch_credential(svc,root)
     rt=svc.provider_probe_runtime()
     gov=("governance_kernel","gov-1"); actor=("execution_plane","exec-cvw")
     m,_=project(opts["manifest_raw"].decode())
@@ -173,14 +182,14 @@ def test_provider_preflight_denials_without_dns(tmp_path,monkeypatch):
                 rt.execute_provider_request(g,c,body=wrong_body,actor=who,command_id="deny")
         with pytest.raises(ManifestDenied,match="R0_PROVIDER_TRANSPORT_OWNER"):
             rt.start(g,c,body=body,actor=actor,command_id="direct-start",stream_mode="provider_https_v1")
-        rt._credential_bindings={"fixture-account":("fake-key",digest(b"wrong"))}
+        (rt._credential_root/"provider-fixture-account.key").write_bytes(b"synthetic-rotated-"+os.urandom(32).hex().encode())
         with pytest.raises(ManifestDenied,match="PROVIDER_CREDENTIAL_BINDING"):
             rt.execute_provider_request(g,c,body=body,actor=actor,command_id="bad-secret")
         assert store.head_sequence()==head
         assert store.require_state(STREAM)["phases"][g]["attempts"][c]["state"]=="reserved"
 
 
-@pytest.mark.parametrize("variant",["valid","pause","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp","lookup-sweep","lookup-auto"])
+@pytest.mark.parametrize("variant",["valid","pause","rotate-before-send","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp","lookup-sweep","lookup-auto"])
 def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monkeypatch,variant):
     """Actual credential, request writer, TLS, SSE and ledger; no TCP qualification.
 
@@ -201,7 +210,7 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
         client,server,der=contexts(tmp_path,hostname="openrouter.ai")
         server.num_tickets=0
         lookup_mode=variant.startswith("lookup")
-        pause=variant=="pause"
+        pause=variant in {"pause","rotate-before-send"}
         next_cert=tmp_path/"next-cert"; next_cert.mkdir()
         cc2,sc2,der2=contexts(next_cert,hostname="openrouter.ai")
         sc2.num_tickets=0
@@ -283,7 +292,10 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
             start=rt.start
             def paused_start(*a,**kw):
                 result=start(*a,**kw)
-                rt.pause(g,actor=gov,command_id="pause-before-send")
+                if variant=="pause":
+                    rt.pause(g,actor=gov,command_id="pause-before-send")
+                else:
+                    (rt._credential_root/"provider-fixture-account.key").write_bytes(b"synthetic-rotated-"+os.urandom(32).hex().encode())
                 return result
             monkeypatch.setattr(rt,"start",paused_start)
         try:
@@ -309,7 +321,7 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
                     rt.execute_provider_lookup(g,c,actor=gov,command_id="expired")
                 assert store.head_sequence()==head and len(threads)==1
             elif variant=="lookup-wrong-key":
-                rt._credential_bindings={"fixture-account":("fake-key",digest(b"wrong"))}
+                (rt._credential_root/"provider-fixture-account.key").write_bytes(b"synthetic-rotated-"+os.urandom(32).hex().encode())
                 with pytest.raises(ManifestDenied,match="PROVIDER_CREDENTIAL_BINDING"):
                     rt.execute_provider_lookup(g,c,actor=gov,command_id="wrong-key")
                 assert store.head_sequence()==head and len(threads)==1
@@ -584,3 +596,28 @@ def test_provider_supervisor_startup_reconciles_first_admission_without_resend(t
             assert store.head_sequence()==head and full_replay(store).aggregates[STREAM]==state
         finally:
             assert supervisor.stop()
+
+
+def test_provider_attach_requires_registered_current_key(tmp_path):
+    from capt_runtime.aggregates.offline_probe import STREAM
+    with closing(EventStore(":memory:")) as store:
+        svc,i,g,opts=provision(store)
+        svc.issue_provider_probe_grant(i["requestId"],g,grant_meta("provider-grant",g,"fixture-use"),**opts)
+        gov=("governance_kernel","gov-1")
+        svc.provider_probe_runtime().open_account(account_id="fixture-account",token_limit=10**9,cost_limit=10**15,actor=gov,command_id="account")
+        inputs={k:opts[k] for k in ("manifest_raw","signature_b64","call_bytes","prompt_bytes","settings_bytes","model_key","provider_name","expected_precision")}
+        def attach():
+            return svc.provider_probe_runtime().attach(grant_id=g["grantId"],actor_id="exec-cvw",actor=gov,command_id="attach",**inputs)
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied,match="R0_PROVIDER_CREDENTIAL_NOT_CONFIGURED"): attach()
+        root=tmp_path/"private"
+        secret=_scratch_credential(svc,root)
+        path=root/"provider-fixture-account.key"
+        path.write_bytes(b"synthetic-rotated-"+os.urandom(32).hex().encode())
+        with pytest.raises(ManifestDenied,match="PROVIDER_CREDENTIAL_BINDING"): attach()
+        assert store.head_sequence()==head and not store.require_state(STREAM)["phases"]
+        path.write_bytes(secret)
+        attach()
+        state=store.require_state(STREAM)
+        assert secret.decode() not in repr(state) and digest(secret) not in repr(state)
+        assert full_replay(store).aggregates[STREAM]==state
