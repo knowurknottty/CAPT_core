@@ -59,10 +59,17 @@ class ProviderPhaseSupervisor:
         with self._lock:
             _require(not self._ready and not self._stopping.is_set(),"R0_SUPERVISOR_STATE")
             self.runtime.reconcile_startup(actor=self.governance,command_id="startup-"+uuid.uuid4().hex)
-            if start_sweeper:
-                self._sweeper=Thread(target=self._sweep_loop,name="capt-provider-sweep",daemon=True)
-                self._sweeper.start()
             self._ready=True
+            if start_sweeper:self._start_sweeper_locked()
+
+    def _start_sweeper_locked(self):
+        _require(self._ready and self._sweeper is None and not self._stopping.is_set(),
+                 "R0_SUPERVISOR_STATE")
+        self._sweeper=Thread(target=self._sweep_loop,name="capt-provider-sweep",daemon=True)
+        self._sweeper.start()
+
+    def start_sweeper(self):
+        with self._lock:self._start_sweeper_locked()
 
     def dispatch(self,request):
         _require(type(request) is dict and set(request)=={"op","grantId","callId"},"R0_IPC_FIELDS")
@@ -189,5 +196,5 @@ class ProviderPhaseSupervisor:
             except ManifestDenied:
                 pass
         for t in (self._worker,self._sweeper):
-            if t is not None:t.join(timeout)
+            if t is not None and t.ident is not None:t.join(timeout)
         return all(t is None or not t.is_alive() for t in (self._worker,self._sweeper))
