@@ -1190,6 +1190,11 @@ class RuntimeService(object):
         from .manifest_probe_runtime import OfflineProbeRuntime
         return OfflineProbeRuntime(self, running_commit=running_commit, clock=clock)
 
+    def provider_probe_runtime(self):
+        """Trusted host attachment; no driver endpoint and no transport yet."""
+        from .manifest_provider_runtime import ProviderProbeRuntime
+        return ProviderProbeRuntime(self)
+
     def activate_lease(
         self, lease: Dict[str, Any], metadata: Dict[str, Any]
     ) -> Dict[str, Any]:

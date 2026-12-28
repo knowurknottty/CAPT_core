@@ -73,6 +73,10 @@ class ApprovalVerifier:
         object.__setattr__(self,"_key",Ed25519PublicKey.from_public_bytes(trusted_public_key))
 
     @property
+    def public_key_bytes(self):
+        return self._raw
+
+    @property
     def key_digest(self):
         return self._fingerprint
 

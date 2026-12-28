@@ -85,12 +85,37 @@ def validate_context(current, envelope, load_state, load_version):
         grant = load_state(CapabilityAggregate.stream_id(event["grantId"]))
         _require(grant is not None, "R0_GRANT_MISSING")
         m, _ = project(phase["manifestRaw"])
-        validate_grant_snapshot(grant, phase, m, now)
         approval = load_state(HumanApprovalAggregate.stream_id(grant["approvalRequestId"]))
-        _require(approval is not None and approval["state"] == "consumed"
-                 and approval["requestedCapability"] == CAPABILITY
-                 and approval["externalCommitments"] == grant["externalCommitments"],
-                 "R0_APPROVAL_NOT_CONSUMED")
+        if m.get("mode") == "provider-only":
+            # Replay can verify signature integrity against the manifest key.
+            # Only the configured host verifies its independently pinned key.
+            verifier = provider_replay_verifier(phase,m)
+            verify_bound_provider(grant,approval,phase,m,now,verifier,m["code_commit"])
+        else:
+            validate_grant_snapshot(grant, phase, m, now)
+            _require(approval is not None and approval["state"] == "consumed"
+                     and approval["requestedCapability"] == CAPABILITY
+                     and approval["externalCommitments"] == grant["externalCommitments"],
+                     "R0_APPROVAL_NOT_CONSUMED")
+
+
+def provider_replay_verifier(phase,m):
+    import base64
+    from .manifest_external_approval import ApprovalVerifier
+    raw = base64.b64decode(phase["providerApprovalPublicKey"],validate=True)
+    _require(base64.b64encode(raw).decode("ascii")==phase["providerApprovalPublicKey"],
+             "R0_PROVIDER_PUBLIC_KEY")
+    return ApprovalVerifier(trusted_public_key=raw,expected_key_digest=m["approval_key_digest"])
+
+
+def verify_bound_provider(grant,approval,phase,m,now,verifier,running_commit):
+    from .manifest_provider_authority import verify_provider_authority
+    _require(approval is not None and verifier.key_digest==m["approval_key_digest"],
+             "R0_PROVIDER_APPROVAL_KEY")
+    _require(provider_replay_verifier(phase,m).key_digest==verifier.key_digest,"R0_PROVIDER_PUBLIC_KEY")
+    return verify_provider_authority(raw=phase["manifestRaw"].encode(),grant=grant,approval=approval,
+        trusted_verifier=verifier,signature_b64=phase["providerApprovalSignature"],
+        running_commit=running_commit,expected_actor_id=phase["actorId"],now_epoch=now)
 
 
 def validate_grant_snapshot(grant, phase, m, now):

@@ -43,10 +43,13 @@ def project(raw: str) -> tuple[dict, ProbePlan]:
                      m["call_source"], m["prompt_source"], m["settings_source"],
                      MappingProxyType(calls), tuple(m["accepted_model_names"]),
                      tuple(m["accepted_provider_names"]), m["deadline_ceiling_seconds"])
-    expected = manifest_bytes(
+    from ..manifest_provider_authority import KIND as PROVIDER_KIND, provider_manifest_bytes
+    build = provider_manifest_bytes if m.get("schema")==PROVIDER_KIND else manifest_bytes
+    extras = {"approval_key_digest": m["approval_key_digest"]} if build is provider_manifest_bytes else {}
+    expected = build(
         plan, manifest_id=m["manifest_id"], code_commit=m["code_commit"],
         credential_identity=m["credential_identity"], account_identity=m["account_identity"],
-        expires_at_epoch=m["expires_at_epoch"], max_open=m["max_open"],
+        expires_at_epoch=m["expires_at_epoch"], max_open=m["max_open"], **extras,
     )
     _require(expected == raw.encode() and len(calls) == 99, "R0_LEDGER_MANIFEST")
     return m, plan
@@ -145,6 +148,8 @@ def reduce_event(current, event):
             "tokenLimit": _integer(event["tokenLimit"], 1),
             "costLimit": _integer(event["costLimit"], 1),
         }
+        if event.get("providerBound") is True:
+            state["accounts"][key]["providerBound"] = True
         return state
     key = _string(event["grantId"])
     now = _integer(event["nowEpoch"], 1)
@@ -154,11 +159,19 @@ def reduce_event(current, event):
         _require(m["account_identity"] in state["accounts"], "R0_ACCOUNT_MISSING")
         _require(state["accounts"][m["account_identity"]].get("refusal") is None, "R0_ACCOUNT_FENCED")
         _require(now < m["expires_at_epoch"], "R0_EXPIRED")
+        provider_mode = m.get("mode") == "provider-only"
+        _require(provider_mode == state["accounts"][m["account_identity"]].get("providerBound", False),
+                 "R0_ACCOUNT_MODE")
+        proof_fields = {"providerApprovalSignature", "providerApprovalPublicKey"}
+        _require(proof_fields <= event.keys() if provider_mode else not proof_fields.intersection(event),
+                 "R0_PROVIDER_ATTACH_PROOF")
         state["phases"][key] = {
             "manifestRaw": event["manifestRaw"], "accountId": m["account_identity"],
             "actorId": _string(event["actorId"]), "attempts": {}, "dispositions": {}, "paused": False,
             "overrun": False, "lastEpoch": now, "pauseReason": None,
         }
+        if provider_mode:
+            state["phases"][key].update({field:event[field] for field in proof_fields})
         return state
     _require(key in state["phases"], "R0_PHASE_MISSING")
     p = state["phases"][key]
@@ -195,6 +208,9 @@ def reduce_event(current, event):
         _require(i in p["attempts"], "R0_RESERVATION_MISSING")
         attempt = p["attempts"][i]
         if typ == "OfflineProbeStarted":
+            # Provider starts remain disabled until the distinct send/receipt
+            # transport mode is integrated. A synthetic settlement cannot open it.
+            _require(m.get("mode") != "provider-only", "R0_PROVIDER_TRANSPORT_NOT_ENABLED")
             _require(attempt["state"] == "reserved", "R0_ALREADY_STARTED")
             _require(event["requestDigest"] == c.request_hash, "R0_REQUEST_DIGEST")
             _require(all(p["attempts"].get(x.invocation_id, {}).get("startedEpoch") is not None

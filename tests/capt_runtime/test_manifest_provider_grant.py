@@ -83,3 +83,53 @@ def test_real_atomic_specialized_transfer_then_offline_denial():
             rt.attach(grant_id=g["grantId"],manifest_raw=opts["manifest_raw"],actor_id="exec-cvw",
                 actor=("governance_kernel","gov-1"),command_id="must-deny",
                 **{k:opts[k] for k in ("call_bytes","prompt_bytes","settings_bytes","model_key","provider_name","expected_precision")})
+
+
+def test_provider_attach_reserve_replay_and_no_fixture_callback():
+    from capt_runtime.aggregates.offline_probe import STREAM,project
+    with closing(EventStore(":memory:")) as store:
+        svc,i,g,opts=provision(store)
+        svc.issue_provider_probe_grant(i["requestId"],g,grant_meta("provider-grant",g,"fixture-use"),**opts)
+        rt=svc.provider_probe_runtime()
+        gov=("governance_kernel","gov-1"); actor=("execution_plane","exec-cvw")
+        m,plan=project(opts["manifest_raw"].decode())
+        rt.open_account(account_id=m["account_identity"],token_limit=10**9,cost_limit=10**15,actor=gov,command_id="provider-account")
+        inputs={k:opts[k] for k in ("manifest_raw","signature_b64","call_bytes","prompt_bytes","settings_bytes","model_key","provider_name","expected_precision")}
+        with pytest.raises(ManifestDenied):
+            rt.attach(grant_id=g["grantId"],actor_id=actor[1],actor=gov,command_id="bad-attach",
+                      **(inputs|{"signature_b64":base64.b64encode(bytes(64)).decode()}))
+        rt.attach(grant_id=g["grantId"],actor_id=actor[1],actor=gov,command_id="provider-attach",**inputs)
+        call_id=next(iter(plan.calls))
+        rt.reserve(g["grantId"],call_id,actor=actor,command_id="provider-reserve")
+        state=store.require_state(STREAM)
+        assert state["phases"][g["grantId"]]["attempts"][call_id]["state"]=="reserved"
+        assert full_replay(store).aggregates[STREAM]==state
+        head=store.head_sequence()
+        callbacks=[]
+        with pytest.raises(ManifestDenied,match="R0_PROVIDER_TRANSPORT_NOT_ENABLED"):
+            rt.execute(g["grantId"],call_id,body=b"wrong",provider=lambda *a,**k:callbacks.append(1),
+                       actor=actor,command_id="callback")
+        assert not callbacks and store.head_sequence()==head
+        # An otherwise configured process with the wrong pinned operator key
+        # must not attach or reserve even though ledger replay is valid.
+        evil=Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+        wrong=RuntimeService(store,provider_approval_verifier=ApprovalVerifier(trusted_public_key=evil,expected_key_digest=digest(evil)),
+            provider_running_commit=COMMIT,provider_clock=lambda:ISSUED).provider_probe_runtime()
+        with pytest.raises(ManifestDenied,match="R0_PROVIDER_APPROVAL_KEY"):
+            wrong.reserve(g["grantId"],call_id,actor=actor,command_id="forged-host")
+        assert store.head_sequence()==head
+
+
+def test_provider_cannot_attach_offline_budget():
+    from capt_runtime.aggregates.offline_probe import STREAM
+    with closing(EventStore(":memory:")) as store:
+        svc,i,g,opts=provision(store)
+        svc.issue_provider_probe_grant(i["requestId"],g,grant_meta("provider-grant",g,"fixture-use"),**opts)
+        gov=("governance_kernel","gov-1")
+        svc.offline_probe_runtime(running_commit=COMMIT,clock=lambda:ISSUED).open_account(
+            account_id="fixture-account",token_limit=10**9,cost_limit=10**15,actor=gov,command_id="offline-account")
+        head=store.head_sequence()
+        inputs={k:opts[k] for k in ("manifest_raw","signature_b64","call_bytes","prompt_bytes","settings_bytes","model_key","provider_name","expected_precision")}
+        with pytest.raises(ManifestDenied,match="R0_ACCOUNT_MODE"):
+            svc.provider_probe_runtime().attach(grant_id=g["grantId"],actor_id="exec-cvw",actor=gov,command_id="bad-budget",**inputs)
+        assert store.head_sequence()==head and not store.require_state(STREAM)["phases"]

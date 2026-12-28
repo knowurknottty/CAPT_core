@@ -4,7 +4,7 @@
 # regenerate:     python3 contracts/tools/generate.py
 # drift check:    python3 contracts/tools/check_drift.py
 # schema version: 1.0.0
-# source digest:  sha256:8a7212179e71f1e4c5b46bfc1bab4444ac25ee2254eb1eca421001c5cbf97d0f
+# source digest:  sha256:65bc52ae6972c195b077e733beff1650e5958990ee36628c5e033ca1e9ee3b42
 #
 # The JSON Schema source is normative (ADR-0101). Edits made here are
 # erased on the next generation and will fail the CI drift check.
@@ -2217,6 +2217,7 @@ class OfflineProbeAccountOpenedPayload(object):
     costLimit: int
     eventType: Literal["OfflineProbeAccountOpened"]
     tokenLimit: int
+    providerBound: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -2266,6 +2267,8 @@ class OfflineProbePhaseAttachedPayload(object):
     grantId: str
     manifestRaw: str
     nowEpoch: int
+    providerApprovalPublicKey: Optional[str] = None
+    providerApprovalSignature: Optional[str] = None
 
 
 @dataclass(frozen=True)
