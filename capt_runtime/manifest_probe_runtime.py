@@ -461,44 +461,8 @@ class OfflineProbeRuntime:
             with self._owned_streams_lock:
                 self._owned_streams[(grant_id, attempt_id)] = transport
             owned = True
-            deadline = time.monotonic() + timeout
-            with self.store.authority_section():
-                try:
-                    state = self.store.require_state(STREAM)
-                    phase = state["phases"][grant_id]
-                    fresh = self._now()
-                    self._guard_grant(grant_id, phase, fresh)
-                    _require(not self._storage_fenced.is_set() and not _account_fenced(state,phase["accountId"])
-                             and not phase["paused"] and fresh >= phase["lastEpoch"]
-                             and phase["attempts"][attempt_id]["state"] == "started", "R0_DISPATCH_FENCED")
-                except ManifestDenied:
-                    transport.close()
-                    self._http_event(grant_id, attempt_id, "unsent", actor=actor, command_id=command_id+"-unsent")
-                    return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
-                try:
-                    transport.begin(body, deadline=deadline)
-                except (OSError, TimeoutError):
-                    transport.close()
-                    self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-send-fault")
-                    return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
-            try:
-                proof = transport.finish()
-            except (OSError, TimeoutError):
-                transport.close()
-                self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-send-fault")
-                return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
-            self._http_event(grant_id, attempt_id, "request", actor=actor, command_id=command_id+"-request", **proof)
-            try:
-                response = transport.response()
-            except ManifestDenied:
-                transport.close()
-                self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-deadline")
-                return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
-            try:
-                return self._read_http_fixture(grant_id, attempt_id, response=response, actor=actor,
-                                               command_id=command_id, stream=True)
-            finally:
-                response.close()
+            return self._execute_started_http_request(grant_id, attempt_id, body=body, transport=transport,
+                actor=actor, command_id=command_id, timeout=timeout)
         except Exception as primary:
             if started or not isinstance(primary, ManifestDenied):
                 self._record_worker_fault(grant_id, actor, command_id, primary)
@@ -508,6 +472,51 @@ class OfflineProbeRuntime:
                 with self._owned_streams_lock:
                     self._owned_streams.pop((grant_id, attempt_id), None)
             transport.close()
+
+    def _execute_started_http_request(self, grant_id, attempt_id, *, body, transport, actor, command_id,
+                                      timeout, local_stop=None):
+        """Single-owner continuation after coordinated durable start."""
+        deadline = time.monotonic() + timeout
+        with self.store.authority_section():
+            try:
+                state = self.store.require_state(STREAM)
+                phase = state["phases"][grant_id]
+                fresh = self._now()
+                self._guard_grant(grant_id, phase, fresh)
+                _require(not self._storage_fenced.is_set() and (local_stop is None or not local_stop.is_set())
+                         and not _account_fenced(state,phase["accountId"])
+                         and not phase["paused"] and fresh >= phase["lastEpoch"]
+                         and phase["attempts"][attempt_id]["state"] == "started", "R0_DISPATCH_FENCED")
+            except ManifestDenied:
+                transport.close()
+                self._http_event(grant_id, attempt_id, "unsent", actor=actor, command_id=command_id+"-unsent")
+                return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
+            try:
+                transport.begin(body, deadline=deadline)
+            except (OSError, TimeoutError):
+                transport.close()
+                self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-send-fault")
+                return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
+        try:
+            proof = transport.finish()
+        except (OSError, TimeoutError):
+            transport.close()
+            self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-send-fault")
+            return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
+        self._http_event(grant_id, attempt_id, "request", actor=actor, command_id=command_id+"-request", **proof)
+        try:
+            response = transport.response()
+        except ManifestDenied:
+            transport.close()
+            self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-deadline")
+            return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
+        try:
+            self._read_http_fixture(grant_id, attempt_id, response=response, actor=actor,
+                                    command_id=command_id, stream=True)
+            attempt = self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]
+            return attempt["receipt"] or {"attemptId": attempt_id, "status": "record_wait", "probePassed": False}
+        finally:
+            response.close()
 
     def _consume_http_sse(self, grant_id, attempt_id, *, response, actor, command_id):
         """Transfer-decoded SSE from a qualified 200 head; never a send API."""
@@ -701,6 +710,10 @@ class OfflineProbeRuntime:
         with self._owned_streams_lock:
             _require(self._owned_streams.get((grant_id, attempt_id)) is transport
                      and not transport.started, "WIRE_UNSENT_PROOF")
+        if type(transport) is OfflineHTTPRequest:
+            transport.close()
+            self._http_event(grant_id, attempt_id, "unsent", actor=actor, command_id=command_id)
+            return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
         phase = self.store.require_state(STREAM)["phases"][grant_id]
         m, plan = project(phase["manifestRaw"])
         state = phase["attempts"][attempt_id]["wire"]
@@ -714,6 +727,13 @@ class OfflineProbeRuntime:
         No partial start is resumed after failure. Holds remain conservative.
         This method is offline-only; request peers must be caller-owned pipes.
         """
+        return self._execute_burst(grant_id, requests=requests, actor=actor, command_id=command_id, https=False)
+
+    def execute_https_burst_fixture(self, grant_id, *, requests, actor, command_id):
+        """Exact 96-wide local TLS burst; never a provider-enabled grant."""
+        return self._execute_burst(grant_id, requests=requests, actor=actor, command_id=command_id, https=True)
+
+    def _execute_burst(self, grant_id, *, requests, actor, command_id, https):
         entries = tuple(requests)
         phase = self.store.require_state(STREAM)["phases"][grant_id]
         m, plan = project(phase["manifestRaw"])
@@ -721,7 +741,8 @@ class OfflineProbeRuntime:
                          if c.role != "probe")
         _require(len(entries) == len(expected) == 96 and m["max_open"] == 96, "R0_BURST_SIZE")
         _require(all(type(entry) is tuple and len(entry) == 3 for entry in entries), "R0_BURST_ENTRY")
-        _require(all(type(t) is OfflinePipe for _, _, t in entries)
+        _require(all(type(t) is OfflineHTTPRequest and t._tls and t._peer is None
+                     if https else type(t) is OfflinePipe for _, _, t in entries)
                  and len({id(t) for _, _, t in entries}) == len(entries), "WIRE_TRANSPORT_ONLY")
         owned_starts = set()
         try:
@@ -746,10 +767,16 @@ class OfflineProbeRuntime:
                         primary._r0_cleanup_errors = (*getattr(primary, "_r0_cleanup_errors", ()), type(secondary).__name__)
 
             try:
+                if https:
+                    # TLS handshakes only, with no request body before all
+                    # connections are qualified and all starts are durable.
+                    for (_, body, transport), c in zip(entries, expected):
+                        request_header(len(body))
+                        transport.qualify_tls(deadline=time.monotonic()+min(c.execution_seconds,5))
                 for (i, body, transport), c in zip(entries, expected):
                     self.start(grant_id, i, body=body, actor=actor,
                                command_id=command_id+"-"+str(c.sequence)+"-start",
-                               stream_mode="offline_pipe_sse_v2")
+                               stream_mode="offline_https_request_v2" if https else "offline_pipe_sse_v2")
                     with self._owned_streams_lock:
                         self._owned_streams[(grant_id, i)] = transport
                     owned_starts.add(i)
@@ -765,7 +792,8 @@ class OfflineProbeRuntime:
                 i, body, transport = entry
                 try:
                     release.wait()
-                    return self._execute_started_stream(
+                    continuation = self._execute_started_http_request if https else self._execute_started_stream
+                    return continuation(
                         grant_id, i, body=body, transport=transport, actor=actor,
                         command_id=command_id+"-"+str(call.sequence), timeout=call.execution_seconds,
                         local_stop=stopped)
