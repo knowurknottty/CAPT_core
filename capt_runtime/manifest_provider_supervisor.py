@@ -22,7 +22,7 @@ BURST_ID="r0-burst"
 
 
 class ProviderPhaseSupervisor:
-    def __init__(self,runtime,*,grant_id,actor_id,governance_actor_id,compiled_plan):
+    def __init__(self,runtime,*,grant_id,actor_id,governance_actor_id,compiled_plan,collect_success_records=False):
         _require(type(runtime) is ProviderProbeRuntime,"R0_PROVIDER_RUNTIME_REQUIRED")
         self.runtime=runtime
         self.grant_id=_string(grant_id)
@@ -50,6 +50,9 @@ class ProviderPhaseSupervisor:
         self._sweeper=None
         self._worker_fault=None
         self._last_lookup_attempt={}
+        _require(type(collect_success_records) is bool,"R0_SUCCESS_LOOKUP_MODE")
+        self._collect_success_records=collect_success_records
+        self._success_preconnect_attempts={}
 
     def _phase(self):
         return self.runtime.store.require_state(STREAM)["phases"][self.grant_id]
@@ -139,7 +142,7 @@ class ProviderPhaseSupervisor:
         return self.runtime.pause(self.grant_id,actor=self.governance,command_id="provider-pause-"+uuid.uuid4().hex)
 
     def sweep_once(self):
-        """Bounded reconciliation pass over actual error waits only."""
+        """Bounded error reconciliation and optional successful-record evidence."""
         with self._sweep_lock:
             command="provider-sweep-"+uuid.uuid4().hex
             self.runtime.reconcile_phase_ends(actor=self.governance,command_id=command+"-phase")
@@ -155,10 +158,19 @@ class ProviderPhaseSupervisor:
             monotonic=time.monotonic()
             for i,a in p["attempts"].items():
                 h=a.get("http",{}); w=h.get("wait")
-                if not (a["state"]=="record_wait" and h.get("providerTransport") and w
-                        and w["generation_id"] and now<w["cutoff_epoch"]):
-                    continue
+                if not h.get("providerTransport"):continue
                 entries=h["lookupAttempts"]
+                from .aggregates.offline_probe import _successful_lookup_id
+                success=bool(self._collect_success_records and _successful_lookup_id(a) and not entries)
+                if success:
+                    # At most three connection attempts per supervisor before
+                    # any durable GET start. Once a start is observed, never
+                    # issue another successful-record GET for this call.
+                    if self._success_preconnect_attempts.get(i,0)>=3:continue
+                    if monotonic<self._last_lookup_attempt.get(i,-float("inf"))+5:continue
+                    self._success_preconnect_attempts[i]=self._success_preconnect_attempts.get(i,0)+1
+                elif not (a["state"]=="record_wait" and w and w["generation_id"] and now<w["cutoff_epoch"]):
+                    continue
                 if (monotonic>=self._last_lookup_attempt.get(i,-float("inf"))+5
                     and len(entries)<256 and (not entries or
                     (entries[-1]["outcome"] is not None and now>=entries[-1]["epoch"]+5))):
