@@ -76,6 +76,8 @@ def _history(phase):
         state = a["state"]
         if n and state == "passed" and n.outcome != "passed":
             state = "record_wait" if n.outcome == "pending" else "failed"
+        if a.get("http",{}).get("nativeRecordUnavailable") and state=="passed":
+            state="failed"
         result[i] = ProbeAttempt(state, a["reportedTokens"],
                                  w.cost_units if w and w.cost_settleable else a["reportedCostUnits"],
                                  bool(w and w.cost_settleable))
@@ -111,6 +113,9 @@ def phase_liability(phase) -> Liability:
             tokens = max(tokens, a["wire"]["observedTokens"] or 0)
             cost = max(cost, a["wire"]["observedCostUnits"] or 0)
         n = _native_wait(a)
+        if a.get("http",{}).get("nativeRecordUnavailable"):
+            tokens=max(tokens,c.token_limit)
+            cost=max(cost,c.max_cost_units)
         if n:
             # Pending or missing record leaves the full hold. Complete
             # observations can never shrink below prior observed maxima.
@@ -417,6 +422,12 @@ def reduce_event(current, event):
                 generation=receipt.get("generationId")
                 if type(generation) is str and http.GENERATION_ID.fullmatch(generation):
                     attempt["http"]["nativeRecordWait"]=asdict(native_wait.start_wait(generation,ended_epoch=now))
+                else:
+                    # A valid stream without a usable record ID cannot
+                    # qualify or release its full prospective liability.
+                    attempt["http"]["nativeRecordUnavailable"]=True
+                    if c.role=="probe":
+                        _stop_phase(p,plan,"native_record_missing_id","not_sent_gate_failed")
                 receipt["probePassed"]=False
             _require(i not in p["dispositions"], "R0_DUPLICATE_DISPOSITION")
             p["dispositions"][i] = ending

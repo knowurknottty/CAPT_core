@@ -42,6 +42,25 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
         return {grant_stream:self.store.aggregate_version(grant_stream),
                 approval_stream:self.store.aggregate_version(approval_stream)}
 
+    def _guard_lookup(self,grant_id,phase,attempt_id,now,*,in_flight=False):
+        a=phase["attempts"][attempt_id]
+        if not a.get("http",{}).get("nativeRecordWait"):
+            return self._guard_grant(grant_id,phase,now)
+        from .manifest_provider_authority import verify_native_lookup_authority
+        from .manifest_probe_runtime import provider_replay_verifier
+        grant_stream=CapabilityAggregate.stream_id(grant_id)
+        grant=self.store.require_state(grant_stream)
+        approval_stream=HumanApprovalAggregate.stream_id(grant["approvalRequestId"])
+        approval=self.store.require_state(approval_stream)
+        m,_=project(phase["manifestRaw"])
+        _require(provider_replay_verifier(phase,m).key_digest==self._verifier.key_digest,
+                 "R0_PROVIDER_PUBLIC_KEY")
+        verify_native_lookup_authority(phase=phase,attempt_id=attempt_id,grant=grant,
+            approval=approval,trusted_verifier=self._verifier,running_commit=self.running_commit,
+            now_epoch=now,in_flight=in_flight)
+        return {grant_stream:self.store.aggregate_version(grant_stream),
+                approval_stream:self.store.aggregate_version(approval_stream)}
+
     def open_account(self,*,account_id,token_limit,cost_limit,actor,command_id):
         return self._apply("offline_probe_open_account",actor,command_id,{
             "eventType":"OfflineProbeAccountOpened","accountId":account_id,
@@ -266,9 +285,10 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
     def execute_provider_lookup(self,grant_id,attempt_id,*,actor,command_id):
         """Exact read-only GET for a ledger-owned generation, never caller-selected.
 
-        A paused phase can reconcile an existing hold. An expired/revoked
-        provider grant cannot initiate new network traffic in this lane; retain
-        unresolved liabilities for a separately authorized reconciliation.
+        A paused phase can reconcile an existing hold. A signed native record
+        policy narrowly permits owned successful-record GETs until their own
+        cutoff, including after expiry. Revoked grants remain fenced. Legacy
+        grants retain their original time fence.
         No retry or fallback within this method.
         """
         _require(actor[0]=="governance_kernel","HTTP_LOOKUP_AUTHORITY")
@@ -280,14 +300,15 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
             w=h.get("wait")
             now=self._now()
             _require(not self._storage_fenced.is_set(),"R0_STORAGE_FENCED")
-            self._guard_grant(grant_id,p,now)
+            self._guard_lookup(grant_id,p,attempt_id,now)
             from .aggregates.offline_probe import _successful_lookup_id
             success_id=_successful_lookup_id(a)
             generation=w["generation_id"] if w else success_id
             _require(h.get("providerTransport") and h.get("lookupRequired")
                      and generation and h["request"],"HTTP_LOOKUP_STATE")
             entries=h["lookupAttempts"]
-            _require(not success_id or not entries,"HTTP_LOOKUP_CADENCE")
+            _require(h.get("nativeRecordWait") is not None or not success_id or not entries,
+                     "HTTP_LOOKUP_CADENCE")
             _require(len(entries)<256 and (not entries or
                      (entries[-1]["outcome"] is not None and now>=entries[-1]["epoch"]+5)),
                      "HTTP_LOOKUP_CADENCE")
@@ -320,8 +341,9 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
                 # final verified check and the possible-send first syscall.
                 begin_ok=False
                 try:
-                    self._guard_grant(grant_id,p,self._now())
-                    self._guard_transport_credential(p,transport)
+                    fresh_phase=self.store.require_state(STREAM)["phases"][grant_id]
+                    self._guard_lookup(grant_id,fresh_phase,attempt_id,self._now(),in_flight=True)
+                    self._guard_transport_credential(fresh_phase,transport)
                     transport.begin(generation=generation,deadline=deadline)
                     begin_ok=True
                 except (ManifestDenied,OSError,TimeoutError):

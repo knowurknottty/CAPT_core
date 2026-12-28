@@ -98,7 +98,12 @@ def validate_context(current, envelope, load_state, load_version):
             # Replay can verify signature integrity against the manifest key.
             # Only the configured host verifies its independently pinned key.
             verifier = provider_replay_verifier(phase,m)
-            verify_bound_provider(grant,approval,phase,m,now,verifier,m["code_commit"])
+            if provider_lookup and phase["attempts"][event["attemptId"]].get("http",{}).get("nativeRecordWait"):
+                from .manifest_provider_authority import verify_native_lookup_authority
+                verify_native_lookup_authority(phase=phase,attempt_id=event["attemptId"],grant=grant,
+                    approval=approval,trusted_verifier=verifier,running_commit=m["code_commit"],now_epoch=now)
+            else:
+                verify_bound_provider(grant,approval,phase,m,now,verifier,m["code_commit"])
         else:
             validate_grant_snapshot(grant, phase, m, now)
             _require(approval is not None and approval["state"] == "consumed"
@@ -197,6 +202,9 @@ class OfflineProbeRuntime:
                  grant["externalCommitments"], "R0_APPROVAL_NOT_CONSUMED")
         return {stream: version, approval_stream: av}
 
+    def _guard_lookup(self, grant_id, phase, attempt_id, now, *, in_flight=False):
+        return self._guard_grant(grant_id,phase,now)
+
     def _apply(self, action, actor, command_id, event):
         kind, actor_id = actor
         require_authority(action, kind)
@@ -239,7 +247,7 @@ class OfflineProbeRuntime:
                 elif (typ=="OfflineProbeHTTPObservation" and event.get("observation")=="lookup_start"
                       and phase["attempts"][event["attemptId"]].get("http",{}).get("providerTransport")):
                     _require(not self._storage_fenced.is_set(),"R0_STORAGE_FENCED")
-                    guards=self._guard_grant(event["grantId"],phase,now)
+                    guards=self._guard_lookup(event["grantId"],phase,event["attemptId"],now)
                 elif typ == "OfflineProbeSettled":
                     stream = CapabilityAggregate.stream_id(event["grantId"])
                     v = self.store.aggregate_version(stream)
@@ -258,7 +266,12 @@ class OfflineProbeRuntime:
                 manifest, _ = project(bound_phase["manifestRaw"])
                 def precommit():
                     fresh = self._now()
-                    _require(now <= fresh < manifest["expires_at_epoch"], "R0_PRECOMMIT_TIME")
+                    _require(now <= fresh,"R0_PRECOMMIT_TIME")
+                    if (typ=="OfflineProbeHTTPObservation" and event.get("observation")=="lookup_start"
+                            and bound_phase["attempts"][event["attemptId"]].get("http",{}).get("nativeRecordWait")):
+                        self._guard_lookup(event["grantId"],bound_phase,event["attemptId"],fresh)
+                    else:
+                        _require(fresh < manifest["expires_at_epoch"],"R0_PRECOMMIT_TIME")
             # No retry of commands that already changed state. Even if an
             # idempotency record exists, the transition may not be repeated.
             nxt = reduce_event(state, event)
@@ -717,8 +730,14 @@ class OfflineProbeRuntime:
             for gid, phase in state["phases"].items():
                 for aid, a in phase["attempts"].items():
                     w = a.get("http", {}).get("wait")
+                    n=a.get("http",{}).get("nativeRecordWait")
+                    observation=None
                     if a["state"] == "record_wait" and w and self._now() >= w["cutoff_epoch"]:
-                        self._http_event(gid, aid, "expire", actor=actor,
+                        observation="expire"
+                    elif n and n["outcome"]=="pending" and self._now()>=n["ended_epoch"]+600:
+                        observation="native_expire"
+                    if observation:
+                        self._http_event(gid, aid, observation, actor=actor,
                                          command_id=command_id+"-"+str(len(done)))
                         done.append((gid, aid))
             return tuple(done)

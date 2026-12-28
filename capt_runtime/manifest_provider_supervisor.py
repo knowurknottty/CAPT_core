@@ -34,7 +34,8 @@ class ProviderPhaseSupervisor:
                  and m["code_commit"]==runtime.running_commit,"R0_IPC_BINDING")
         exact=provider_manifest_bytes(compiled_plan,approval_key_digest=m["approval_key_digest"],
             manifest_id=m["manifest_id"],code_commit=m["code_commit"],credential_identity=m["credential_identity"],
-            account_identity=m["account_identity"],expires_at_epoch=m["expires_at_epoch"],max_open=m["max_open"])
+            account_identity=m["account_identity"],expires_at_epoch=m["expires_at_epoch"],max_open=m["max_open"],
+            count_binding=m.get("native_count_binding"))
         _require(exact==p["manifestRaw"].encode(),"R0_IPC_BINDING")
         self.calls=MappingProxyType(dict(compiled_plan.calls))
         _require(BURST_ID not in self.calls and all(type(c.request_bytes) is bytes and digest(c.request_bytes)==c.request_hash
@@ -51,7 +52,7 @@ class ProviderPhaseSupervisor:
         self._worker_fault=None
         self._last_lookup_attempt={}
         _require(type(collect_success_records) is bool,"R0_SUCCESS_LOOKUP_MODE")
-        self._collect_success_records=collect_success_records
+        self._collect_success_records=collect_success_records or m.get("native_count_binding") is not None
         self._success_preconnect_attempts={}
 
     def _phase(self):
@@ -85,7 +86,9 @@ class ProviderPhaseSupervisor:
             p=self._phase()
             a=p["attempts"].get(i)
             disposition=p["dispositions"].get(i)
-            return {"status":"recorded" if disposition is not None else "pending",
+            n=a.get("http",{}).get("nativeRecordWait") if a else None
+            waiting=bool(n and n["outcome"]=="pending" and self.calls[i].role=="probe")
+            return {"status":"recorded" if disposition is not None and not waiting else "pending",
                     "receipt":a["receipt"] if a else None,"disposition":disposition}
         _require(op in {"run_probe","run_burst"},"R0_IPC_OP")
         if op=="run_probe":
@@ -150,10 +153,12 @@ class ProviderPhaseSupervisor:
             if self._stopping.is_set() or self.runtime._storage_fenced.is_set():
                 return ()
             p=self._phase(); now=self.runtime._now()
-            try:
-                self.runtime._guard_grant(self.grant_id,p,now)
-            except ManifestDenied:
-                return ()
+            m,_=project(p["manifestRaw"])
+            if m.get("native_count_binding") is None:
+                try:
+                    self.runtime._guard_grant(self.grant_id,p,now)
+                except ManifestDenied:
+                    return ()
             due=[]
             monotonic=time.monotonic()
             for i,a in p["attempts"].items():
@@ -161,6 +166,15 @@ class ProviderPhaseSupervisor:
                 if not h.get("providerTransport"):continue
                 entries=h["lookupAttempts"]
                 from .aggregates.offline_probe import _successful_lookup_id
+                n=h.get("nativeRecordWait")
+                if n is not None:
+                    if not (n["outcome"]=="pending" and not n["in_flight"]
+                            and now<n["ended_epoch"]+600):continue
+                    if monotonic<self._last_lookup_attempt.get(i,-float("inf"))+5:continue
+                    if n["last_start_epoch"] is not None and now<n["last_start_epoch"]+5:continue
+                    due.append(i)
+                    self._last_lookup_attempt[i]=monotonic
+                    continue
                 success=bool(self._collect_success_records and _successful_lookup_id(a) and not entries)
                 if success:
                     # At most three connection attempts per supervisor before
