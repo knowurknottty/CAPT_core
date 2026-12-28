@@ -344,3 +344,36 @@ def test_exact_bounded_reissue_after_unstarted_release():
         assert s["closed"]["logicalDispositions"]=={"c1":"reissue_exhausted","c2":"not_sent_row_stopped","c3":"indeterminate"}
         assert s["attempts"]["c1-R2"]["state"]=="never_dispatched_proven"
         assert full_replay(store).aggregates[sid]==s
+
+def test_expiry_after_durable_start_before_first_pipe_write():
+    from test_manifest_probe_stream import Peer
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts)
+        gid=g["grantId"];sid=stream_id(gid)
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve-c1")
+        # Inject time passage at the actual durable start boundary; no grant
+        # or transport behavior is replaced by a test double.
+        apply=rt._apply
+        def advance_after_commit(event,actor,command_id):
+            result=apply(event,actor,command_id)
+            if event["eventType"]=="ManifestPhaseStarted":
+                assert store.require_state(sid)["attempts"]["c1"]["state"]=="started"
+                clock[0]=EXPIRES
+            return result
+        rt._apply=advance_after_commit
+        peer=Peer([])
+        try:
+            receipt=rt.execute_offline_fixture(gid,"c1",transport=peer.transport,
+                                               actor=ACTOR,command_id="expired-prewrite")
+            assert receipt["ending"]=="indeterminate" and receipt["reason"]=="dispatch_fenced"
+        finally:
+            peer.close()
+        assert not peer.received
+        s=store.require_state(sid)
+        assert s["attempts"]["c1"]["state"]=="indeterminate"
+        assert s["liability"]=={"tokens":10,"cost_units":100}
+        assert full_replay(store).aggregates[sid]==s
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied):
+            rt.reserve(gid,"c1-R1",actor=ACTOR,command_id="expired-reissue")
+        assert store.head_sequence()==head

@@ -5,7 +5,7 @@ from . import commands
 from .aggregates import CapabilityAggregate, HumanApprovalAggregate
 from .aggregates.manifest_phase import EVENTS,KIND_STREAM,stream_id,source_bytes,decode,reduce_event,fixture_body,project
 from .authority import require_authority
-from .manifest_execution_contract import _require,digest,_integer
+from .manifest_execution_contract import ManifestDenied,_require,digest,_integer
 from .manifest_external_approval import ApprovalVerifier
 from .manifest_phase_authority import verify_authority
 from .manifest_probe_authority import utc_timestamp
