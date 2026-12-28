@@ -111,17 +111,9 @@ def compare_phase(record,phase):
             "streamRecordComparisons":evidence.get("comparisons"),"qualification":"not_evaluated"}
 
 
-def qualify_success_record(record, plan, *, status, raw, generation_id,
-                           stream_usage, stream_cost):
-    """Evaluate J13's native-count/price rule without changing a call ending.
-
-    Inputs must originate from a verified count-file load, pinned plan and
-    authenticated wire observation. The result is a deterministic policy
-    projection, not permission to dispatch or release a reservation.
-    """
-    from .provider_http_evidence import parse_record, _json_body, RECORD_BODY_LIMIT
+def validate_record_inputs(record, plan, stream_usage, stream_cost):
+    """Validate trusted inputs separately from untrusted provider response."""
     from .offline_probe_sse import SAFE_INT
-
     _require(type(record) is CountRecord and type(plan) is ProbePlan,
              "J13_COUNT_PHASE")
     call = plan.calls.get(record.invocation_id)
@@ -135,6 +127,23 @@ def qualify_success_record(record, plan, *, status, raw, generation_id,
     sp = optional_count(stream_usage.get("prompt"))
     sc = optional_count(stream_usage.get("completion"))
     su = optional_count(stream_cost)
+    return call, local, sp, sc, su
+
+
+def qualify_success_record(record, plan, *, status, raw, generation_id,
+                           stream_usage, stream_cost):
+    """Evaluate J13's native-count/price rule without changing a call ending.
+
+    Inputs must originate from a verified count-file load, pinned plan and
+    authenticated wire observation. The result is a deterministic policy
+    projection, not permission to dispatch or release a reservation.
+    """
+    from .provider_http_evidence import parse_record, _json_body, RECORD_BODY_LIMIT
+    from .offline_probe_sse import SAFE_INT
+
+    call, local, sp, sc, su = validate_record_inputs(record, plan, stream_usage, stream_cost)
+    def optional_count(value):
+        return None if value is None else _integer(value, 0, SAFE_INT)
     parsed = parse_record(status, raw, generation_id, policy_v2=True)
     data = _json_body(raw, RECORD_BODY_LIMIT)["data"]
     np, nc, cost = parsed.native_prompt, parsed.native_completion, parsed.cost_units
