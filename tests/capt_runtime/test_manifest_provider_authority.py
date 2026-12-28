@@ -91,7 +91,7 @@ def test_native_manifest_binds_count_file_and_refuses_authority_until_runtime(se
                                        count_binding=binding, **context)
     projected, projected_plan = project(manifest.decode())
     assert projected["native_count_binding"] == binding
-    assert projected["record_policy"] == {"version":"native-v1", "cadence_seconds":5, "wait_seconds":600}
+    assert projected["record_policy"] == {"version":"native-v1", "cadence_seconds":5, "wait_seconds":600, "post_expiry_read_only":True}
     assert projected_plan.calls.keys() == plan.calls.keys()
     assert provider_commitment(manifest, context["manifest_id"])["kind"].endswith(".v2")
     args = sourceopts | {"expected_digest":digest(manifest), "count_file":body,
@@ -113,3 +113,54 @@ def test_native_manifest_binds_count_file_and_refuses_authority_until_runtime(se
     with pytest.raises(ManifestDenied, match="R0_NATIVE_RECORD_RUNTIME_NOT_QUALIFIED"):
         reduce_event(None, {"eventType":"OfflineProbePhaseAttached", "grantId":"fixture",
                            "nowEpoch":ISSUED, "manifestRaw":manifest.decode()})
+
+
+def test_native_lookup_recognizes_signed_expired_grant_only_within_owned_wait(setup):
+    from dataclasses import asdict
+    from capt_runtime.manifest_prompt_counts import build_count_binding
+    from capt_runtime.manifest_native_record_wait import start_wait, begin_lookup
+    from capt_runtime.manifest_provider_authority import verify_native_lookup_authority
+    from test_manifest_prompt_counts import fixture, raw as count_bytes
+    plan, opts, _, context=setup
+    rows, plans, policies=fixture()
+    body=count_bytes(rows)
+    binding=build_count_binding(body,expected_digest=digest(body),plans=plans,policies=policies,model_key="FIX")
+    key=Ed25519PrivateKey.generate()
+    public=key.public_key().public_bytes_raw()
+    verifier=ApprovalVerifier(trusted_public_key=public,expected_key_digest=digest(public))
+    manifest=provider_manifest_bytes(plan,approval_key_digest=digest(public),count_binding=binding,**context)
+    sigcontext=ApprovalContext("R0",context["manifest_id"],manifest,COMMIT,"fixture-grant","exec-cvw",
+                               context["account_identity"],context["credential_identity"],ISSUED,EXPIRES)
+    sig=base64.b64encode(key.sign(approval_message(sigcontext,operator_public_key=public))).decode()
+    binds=[provider_commitment(manifest,context["manifest_id"]),provider_proof_commitment(sig,"fixture-grant")]
+    grant=opts["grant"]|{"externalCommitments":binds}
+    approval=opts["approval"]|{"externalCommitments":binds}
+    call=plan.calls["fixture-1"]
+    wait=start_wait("gen-test",ended_epoch=EXPIRES-5)
+    phase={"manifestRaw":manifest.decode(),"actorId":"exec-cvw","providerApprovalSignature":sig,
+           "accountId":context["account_identity"],
+           "attempts":{"fixture-1":{"startedEpoch":EXPIRES-10,
+              "receipt":{"ending":"valid","generationId":"gen-test","nowEpoch":EXPIRES-5},
+              "http":{"providerTransport":True,"nativeRecordWait":asdict(wait),
+                      "request":{"requestDigest":call.request_hash,"accountIdentity":context["account_identity"],
+                                 "credentialIdentity":context["credential_identity"]}}}}}
+    args=dict(phase=phase,attempt_id="fixture-1",grant=grant,approval=approval,trusted_verifier=verifier,
+              running_commit=COMMIT,now_epoch=EXPIRES+1)
+    proof=verify_native_lookup_authority(**args)
+    assert proof["generationId"]=="gen-test" and proof["lookupSequence"]==1
+    assert proof["originalSignatureProof"]["verifiedEpoch"]==EXPIRES-1
+    assert proof["observedEpoch"]==EXPIRES+1
+    for changed in ({"now_epoch":EXPIRES+595},{"attempt_id":"fixture-2"},
+                    {"grant":grant|{"grantState":"revoked"}},{"running_commit":"b"*40},
+                    {"approval":approval|{"state":"approved"}}):
+        with pytest.raises(ManifestDenied):
+            verify_native_lookup_authority(**(args|changed))
+    # Recheck just before possible GET, after its durable start.
+    phase["attempts"]["fixture-1"]["http"]["nativeRecordWait"]=asdict(begin_lookup(wait,now=EXPIRES+1))
+    with pytest.raises(ManifestDenied):
+        verify_native_lookup_authority(**args)
+    assert verify_native_lookup_authority(**(args|{"in_flight":True}))["lookupSequence"]==1
+    # Neither a successful reconciliation recognition nor expiry grants new POST authority.
+    with pytest.raises(ManifestDenied):
+        verify_provider_authority(**(opts|{"raw":manifest,"grant":grant,"approval":approval,
+                                                "signature_b64":sig,"trusted_verifier":verifier,"now_epoch":EXPIRES+1}))

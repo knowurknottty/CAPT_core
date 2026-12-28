@@ -34,7 +34,8 @@ def provider_manifest_bytes(plan, *, approval_key_digest, count_binding=None, **
         project_count_binding(count_binding, plan)
         offline.update(schema=NATIVE_KIND, native_count_binding=count_binding,
                        record_policy={"version": "native-v1", "cadence_seconds": 5,
-                                      "wait_seconds": 600})
+                                      "wait_seconds": 600,
+                                      "post_expiry_read_only": True})
     return canonical_json(offline).encode("utf-8")
 
 
@@ -85,6 +86,13 @@ def verify_provider_manifest(raw, *, call_bytes, prompt_bytes, settings_bytes, m
 
 def verify_provider_authority(*, raw, grant, approval, trusted_verifier, signature_b64, running_commit,
                               expected_actor_id, now_epoch):
+    return _verify_provider_authority(raw=raw,grant=grant,approval=approval,trusted_verifier=trusted_verifier,
+        signature_b64=signature_b64,running_commit=running_commit,expected_actor_id=expected_actor_id,
+        now_epoch=now_epoch,kind=KIND)
+
+
+def _verify_provider_authority(*, raw, grant, approval, trusted_verifier, signature_b64, running_commit,
+                               expected_actor_id, now_epoch, kind):
     """Read-only check of a consumed approval plus the exact provider grant.
 
     Caller must derive grant and approval from the store and verify the
@@ -94,7 +102,7 @@ def verify_provider_authority(*, raw, grant, approval, trusted_verifier, signatu
     _require(type(trusted_verifier) is ApprovalVerifier,"R0_PROVIDER_VERIFIER")
     _require(type(raw) is bytes and 0<len(raw)<=32*1024*1024,"R0_PROVIDER_MANIFEST_KIND")
     m=json.loads(raw)
-    _require(m.get("phase")=="R0" and m.get("schema")==KIND and m.get("mode")=="provider-only"
+    _require(m.get("phase")=="R0" and m.get("schema")==kind and m.get("mode")=="provider-only"
              and m.get("provider_origin")=="https://openrouter.ai"
              and m.get("transport")=="direct-https-v1","R0_PROVIDER_MANIFEST_KIND")
     _require(m["code_commit"]==running_commit,"R0_RUNNING_COMMIT")
@@ -123,3 +131,60 @@ def verify_provider_authority(*, raw, grant, approval, trusted_verifier, signatu
                 signature_b64=signature_b64,now_epoch=now_epoch)
     _require(proof["operatorKeyDigest"]==m["approval_key_digest"],"R0_PROVIDER_APPROVAL_KEY")
     return proof
+
+
+def verify_native_lookup_authority(*, phase, attempt_id, grant, approval, trusted_verifier,
+                                   running_commit, now_epoch, in_flight=False):
+    """Recognize only a pre-existing, bounded generation-record GET.
+
+    Expiry ends generation authority. A separately signed v2 record policy
+    allows read-only reconciliation of a ledger-owned generation until that
+    attempt's own cutoff. Revocation still denies any new network traffic.
+    The caller must supply a trusted replayed phase, not driver data, and
+    recheck this predicate under the same authority fence before GET bytes.
+    This helper does not authorize an inference or a new generation ID.
+    """
+    from .aggregates.offline_probe import project, _native_wait
+    from .manifest_execution_contract import _integer
+    from .manifest_native_record_wait import CADENCE_SECONDS
+    from datetime import datetime
+    now=_integer(now_epoch,1,253402300799)
+    _require(type(in_flight) is bool,"J13_LOOKUP_MODE")
+    m,plan=project(phase["manifestRaw"])
+    _require(m.get("schema")==NATIVE_KIND and
+             m.get("record_policy")=={"version":"native-v1","cadence_seconds":5,
+                                      "wait_seconds":600,"post_expiry_read_only":True},
+             "J13_LOOKUP_POLICY")
+    _require(attempt_id in plan.calls and attempt_id in phase["attempts"],"J13_LOOKUP_ATTEMPT")
+    a=phase["attempts"][attempt_id]
+    n=_native_wait(a)
+    h=a.get("http",{})
+    request=h.get("request") or {}
+    receipt=a.get("receipt") or {}
+    _require(n is not None and n.in_flight is in_flight and n.outcome=="pending"
+             and n.last_epoch<=now<n.cutoff_epoch
+             and receipt.get("ending")=="valid" and receipt.get("generationId")==n.generation_id
+             and receipt.get("nowEpoch")==n.ended_epoch
+             and phase.get("accountId")==m["account_identity"]
+             and h.get("providerTransport") and request.get("requestDigest")==plan.calls[attempt_id].request_hash
+             and request.get("accountIdentity")==m["account_identity"]
+             and request.get("credentialIdentity")==m["credential_identity"],"J13_LOOKUP_STATE")
+    if not in_flight:
+        _require(n.last_start_epoch is None or now>=n.last_start_epoch+CADENCE_SECONDS,
+                 "J13_RECORD_LOOKUP_NOT_DUE")
+    _require(grant.get("grantState")=="granted" and grant.get("revocation") is None,
+             "R0_PROVIDER_GRANT_STATE")
+    start=int(datetime.fromisoformat(grant["validFrom"].replace("Z","+00:00")).timestamp())
+    _require(start<=now,"MEA_APPROVAL_TIME")
+    started=_integer(a.get("startedEpoch"),start,m["expires_at_epoch"]-1)
+    _require(started<=n.ended_epoch,"J13_LOOKUP_STATE")
+    # Verify the *original* grant signature at a timestamp inside its signed
+    # interval. This is signature recognition only: current GET authority
+    # comes from the separately signed record policy and per-attempt cutoff.
+    historical=min(now,m["expires_at_epoch"]-1)
+    proof=_verify_provider_authority(raw=phase["manifestRaw"].encode(),grant=grant,approval=approval,
+        trusted_verifier=trusted_verifier,signature_b64=phase["providerApprovalSignature"],
+        running_commit=running_commit,expected_actor_id=phase["actorId"],now_epoch=historical,
+        kind=NATIVE_KIND)
+    return {"generationId":n.generation_id,"lookupSequence":n.sequence if in_flight else n.sequence+1,
+            "cutoffEpoch":n.cutoff_epoch,"observedEpoch":now,"originalSignatureProof":proof}
