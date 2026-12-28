@@ -91,7 +91,8 @@
         "ManifestPhaseWireClosed",
         "ManifestPhaseRowStopped",
         "ManifestPhaseOmitted",
-        "ManifestPhaseClosed"
+        "ManifestPhaseClosed",
+        "ManifestPhaseReservationReleased"
       ]
     },
     "EventPayload": {
@@ -99,6 +100,38 @@
       "description": "Discriminated union on eventType. Ledger Finding C: no arbitrary event payload is permitted.",
       "x-discriminator": "eventType",
       "oneOf": [
+        {
+          "title": "ManifestPhaseReservationReleasedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "nowEpoch",
+            "attemptId"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "ManifestPhaseReservationReleased"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 253402300799
+            },
+            "attemptId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          }
+        },
         {
           "title": "ManifestPhaseRowStoppedPayload",
           "type": "object",

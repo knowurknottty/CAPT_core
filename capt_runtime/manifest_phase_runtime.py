@@ -12,7 +12,7 @@ from .manifest_probe_authority import utc_timestamp
 from .store import AppendRequest
 from .offline_probe_pipe import OfflinePipe,PipeDeadline
 
-ACTIVE={"ManifestPhaseAttached","ManifestPhaseReserved","ManifestPhaseStarted"}
+ACTIVE={"ManifestPhaseAttached","ManifestPhaseReserved","ManifestPhaseStarted","ManifestPhaseReservationReleased"}
 
 def encode(raw):
     _require(type(raw) is bytes,"MEA_PHASE_BYTES")
@@ -80,6 +80,8 @@ class ManifestPhaseRuntime:
                 owner=self._owners.get((e["grantId"],e["attemptId"]))
                 _require(type(owner) is OfflinePipe and (typ!="ManifestPhaseWireChunk" or owner.started),
                          "MEA_PHASE_WIRE_OWNER")
+            if typ=="ManifestPhaseReservationReleased":
+                _require((e["grantId"],e["attemptId"]) not in self._owners,"MEA_PHASE_WORKER_ACTIVE")
             if typ in {"ManifestPhaseRecovered","ManifestPhaseClosed"}:
                 _require(not any(k[0]==e["grantId"] for k in self._owners),"MEA_PHASE_WORKER_ACTIVE")
             guards={}
@@ -195,3 +197,8 @@ class ManifestPhaseRuntime:
 
     def close_phase(self,grant_id,*,actor,command_id):
         return self._apply(dict(eventType="ManifestPhaseClosed",grantId=grant_id),actor,command_id)
+
+    def release_unstarted(self,grant_id,attempt_id,*,actor,command_id):
+        """Only a durable reserved attempt with no transport owner can release."""
+        return self._apply(dict(eventType="ManifestPhaseReservationReleased",grantId=grant_id,
+                                attemptId=attempt_id),actor,command_id)

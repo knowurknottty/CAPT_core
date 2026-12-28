@@ -17,6 +17,7 @@ EVENTS={
     "ManifestPhaseAttached":"manifest_phase_attach",
     "ManifestPhaseReserved":"manifest_phase_reserve",
     "ManifestPhaseStarted":"manifest_phase_start",
+    "ManifestPhaseReservationReleased":"manifest_phase_release_unstarted",
     "ManifestPhaseWireChunk":"manifest_phase_observe",
     "ManifestPhaseWireClosed":"manifest_phase_observe",
     "ManifestPhaseRecovered":"manifest_phase_recover",
@@ -127,6 +128,14 @@ def reduce_event(current,event):
         evaluate_admission(m,attempt_id=i,now_epoch=now,revoked=False,attempts=records,
                            omitted=frozenset(s.get("omitted",{})),stopped_rows=frozenset(s.get("stoppedRows",{})),liability=liability(m,records,wires))
         records[i]=Attempt("reserved",now)
+    elif typ=="ManifestPhaseReservationReleased":
+        i=event["attemptId"]
+        _require(not s["paused"] and now<m.expires_at_epoch,"MEA_PHASE_INACTIVE")
+        _require(i in records and records[i].state=="reserved" and i not in wires,
+                 "MEA_PHASE_UNSTARTED_REQUIRED")
+        _require(m.calls[m.attempts[i]].row_id not in s.get("stoppedRows",{}),"MEA_PHASE_ROW_STOPPED")
+        proof=digest(("offline-unstarted-release-v1:"+s["grantId"]+":"+i+":"+str(now)).encode())
+        records[i]=Attempt("never_dispatched_proven",records[i].reserved_at_epoch,now,proof,0,0)
     elif typ=="ManifestPhaseStarted":
         _require(not s["paused"] and now<m.expires_at_epoch,"MEA_PHASE_INACTIVE")
         i=event["attemptId"]

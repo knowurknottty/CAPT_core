@@ -308,3 +308,31 @@ def test_indeterminate_row_stop_releases_only_never_started_sibling():
         s=store.require_state(stream_id(gid));assert s["closed"]["ending"]=="halted"
         assert s["closed"]["logicalDispositions"]=={"c1":"indeterminate","c2":"never_dispatched_proven","c3":"failed"}
         assert full_replay(store).aggregates[stream_id(gid)]==s
+
+def test_exact_bounded_reissue_after_unstarted_release():
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts);gid=g["grantId"];sid=stream_id(gid)
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve-original")
+        for aid in ("c1","c1-R1","c1-R2"):
+            assert store.require_state(sid)["liability"]=={"tokens":10,"cost_units":100}
+            rt.release_unstarted(gid,aid,actor=ACTOR,command_id="release-"+aid)
+            s=store.require_state(sid)
+            assert s["attempts"][aid]["state"]=="never_dispatched_proven"
+            assert s["liability"]=={"tokens":0,"cost_units":0}
+            with pytest.raises(ManifestDenied,match="UNSTARTED_REQUIRED"):
+                rt.release_unstarted(gid,aid,actor=ACTOR,command_id="duplicate-"+aid)
+            if aid!="c1-R2":
+                nxt="c1-R1" if aid=="c1" else "c1-R2"
+                clock[0]+=1
+                rt.reserve(gid,nxt,actor=ACTOR,command_id="reserve-"+nxt)
+        with pytest.raises(ManifestDenied):rt.reserve(gid,"c1-R3",actor=ACTOR,command_id="third-reissue")
+        with pytest.raises(ManifestDenied,match="ROW_REISSUE_EXHAUSTED"):
+            rt.reserve(gid,"c2",actor=ACTOR,command_id="later-wave-exhausted")
+        rt.stop_row(gid,"r1",actor=GOV,command_id="stop-exhausted")
+        assert store.require_state(sid)["stoppedRows"]["r1"]["reason"]=="reissue_exhausted"
+        rt.reserve(gid,"c3",actor=ACTOR,command_id="reserve-next-row")
+        rt.start(gid,"c3",actor=ACTOR,command_id="start-next")
+        with pytest.raises(ManifestDenied,match="UNSTARTED_REQUIRED"):
+            rt.release_unstarted(gid,"c3",actor=ACTOR,command_id="forged-zero-after-start")
+        assert store.require_state(sid)["liability"]=={"tokens":10,"cost_units":100}
+        assert full_replay(store).aggregates[sid]==store.require_state(sid)
