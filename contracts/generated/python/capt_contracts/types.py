@@ -4,7 +4,7 @@
 # regenerate:     python3 contracts/tools/generate.py
 # drift check:    python3 contracts/tools/check_drift.py
 # schema version: 1.0.0
-# source digest:  sha256:071528517479e9cbf4233125c84b01db64d321bd10815c79407cc844bda0c39a
+# source digest:  sha256:324c58c032f59a8bf5d73e6cd88cd33714b18834c15c853f4f20194e574d49ed
 #
 # The JSON Schema source is normative (ADR-0101). Edits made here are
 # erased on the next generation and will fail the CI drift check.
@@ -2235,6 +2235,9 @@ class OfflineProbeHTTPObservationPayload(object):
     framingValid: Optional[bool] = None
     generationId: Optional[str] = None
     headerDigest: Optional[Digest] = None
+    lookupRequestDigest: Optional[Digest] = None
+    lookupSequence: Optional[int] = None
+    lookupStatus: Optional[int] = None
     observedEpoch: Optional[int] = None
     requestBytes: Optional[int] = None
     requestDigest: Optional[Digest] = None

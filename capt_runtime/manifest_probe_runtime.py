@@ -13,7 +13,7 @@ from threading import Barrier, Event, Lock
 import sys
 import base64
 import http.client
-from .offline_probe_http import OfflineHTTPResponse, OfflineHTTPRequest, request_header
+from .offline_probe_http import OfflineHTTPResponse, OfflineHTTPRequest, OfflineGenerationLookup, request_header, lookup_frame
 import time
 
 from . import offline_probe_sse as wire
@@ -144,6 +144,7 @@ class OfflineProbeRuntime:
         self.clock = clock
         self._storage_fenced = Event()
         self._owned_streams = {}
+        self._owned_lookups = {}
         self._owned_streams_lock = Lock()
 
     def _now(self):
@@ -304,6 +305,7 @@ class OfflineProbeRuntime:
                         self.recover_abandoned(gid, i, actor=actor,
                             command_id=command_id+"-recover-"+str(len(reconciled)))
                     reconciled.append((gid, i))
+            self.reconcile_http_lookup_attempts(actor=actor, command_id=command_id+"-lookup-recovery")
             self.reconcile_http_waits(actor=actor, command_id=command_id+"-http-expiry")
             self.reconcile_phase_ends(actor=actor, command_id=command_id+"-expiry")
             return tuple(reconciled)
@@ -372,6 +374,11 @@ class OfflineProbeRuntime:
                 _require(type(owner) is OfflineHTTPRequest and
                          (owner._finished and owner._proof == fields if observation == "request" else not owner.started),
                          "HTTP_REQUEST_OWNER")
+        if observation in {"lookup_start", "lookup_result"}:
+            with self._owned_streams_lock:
+                lookup = self._owned_lookups.get((grant_id, attempt_id))
+                _require(type(lookup) is OfflineGenerationLookup and
+                         (observation == "lookup_result" or not lookup.started), "HTTP_LOOKUP_OWNER")
         action = ("offline_probe_http_observe" if observation in {"head", "error", "stream_error", "request", "unsent"}
                   else "offline_probe_http_close" if observation == "abandon"
                   else "offline_probe_http_reconcile")
@@ -449,7 +456,7 @@ class OfflineProbeRuntime:
             if transport._tls:
                 transport.qualify_tls(deadline=time.monotonic()+min(timeout,5))
             self.start(grant_id, attempt_id, body=body, actor=actor, command_id=command_id+"-start",
-                       stream_mode="offline_https_request_v1" if transport._tls else "offline_http_request_v1")
+                       stream_mode="offline_https_request_v2" if transport._tls else "offline_http_request_v1")
             started = True
             with self._owned_streams_lock:
                 self._owned_streams[(grant_id, attempt_id)] = transport
@@ -543,6 +550,80 @@ class OfflineProbeRuntime:
             fault = "clock_disagreement"
         return self._settle_wire(grant_id, attempt_id, wire.decision(w,m,plan.calls[attempt_id],fault),
                                  actor, command_id+"-settle")
+
+    def execute_http_lookup_fixture(self, grant_id, attempt_id, *, transport, actor, command_id):
+        """One bounded generation GET to an independently owned local TLS peer.
+
+        Only governance can query. Generation and peer digest come from the
+        durable request/error, not caller fields. This is not a provider lookup.
+        """
+        _require(actor[0] == "governance_kernel", "HTTP_LOOKUP_AUTHORITY")
+        _require(type(transport) is OfflineGenerationLookup and transport._tls and not transport.started
+                 and not transport.closed, "HTTP_LOOKUP_STATE")
+        owned = False
+        try:
+            with self._owned_streams_lock:
+                _require((grant_id, attempt_id) not in self._owned_lookups, "HTTP_LOOKUP_OWNER")
+                self._owned_lookups[(grant_id, attempt_id)] = transport
+                owned = True
+            _require(not self._storage_fenced.is_set(), "R0_STORAGE_FENCED")
+            attempt = self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]
+            h = attempt.get("http", {})
+            waiting = h.get("wait")
+            _require(h.get("lookupRequired") and waiting and waiting["generation_id"] and h["request"],
+                     "HTTP_LOOKUP_STATE")
+            generation = waiting["generation_id"]
+            deadline = time.monotonic()+5
+            transport.qualify_tls(deadline=deadline)
+            _require(transport._tls_proof["tlsPeerDigest"] == h["request"]["tlsPeerDigest"], "HTTP_LOOKUP_IDENTITY")
+            seq = len(h["lookupAttempts"])+1
+            self._http_event(grant_id, attempt_id, "lookup_start", actor=actor, command_id=command_id+"-start",
+                             lookupSequence=seq, lookupRequestDigest=digest(lookup_frame(generation)),
+                             tlsPeerDigest=transport._tls_proof["tlsPeerDigest"])
+            status, raw, complete = None, b"", False
+            try:
+                transport.begin_lookup(generation, deadline=deadline)
+                transport.finish()
+                response = transport.response()
+                try:
+                    response.read_head(clock=self._now)
+                    raw, complete = response.read_bounded_body()
+                except (ManifestDenied, OSError, http.client.HTTPException, ValueError):
+                    pass
+                finally:
+                    if response.observed_head is not None:
+                        status = response.observed_head.status
+                    response.close()
+            except (ManifestDenied, OSError, http.client.HTTPException, ValueError):
+                pass
+            transport.close()
+            self._http_event(grant_id, attempt_id, "lookup_result", actor=actor, command_id=command_id+"-result",
+                             lookupSequence=seq, lookupStatus=status, dataBase64=base64.b64encode(raw).decode(),
+                             bodyComplete=complete)
+            return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["http"]["lookupAttempts"][-1]
+        except Exception as primary:
+            if not isinstance(primary, ManifestDenied):
+                self._storage_fenced.set()
+            raise
+        finally:
+            if owned:
+                with self._owned_streams_lock:
+                    self._owned_lookups.pop((grant_id, attempt_id), None)
+            transport.close()
+
+    def reconcile_http_lookup_attempts(self, *, actor, command_id):
+        _require(actor[0] == "governance_kernel", "R0_STARTUP_AUTHORITY")
+        with self.store.authority_section():
+            state = self.store.load_state(STREAM) or {"phases": {}}
+            done = []
+            for gid, phase in state["phases"].items():
+                for aid, a in phase["attempts"].items():
+                    entries = a.get("http", {}).get("lookupAttempts", [])
+                    if entries and entries[-1]["outcome"] is None:
+                        self._http_event(gid, aid, "lookup_abandon", actor=actor, command_id=command_id+"-"+str(len(done)),
+                                         lookupSequence=entries[-1]["sequence"])
+                        done.append((gid,aid))
+            return tuple(done)
 
     def observe_http_record_fixture(self, grant_id, attempt_id, *, status, raw, actor, command_id):
         """Governance-only synthetic record ingestion; no authenticated lookup yet."""

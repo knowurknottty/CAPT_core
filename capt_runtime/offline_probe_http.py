@@ -15,7 +15,7 @@ import ssl
 import time
 
 from .manifest_execution_contract import _require
-from .provider_http_evidence import ERROR_BODY_LIMIT, HEADER_BYTES_LIMIT, capture_head
+from .provider_http_evidence import ERROR_BODY_LIMIT, HEADER_BYTES_LIMIT, capture_head, GENERATION_ID
 from .offline_probe_sse import CHUNK_LIMIT
 
 
@@ -160,6 +160,11 @@ class OfflineHTTPResponse:
         Previously received complete fragments remain available to the caller.
         """
         _require(self.head is not None and 400 <= self.head.status <= 599, "HTTP_ERROR_STATE")
+        return self.read_bounded_body()
+
+    def read_bounded_body(self):
+        """Bounded complete/incomplete transfer-decoded response, any status."""
+        _require(self.head is not None, "HTTP_READ_STATE")
         data = bytearray()
         try:
             while len(data) <= ERROR_BODY_LIMIT:
@@ -272,8 +277,11 @@ class OfflineHTTPRequest:
         _require(not self._tls or self._tls_proof is not None, "HTTP_TLS_STATE")
         prefix = request_header(len(body))
         _require(deadline > time.monotonic(), "HTTP_DEADLINE")
-        self._frame = prefix + body
         self._body_digest, self._size = digest(body), len(body)
+        self._begin_frame(prefix+body, deadline=deadline)
+
+    def _begin_frame(self, frame, *, deadline):
+        self._frame = frame
         self._response_deadline = deadline
         self._send_deadline = min(deadline, time.monotonic()+SEND_SECONDS)
         self._sock.setblocking(False)
@@ -284,8 +292,7 @@ class OfflineHTTPRequest:
         except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
             self._offset = 0
 
-    def finish(self):
-        from .manifest_execution_contract import digest
+    def _finish_frame(self):
         _require(self.started and not self.closed and not self._finished
                  and self._frame is not None, "HTTP_REQUEST_STATE")
         remain = self._send_deadline - time.monotonic()
@@ -300,6 +307,10 @@ class OfflineHTTPRequest:
         if time.monotonic() >= self._send_deadline:
             raise HTTPDeadline()
         self._finished = True
+
+    def finish(self):
+        from .manifest_execution_contract import digest
+        self._finish_frame()
         proof = {"requestDigest": self._body_digest, "requestBytes": self._size,
                  "headerDigest": digest(request_header(self._size)), "frameDigest": digest(self._frame),
                  **(self._tls_proof or {})}
@@ -322,3 +333,30 @@ class OfflineHTTPRequest:
                 if self._peer is not None:
                     self._peer.close()
                     self._peer = None
+
+
+def lookup_frame(generation):
+    _require(type(generation) is str and GENERATION_ID.fullmatch(generation) is not None,
+             "HTTP_GENERATION_ID")
+    return (b"GET /api/v1/generation?id="+generation.encode("ascii")+b" HTTP/1.1\r\n"
+            b"Host: fixture.invalid\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n"
+            b"Connection: close\r\n\r\n")
+
+
+class OfflineGenerationLookup(OfflineHTTPRequest):
+    """One read-only local HTTPS query. No arbitrary ID/route at runtime.
+
+    The runtime chooses the ID from its persisted wait, not from a driver.
+    POST entry points require the original exact class and cannot use this.
+    """
+    def begin(self, body, *, deadline):
+        _require(False, "HTTP_LOOKUP_ONLY")
+
+    def begin_lookup(self, generation, *, deadline):
+        _require(not self.started and not self.closed and self._tls and self._tls_proof is not None
+                 and deadline > time.monotonic(), "HTTP_LOOKUP_STATE")
+        self._begin_frame(lookup_frame(generation), deadline=deadline)
+
+    def finish(self):
+        self._finish_frame()
+        self._frame = None

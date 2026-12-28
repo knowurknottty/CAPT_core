@@ -9,11 +9,11 @@ from dataclasses import asdict
 from .. import provider_http_evidence as http
 from types import MappingProxyType
 
-from ..manifest_execution_contract import Liability, _SHA, _integer, _require, _string, digest
+from ..manifest_execution_contract import ManifestDenied, Liability, _SHA, _integer, _require, _string, digest
 from ..manifest_probe_authority import manifest_bytes
 from ..manifest_route_probe import ProbeAttempt, ProbeCall, ProbePlan, probe_eligible
 from .. import offline_probe_sse as wire
-from ..offline_probe_http import request_header, REQUEST_LIMIT
+from ..offline_probe_http import request_header, REQUEST_LIMIT, lookup_frame
 
 STREAM = "offline_probe-manhattan-r0"
 KIND_STREAM = "offline_manifest_probe"
@@ -202,18 +202,20 @@ def reduce_event(current, event):
                      "R0_SEND_ORDER")
             attempt.update(state="started", startedEpoch=now)
             if event.get("streamMode") is not None:
-                _require(event["streamMode"] in {"offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1", "offline_http_sse_v1", "offline_http_request_v1", "offline_https_request_v1"}, "WIRE_MODE")
+                _require(event["streamMode"] in {"offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1", "offline_http_sse_v1", "offline_http_request_v1", "offline_https_request_v1", "offline_https_request_v2"}, "WIRE_MODE")
                 if event["streamMode"] == "offline_http_error_v1":
                     attempt["http"] = {"head": None, "wait": None}
-                elif event["streamMode"] in {"offline_http_sse_v1", "offline_http_request_v1", "offline_https_request_v1"}:
+                elif event["streamMode"] in {"offline_http_sse_v1", "offline_http_request_v1", "offline_https_request_v1", "offline_https_request_v2"}:
                     attempt["http"] = {"head": None, "wait": None, "stream": True,
                                        "framingValid": False, "streamErrorEpoch": None}
                     attempt["wire"] = wire.initial(c.token_limit, normalize_cost=True)
                     attempt["wire"]["errorEvent"] = None
-                    if event["streamMode"] in {"offline_http_request_v1", "offline_https_request_v1"}:
+                    if event["streamMode"] in {"offline_http_request_v1", "offline_https_request_v1", "offline_https_request_v2"}:
                         attempt["http"].update(requestRequired=True, request=None)
-                        if event["streamMode"] == "offline_https_request_v1":
+                        if event["streamMode"] in {"offline_https_request_v1", "offline_https_request_v2"}:
                             attempt["http"]["tlsRequired"] = True
+                        if event["streamMode"] == "offline_https_request_v2":
+                            attempt["http"].update(lookupRequired=True, lookupAttempts=[])
                 else:
                     attempt["wire"] = wire.initial(c.token_limit, normalize_cost=event["streamMode"] == "offline_pipe_sse_v2")
         elif typ == "OfflineProbeHTTPObservation":
@@ -383,12 +385,30 @@ def _http_observation(state, p, plan, c, attempt, event, now):
         fields["unsent"] = set()
         if h.get("tlsRequired"):
             fields["request"] |= {"tlsPeerDigest", "tlsVersion", "tlsHost"}
+    if h.get("lookupRequired"):
+        del fields["record"]
+        fields["lookup_start"] = {"lookupSequence", "lookupRequestDigest", "tlsPeerDigest"}
+        fields["lookup_result"] = {"lookupSequence", "lookupStatus", "dataBase64", "bodyComplete"}
+        fields["lookup_abandon"] = {"lookupSequence"}
     if h.get("stream"):
         fields["head"] = fields["head"] | {"framingValid"}
         fields["stream_error"] = set()
     _require(kind in fields and set(event) == fields[kind] |
              {"eventType", "grantId", "attemptId", "nowEpoch", "observation"}, "HTTP_EVENT_FIELDS")
     w = _http_wait(attempt)
+    if kind == "lookup_start":
+        _require(w is not None and w.generation_id is not None and h["request"] is not None,
+                 "HTTP_LOOKUP_STATE")
+        entries = h["lookupAttempts"]
+        _require(len(entries) < 256 and event["lookupSequence"] == len(entries)+1
+                 and (not entries or (entries[-1]["outcome"] is not None and now >= entries[-1]["epoch"]+5)),
+                 "HTTP_LOOKUP_CADENCE")
+        _require(event["lookupRequestDigest"] == digest(lookup_frame(w.generation_id))
+                 and event["tlsPeerDigest"] == h["request"]["tlsPeerDigest"], "HTTP_LOOKUP_IDENTITY")
+        entries.append({"sequence": event["lookupSequence"], "epoch": now,
+                        "requestDigest": event["lookupRequestDigest"], "peerDigest": event["tlsPeerDigest"],
+                        "outcome": None})
+        return
     if kind == "request":
         _require(attempt["state"] == "started" and h["request"] is None and h["head"] is None
                  and w is None, "HTTP_REQUEST_STATE")
@@ -486,7 +506,31 @@ def _http_observation(state, p, plan, c, attempt, event, now):
             return
     else:
         _require(w is not None, "HTTP_WAIT_MISSING")
-        if kind == "record":
+        if kind in {"lookup_result", "lookup_abandon"}:
+            entries = h["lookupAttempts"]
+            _require(bool(entries) and entries[-1]["sequence"] == event["lookupSequence"]
+                     and entries[-1]["outcome"] is None, "HTTP_LOOKUP_STATE")
+            entry = entries[-1]
+            if kind == "lookup_abandon":
+                entry.update(outcome="abandoned", resultEpoch=now)
+                w = http.expire_wait(w, now=now)
+            else:
+                status = event["lookupStatus"]
+                if status is not None:
+                    _integer(status, 200, 599)
+                _require(type(event["bodyComplete"]) is bool and (status is not None or not event["bodyComplete"]), "HTTP_LOOKUP_STATE")
+                raw = _http_bytes(event["dataBase64"])
+                entry.update(status=status, bodyComplete=event["bodyComplete"], responseDigest=digest(raw),
+                             resultEpoch=now, outcome="unqualified")
+                if status == 200 and event["bodyComplete"]:
+                    try:
+                        w = http.observe_record(w, status, raw, now=now, policy_v2=True)
+                        entry["outcome"] = "record"
+                    except ManifestDenied:
+                        w = http.expire_wait(w, now=now)
+                else:
+                    w = http.expire_wait(w, now=now)
+        elif kind == "record":
             w = http.observe_record(w, event["status"], _http_bytes(event["dataBase64"]), now=now, policy_v2=bool(h.get("stream")))
         else:
             _require(w.waiting_for_record and now >= w.cutoff_epoch, "HTTP_WAIT_NOT_DUE")
