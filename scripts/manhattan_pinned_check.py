@@ -3,6 +3,8 @@
 Invoke from the repository root as: python scripts/manhattan_pinned_check.py
 -- <command> [args...]. Redirect stdout AND stderr into a fresh log. Commands
 are executed without a shell. Do not pass credentials or private inputs.
+Before/after Git identity snapshots cannot detect writes to ignored files
+or tracked files modified and restored between snapshots.
 """
 import datetime
 import json

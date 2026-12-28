@@ -346,9 +346,11 @@ def test_exact_bounded_reissue_after_unstarted_release():
         assert full_replay(store).aggregates[sid]==s
 
 @pytest.mark.parametrize("denial",["expiry","revocation","pause"])
-def test_denial_after_durable_start_before_first_pipe_write(denial):
+def test_denial_after_durable_start_before_first_pipe_write(denial,tmp_path):
     from test_manifest_probe_stream import Peer
-    with closing(EventStore(":memory:")) as store:
+    path=str(tmp_path/"prewrite.sqlite")
+    state_key=os.urandom(32)
+    with closing(EventStore(path,explicit_state_key=state_key)) as store:
         svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts)
         gid=g["grantId"];sid=stream_id(gid)
         rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve-c1")
@@ -387,3 +389,9 @@ def test_denial_after_durable_start_before_first_pipe_write(denial):
         with pytest.raises(ManifestDenied):
             rt.reserve(gid,"c1-R1",actor=ACTOR,command_id="denied-reissue")
         assert store.head_sequence()==head
+    # Reopen the on-disk ledger with the same scratch state key. This is
+    # persistence across a clean close/reopen, not crash or multi-UID proof.
+    with closing(EventStore(path,explicit_state_key=state_key)) as reopened:
+        assert reopened.head_sequence()==head
+        assert reopened.require_state(sid)==s
+        assert full_replay(reopened).aggregates[sid]==s
