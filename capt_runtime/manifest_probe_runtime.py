@@ -98,7 +98,7 @@ def validate_context(current, envelope, load_state, load_version):
             # Replay can verify signature integrity against the manifest key.
             # Only the configured host verifies its independently pinned key.
             verifier = provider_replay_verifier(phase,m)
-            if provider_lookup and phase["attempts"][event["attemptId"]].get("http",{}).get("nativeRecordWait"):
+            if provider_lookup and m.get("native_count_binding") is not None:
                 from .manifest_provider_authority import verify_native_lookup_authority
                 verify_native_lookup_authority(phase=phase,attempt_id=event["attemptId"],grant=grant,
                     approval=approval,trusted_verifier=verifier,running_commit=m["code_commit"],now_epoch=now)
@@ -268,7 +268,7 @@ class OfflineProbeRuntime:
                     fresh = self._now()
                     _require(now <= fresh,"R0_PRECOMMIT_TIME")
                     if (typ=="OfflineProbeHTTPObservation" and event.get("observation")=="lookup_start"
-                            and bound_phase["attempts"][event["attemptId"]].get("http",{}).get("nativeRecordWait")):
+                            and manifest.get("native_count_binding") is not None):
                         self._guard_lookup(event["grantId"],bound_phase,event["attemptId"],fresh)
                     else:
                         _require(fresh < manifest["expires_at_epoch"],"R0_PRECOMMIT_TIME")

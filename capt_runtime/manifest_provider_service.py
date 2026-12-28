@@ -197,7 +197,7 @@ def reconcile_expired(supervisor, stopping):
     while not stopping.is_set():
         phase=supervisor._phase()
         if not any(a.get("http",{}).get("nativeRecordWait",{}).get("outcome")=="pending"
-                   for a in phase["attempts"].values()):
+                   or a["state"]=="record_wait" for a in phase["attempts"].values()):
             return
         supervisor.sweep_once()
         stopping.wait(1)

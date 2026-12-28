@@ -147,7 +147,7 @@ def verify_native_lookup_authority(*, phase, attempt_id, grant, approval, truste
     recheck this predicate under the same authority fence before GET bytes.
     This helper does not authorize an inference or a new generation ID.
     """
-    from .aggregates.offline_probe import project, _native_wait
+    from .aggregates.offline_probe import project, _native_wait, _http_wait
     from .manifest_execution_contract import _integer
     from .manifest_native_record_wait import CADENCE_SECONDS
     from datetime import datetime
@@ -164,23 +164,39 @@ def verify_native_lookup_authority(*, phase, attempt_id, grant, approval, truste
     h=a.get("http",{})
     request=h.get("request") or {}
     receipt=a.get("receipt") or {}
-    _require(n is not None and n.in_flight is in_flight and n.outcome=="pending"
-             and n.last_epoch<=now<n.cutoff_epoch
-             and receipt.get("ending")=="valid" and receipt.get("generationId")==n.generation_id
-             and receipt.get("nowEpoch")==n.ended_epoch
-             and phase.get("accountId")==m["account_identity"]
+    _require(phase.get("accountId")==m["account_identity"]
              and h.get("providerTransport") and request.get("requestDigest")==plan.calls[attempt_id].request_hash
              and request.get("accountIdentity")==m["account_identity"]
              and request.get("credentialIdentity")==m["credential_identity"],"J13_LOOKUP_STATE")
-    if not in_flight:
-        _require(n.last_start_epoch is None or now>=n.last_start_epoch+CADENCE_SECONDS,
-                 "J13_RECORD_LOOKUP_NOT_DUE")
+    if n is not None:
+        _require(n.in_flight is in_flight and n.outcome=="pending" and n.last_epoch<=now<n.cutoff_epoch
+                 and receipt.get("ending")=="valid" and receipt.get("generationId")==n.generation_id
+                 and receipt.get("nowEpoch")==n.ended_epoch,"J13_LOOKUP_STATE")
+        if not in_flight:
+            _require(n.last_start_epoch is None or now>=n.last_start_epoch+CADENCE_SECONDS,
+                     "J13_RECORD_LOOKUP_NOT_DUE")
+        generation,cutoff,ended,sequence=n.generation_id,n.cutoff_epoch,n.ended_epoch,n.sequence
+    else:
+        # C7 is a separate proof rule: no full native prompt/count
+        # requirement for positive proof of zero output and zero cost.
+        from .provider_http_evidence import GENERATION_ID
+        w=_http_wait(a)
+        entries=h.get("lookupAttempts",[])
+        _require(w is not None and w.waiting_for_record and a["state"]=="record_wait"
+                 and type(w.generation_id) is str and GENERATION_ID.fullmatch(w.generation_id)
+                 and w.last_epoch<=now<w.cutoff_epoch
+                 and bool(entries and entries[-1]["outcome"] is None) is in_flight,
+                 "J13_LOOKUP_STATE")
+        if not in_flight:
+            _require(not entries or now>=entries[-1]["epoch"]+CADENCE_SECONDS,
+                     "J13_RECORD_LOOKUP_NOT_DUE")
+        generation,cutoff,ended,sequence=w.generation_id,w.cutoff_epoch,w.error_epoch,len(entries)
     _require(grant.get("grantState")=="granted" and grant.get("revocation") is None,
              "R0_PROVIDER_GRANT_STATE")
     start=int(datetime.fromisoformat(grant["validFrom"].replace("Z","+00:00")).timestamp())
     _require(start<=now,"MEA_APPROVAL_TIME")
     started=_integer(a.get("startedEpoch"),start,m["expires_at_epoch"]-1)
-    _require(started<=n.ended_epoch,"J13_LOOKUP_STATE")
+    _require(started<=ended,"J13_LOOKUP_STATE")
     # Verify the *original* grant signature at a timestamp inside its signed
     # interval. This is signature recognition only: current GET authority
     # comes from the separately signed record policy and per-attempt cutoff.
@@ -189,5 +205,5 @@ def verify_native_lookup_authority(*, phase, attempt_id, grant, approval, truste
         trusted_verifier=trusted_verifier,signature_b64=phase["providerApprovalSignature"],
         running_commit=running_commit,expected_actor_id=phase["actorId"],now_epoch=historical,
         kind=NATIVE_KIND)
-    return {"generationId":n.generation_id,"lookupSequence":n.sequence if in_flight else n.sequence+1,
-            "cutoffEpoch":n.cutoff_epoch,"observedEpoch":now,"originalSignatureProof":proof}
+    return {"generationId":generation,"lookupSequence":sequence if in_flight else sequence+1,
+            "cutoffEpoch":cutoff,"observedEpoch":now,"originalSignatureProof":proof}

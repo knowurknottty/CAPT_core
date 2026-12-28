@@ -201,7 +201,7 @@ def test_provider_preflight_denials_without_dns(tmp_path,monkeypatch):
         assert store.require_state(STREAM)["phases"][g]["attempts"][c]["state"]=="reserved"
 
 
-@pytest.mark.parametrize("variant",["valid","success-record","success-record-sweep","success-record-unavailable","success-record-mismatch","success-record-wrong-id","pause","rotate-before-send","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp","lookup-sweep","lookup-auto","reopen","reopen-credit","connect-retry","connect-fail","dns-retry","retry-pause","native-pass","native-expired","native-partial","native-cutoff","native-sweep"])
+@pytest.mark.parametrize("variant",["valid","success-record","success-record-sweep","success-record-unavailable","success-record-mismatch","success-record-wrong-id","pause","rotate-before-send","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp","lookup-sweep","lookup-auto","reopen","reopen-credit","connect-retry","connect-fail","dns-retry","retry-pause","native-pass","native-expired","native-partial","native-cutoff","native-sweep","native-error-expired"])
 def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monkeypatch,variant):
     """Actual credential, request writer, TLS, SSE and ledger; no TCP qualification.
 
@@ -222,7 +222,7 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
         body=plan.calls[c].request_bytes
         client,server,der=contexts(tmp_path,hostname="openrouter.ai")
         server.num_tickets=0
-        lookup_mode=variant.startswith("lookup")
+        lookup_mode=variant.startswith("lookup") or variant=="native-error-expired"
         pause=variant in {"pause","rotate-before-send"}
         next_cert=tmp_path/"next-cert"; next_cert.mkdir()
         cc2,sc2,der2=contexts(next_cert,hostname="openrouter.ai")
@@ -245,7 +245,7 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
                 "native_tokens_prompt":71,"native_tokens_completion":29,"native_tokens_reasoning":3,
                 "tokens_prompt":700 if variant.endswith("mismatch") else 70,"tokens_completion":30,
                 "total_cost":0.00000001001}}).encode()
-        if variant.startswith("native-"):
+        if variant.startswith("native-") and not lookup_mode:
             record=json.dumps({"data":{"id":"gen-fixture-001","model":plan.model,"provider_name":"Fixture",
                        "native_tokens_prompt":71,"native_tokens_completion":29 if variant!="native-partial" else None,
                        "native_tokens_reasoning":3,"tokens_prompt":700,"tokens_completion":900,
@@ -276,9 +276,15 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
                         assert headers[b"Host"]==b"openrouter.ai"
                         received.append(rd.read(int(headers.get(b"Content-Length",b"0"))))
                         assert (b"Content-Length" not in headers)==is_lookup
-                        if variant=="native-expired" and not is_lookup:
+                        if variant in {"native-expired","native-error-expired"} and not is_lookup:
                             rt.clock=lambda:EXPIRES-1
-                        sock.sendall(record_response if is_lookup else response)
+                        outgoing=record_response if is_lookup else response
+                        if variant=="native-partial" and is_lookup and len(received)==3:
+                            complete=json.loads(record)
+                            complete["data"]["native_tokens_completion"]=29
+                            complete=json.dumps(complete).encode()
+                            outgoing=b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"+f"Content-Length: {len(complete)}\r\n\r\n".encode()+complete
+                        sock.sendall(outgoing)
                 except (BrokenPipeError,ConnectionResetError) as exc:
                     if not pause or first is not None: errors.append(exc)
                 except BaseException as exc:
@@ -378,6 +384,8 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
             else:
                 if variant=="lookup-late":
                     rt.clock=lambda:ISSUED+600
+                if variant=="native-error-expired":
+                    rt.clock=lambda:EXPIRES
                 if variant in {"lookup-sweep","lookup-auto"}:
                     from capt_runtime.manifest_provider_supervisor import ProviderPhaseSupervisor
                     supervisor=ProviderPhaseSupervisor(rt,grant_id=g,actor_id=actor[1],
@@ -406,7 +414,7 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
                 a=state["phases"][g]["attempts"][c]
                 assert a["receipt"]["ending"]==("indeterminate" if variant=="lookup-late" else "reissue_exhausted")
                 head=store.head_sequence()
-                with pytest.raises(ManifestDenied,match="HTTP_LOOKUP_CADENCE"):
+                with pytest.raises(ManifestDenied,match="J13_LOOKUP_STATE" if variant=="native-error-expired" else "HTTP_LOOKUP_CADENCE"):
                     rt.execute_provider_lookup(g,c,actor=gov,command_id="duplicate")
                 assert store.head_sequence()==head and len(threads)==2
         elif variant.startswith("native-"):
@@ -450,6 +458,15 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
                 else:
                     with pytest.raises(ManifestDenied):
                         rt.reserve(g,"fixture-2",actor=actor,command_id="still-denied")
+                if variant=="native-partial":
+                    with pytest.raises(ManifestDenied):
+                        rt.execute_provider_lookup(g,c,actor=gov,command_id="too-fast")
+                    rt.clock=lambda:ISSUED+5
+                    rt.execute_provider_lookup(g,c,actor=gov,command_id="complete-record")
+                    for thread in threads:thread.join(6)
+                    assert not errors and received==[body,b"",b""]
+                    assert store.require_state(STREAM)["phases"][g]["attempts"][c]["receipt"]["probePassed"]
+                    rt.reserve(g,"fixture-2",actor=actor,command_id="gate-after-retry")
             assert full_replay(store).aggregates[STREAM]==store.require_state(STREAM)
             return
         elif variant.startswith("success-record"):

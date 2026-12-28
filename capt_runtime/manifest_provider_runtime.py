@@ -44,7 +44,8 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
 
     def _guard_lookup(self,grant_id,phase,attempt_id,now,*,in_flight=False):
         a=phase["attempts"][attempt_id]
-        if not a.get("http",{}).get("nativeRecordWait"):
+        m,_=project(phase["manifestRaw"])
+        if m.get("native_count_binding") is None:
             return self._guard_grant(grant_id,phase,now)
         from .manifest_provider_authority import verify_native_lookup_authority
         from .manifest_probe_runtime import provider_replay_verifier
@@ -52,7 +53,6 @@ class ProviderProbeRuntime(OfflineProbeRuntime):
         grant=self.store.require_state(grant_stream)
         approval_stream=HumanApprovalAggregate.stream_id(grant["approvalRequestId"])
         approval=self.store.require_state(approval_stream)
-        m,_=project(phase["manifestRaw"])
         _require(provider_replay_verifier(phase,m).key_digest==self._verifier.key_digest,
                  "R0_PROVIDER_PUBLIC_KEY")
         verify_native_lookup_authority(phase=phase,attempt_id=attempt_id,grant=grant,
