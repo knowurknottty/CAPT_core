@@ -46,9 +46,11 @@ def wire_bounds(token_limit):
     return max(CHUNK_COUNT_LIMIT, 4 * n + 1024), max(WIRE_LIMIT, n * 2048 + EVENT_LIMIT)
 
 
-def initial(token_limit=None, *, normalize_cost=False):
+def initial(token_limit=None, *, normalize_cost=False, capture_visible=False):
     chunks, size = (CHUNK_COUNT_LIMIT, WIRE_LIMIT) if token_limit is None else wire_bounds(token_limit)
-    return {**({"costNormalization": "r12"} if normalize_cost else {}), "sequence": 0, "bytes": 0, "chain": digest(b""),
+    _require(type(capture_visible) is bool, "WIRE_CAPTURE_MODE")
+    capture = {"visible": "", "visibleLimit": min(size, 8 * 1024 * 1024), "observedCompletion": 0, "positiveCost": False} if capture_visible else {}
+    return {**capture, **({"costNormalization": "r12"} if normalize_cost else {}), "sequence": 0, "bytes": 0, "chain": digest(b""),
             "chunkLimit": chunks, "byteLimit": size,
             "pending": "", "data": [], "dataBytes": 0,
             "generationId": None, "model": None, "provider": None,
@@ -83,6 +85,12 @@ def _usage(w, usage):
         if type(v) is int and v > SAFE_INT:
             w["unboundedUsage"] = True
     v = usage.get("cost")
+    if "visible" in w:
+        completion_value=usage.get("completion_tokens")
+        if type(completion_value) is int and 0<=completion_value<=SAFE_INT:
+            w["observedCompletion"]=max(w["observedCompletion"],completion_value)
+        if type(v) in (int,Decimal) and Decimal(v).is_finite() and v>0:
+            w["positiveCost"]=True
     if type(v) in (int, Decimal) and Decimal(v).is_finite() and Decimal(v) > Decimal(SAFE_INT)/MONEY_SCALE:
         w["unboundedUsage"] = True
     try:
@@ -92,6 +100,8 @@ def _usage(w, usage):
         pass
     try:
         cost = _cost_units(usage.get("cost"), normalize=w.get("costNormalization") == "r12")
+        if "visible" in w and Decimal(usage["cost"])>0:
+            cost=max(1,cost)
         w["observedCostUnits"] = max(w["observedCostUnits"] or 0, cost)
     except (ManifestDenied, DecimalException):
         pass
@@ -168,6 +178,9 @@ def _event(w, raw):
             if content:
                 _require(w["finish"] is None and not had_usage, "WIRE_CONTENT")
                 w["contentBytes"] += len(content.encode("utf-8"))
+                if "visible" in w:
+                    _require(w["contentBytes"] <= w["visibleLimit"], "WIRE_VISIBLE_BOUND")
+                    w["visible"] += content
         reasoning = delta.get("reasoning")
         reasoning_content = delta.get("reasoning_content")
         details = delta.get("reasoning_details")
