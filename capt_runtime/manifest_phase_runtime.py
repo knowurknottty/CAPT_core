@@ -196,7 +196,7 @@ class ManifestPhaseRuntime:
         return self._apply(dict(eventType="ManifestPhaseOmitted",grantId=grant_id,invocationId=invocation_id),actor,command_id)
 
     def close_phase(self,grant_id,*,actor,command_id):
-        return self._apply(dict(eventType="ManifestPhaseClosed",grantId=grant_id),actor,command_id)
+        return self._apply(dict(eventType="ManifestPhaseClosed",grantId=grant_id,logicalPolicy=2),actor,command_id)
 
     def release_unstarted(self,grant_id,attempt_id,*,actor,command_id):
         """Only a durable reserved attempt with no transport owner can release."""

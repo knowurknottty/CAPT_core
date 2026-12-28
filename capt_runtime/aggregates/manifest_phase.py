@@ -83,7 +83,8 @@ def finalizer_not_required(m,records,call):
     return call.call_role=="finalizer" and bool(workers) and all(
         (h:=chain(c,records)) and h[-1].state=="failed" for c in workers)
 
-def closure(m,records,s,now):
+def closure(m,records,s,now,*,logical_policy=1):
+    _require(type(logical_policy) is int and logical_policy in {1,2},"MEA_PHASE_CLOSURE_POLICY")
     _require(not any(a.state in OPEN for a in records.values()),"MEA_PHASE_OPEN_LIABILITY")
     logical={}
     stopped=s.get("stoppedRows",{})
@@ -94,10 +95,14 @@ def closure(m,records,s,now):
             _require(h[-1].state!="indeterminate" or s["paused"] or c.row_id in stopped,
                      "MEA_PHASE_ROW_STOP_REQUIRED")
             logical[i]=h[-1].state
+        elif logical_policy==2 and h and h[-1].state in REISSUABLE and (
+                len(h)==1+len(c.reissues) or now>=h[0].reserved_at_epoch+REISSUE_WINDOW_SECONDS):
+            _require(s["paused"] or c.row_id in stopped,"MEA_PHASE_ROW_STOP_REQUIRED")
+            logical[i]="reissue_exhausted"
         elif c.row_id in stopped:
-            logical[i]="not_sent_row_stopped" if not h else h[-1].state
+            logical[i]="not_sent_row_stopped" if logical_policy==2 or not h else h[-1].state
         elif s["paused"]:
-            logical[i]="not_sent_phase_ended" if not h else h[-1].state
+            logical[i]="not_sent_phase_ended" if logical_policy==2 or not h else h[-1].state
         else: _require(False,"MEA_PHASE_UNFINISHED")
     complete=not s["paused"] and not stopped and all(
         v in {"succeeded","failed","not_required"} for v in logical.values())
@@ -188,7 +193,7 @@ def reduce_event(current,event):
         _require(not chain(c,records) and finalizer_not_required(m,records,c),"MEA_PHASE_OMISSION_PREDICATE")
         s.setdefault("omitted",{})[i]={"reason":"all_workers_failed","epoch":now}
     elif typ=="ManifestPhaseClosed":
-        s["closed"]=closure(m,records,s,now)
+        s["closed"]=closure(m,records,s,now,logical_policy=event.get("logicalPolicy",1))
     elif typ=="ManifestPhasePaused":
         _require(not s["paused"],"MEA_PHASE_PAUSED")
         s.update(paused=True,pauseReason="operator_pause")

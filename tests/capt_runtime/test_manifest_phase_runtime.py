@@ -306,7 +306,7 @@ def test_indeterminate_row_stop_releases_only_never_started_sibling():
         failed_fixture(rt,store,gid,"c3")
         rt.close_phase(gid,actor=GOV,command_id="close")
         s=store.require_state(stream_id(gid));assert s["closed"]["ending"]=="halted"
-        assert s["closed"]["logicalDispositions"]=={"c1":"indeterminate","c2":"never_dispatched_proven","c3":"failed"}
+        assert s["closed"]["logicalDispositions"]=={"c1":"indeterminate","c2":"not_sent_row_stopped","c3":"failed"}
         assert full_replay(store).aggregates[stream_id(gid)]==s
 
 def test_exact_bounded_reissue_after_unstarted_release():
@@ -335,4 +335,12 @@ def test_exact_bounded_reissue_after_unstarted_release():
         with pytest.raises(ManifestDenied,match="UNSTARTED_REQUIRED"):
             rt.release_unstarted(gid,"c3",actor=ACTOR,command_id="forged-zero-after-start")
         assert store.require_state(sid)["liability"]=={"tokens":10,"cost_units":100}
-        assert full_replay(store).aggregates[sid]==store.require_state(sid)
+        rt.recover(gid,actor=GOV,command_id="recover")
+        from capt_runtime.aggregates.manifest_phase import reduce_event
+        historical=reduce_event(store.require_state(sid),{"eventType":"ManifestPhaseClosed","grantId":gid,"nowEpoch":clock[0]})
+        assert historical["closed"]["logicalDispositions"]["c1"]=="never_dispatched_proven"
+        rt.close_phase(gid,actor=GOV,command_id="phase-close")
+        s=store.require_state(sid)
+        assert s["closed"]["logicalDispositions"]=={"c1":"reissue_exhausted","c2":"not_sent_row_stopped","c3":"indeterminate"}
+        assert s["attempts"]["c1-R2"]["state"]=="never_dispatched_proven"
+        assert full_replay(store).aggregates[sid]==s
