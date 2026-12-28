@@ -125,6 +125,50 @@ def _zero_body(root, error):
             and not TEXT_CONTRADICTION.search(message))
 
 
+LIMIT_SOURCES = frozenset({"openrouter_key_limit", "openrouter_guardrail_budget",
+                           "openrouter_workspace_budget"})
+
+def _zero_body_v2(root, error):
+    """Allow documented additional error metadata; recursively reject generation evidence.
+
+    Treat an opaque JSON-shaped raw provider body as unproved unless its
+    structure can be inspected. Bound nesting and work by the input body cap.
+    """
+    message = error.get("message")
+    if type(message) is not str or not message.strip():
+        return False
+    metadata = error.get("metadata")
+    if metadata is not None and type(metadata) is not dict:
+        return False
+    if "code" in error and type(error["code"]) is not int:
+        return False
+    stack = [(root, 0)]
+    while stack:
+        value, depth = stack.pop()
+        if depth > 32:
+            return False
+        if type(value) is dict:
+            for k, v in value.items():
+                folded = re.sub(r"[^a-z0-9]", "", k.lower())
+                if ("token" in folded or "generation" in folded or "finishreason" in folded
+                    or folded in {"usage", "choices", "completion", "reasoning", "output",
+                                  "totalcost", "cost", "content", "generated", "started", "stopped"}):
+                    return False
+                if k == "raw" and type(v) is str and v.lstrip().startswith(("{","[")):
+                    try:
+                        v = json.loads(v, object_pairs_hook=_unique_object,
+                                       parse_float=Decimal,
+                                       parse_constant=lambda _: (_ for _ in ()).throw(ManifestDenied("HTTP_NONFINITE")))
+                    except (ValueError, RecursionError):
+                        return False
+                stack.append((v, depth+1))
+        elif type(value) is list:
+            stack.extend((v, depth+1) for v in value)
+        elif type(value) is str and TEXT_CONTRADICTION.search(value):
+            return False
+    return True
+
+
 def _stop_scope(kind, status, valid):
     # A typed refusal/content-policy error is call-local even on HTTP 403.
     if not valid:
@@ -180,7 +224,7 @@ class ErrorWait:
 
 def observe_error(head: HTTPHead, raw: bytes, *, observed_epoch: int,
                   body_complete: bool, output_observed: bool,
-                  stream_generation_id: str | None = None) -> ErrorWait:
+                  stream_generation_id: str | None = None, policy_v2: bool = False) -> ErrorWait:
     """First error event. Caller must have closed the connection.
 
     HTTP 4xx/5xx begins at header observation, not when the body finally
@@ -210,20 +254,25 @@ def observe_error(head: HTTPHead, raw: bytes, *, observed_epoch: int,
             root = _json_body(raw, ERROR_BODY_LIMIT)
             error = root.get("error")
             if type(error) is dict:
-                valid, kind = _error_type(error)
+                candidate = {**error, "metadata": {}} if policy_v2 and error.get("metadata") is None else error
+                valid, kind = _error_type(candidate)
                 scope = scope or _stop_scope(kind, head.status, valid)
+                metadata = candidate.get("metadata")
+                if policy_v2 and type(metadata) is dict and type(metadata.get("limit_source")) is str and metadata["limit_source"] in LIMIT_SOURCES:
+                    scope = scope or "balance_refusal"
                 zero = (valid and 400 <= head.status <= 599 and not output_observed
-                        and _zero_body(root, error)
+                        and (_zero_body_v2(root, error) if policy_v2 else _zero_body(root, error))
                         and (kind in ZERO_TYPES or (kind is None and head.status in ZERO_STATUSES)))
         except ManifestDenied:
             pass
     # A body observed too late cannot retroactively establish an ending.
     zero = zero and observed_epoch < cutoff
     expired = observed_epoch >= cutoff
+    positive = policy_v2 and output_observed
     return ErrorWait(head, generation, error_epoch, cutoff, observed_epoch,
                      digest(raw) if raw else None, kind, scope, output_observed,
-                     "reissue_exhausted" if zero else "indeterminate" if expired else None,
-                     "http_pre_stream_zero" if zero else "record_wait_expired" if expired else None,
+                     "failed" if positive else "reissue_exhausted" if zero else "indeterminate" if expired else None,
+                     "stream_output_observed" if positive else "http_pre_stream_zero" if zero else "record_wait_expired" if expired else None,
                      0 if zero else None)
 
 
@@ -240,7 +289,7 @@ class GenerationRecord:
     zero_proven: bool
 
 
-def parse_record(status: int, raw: bytes, expected_id: str) -> GenerationRecord:
+def parse_record(status: int, raw: bytes, expected_id: str, *, policy_v2: bool = False) -> GenerationRecord:
     """Parse only a successful, ID-correlated generation metadata response.
 
     Null/absent counts are unknown; positive fractional cost never becomes
@@ -267,8 +316,10 @@ def parse_record(status: int, raw: bytes, expected_id: str) -> GenerationRecord:
     exact_zero = False
     if value is not None:
         try:
-            cost = _cost_units(value)
+            cost = _cost_units(value, normalize=policy_v2)
             exact_zero = Decimal(value) == 0
+            if policy_v2 and not exact_zero:
+                cost = max(1, cost)
         except DecimalException as exc:
             raise ManifestDenied("HTTP_RECORD_COST") from exc
     positive = any(x is not None and x > 0 for x in (completion, reasoning, normalized, images, media))
@@ -289,7 +340,7 @@ def expire_wait(state: ErrorWait, *, now: int) -> ErrorWait:
     return replace(state, last_epoch=now)
 
 
-def observe_record(state: ErrorWait, status: int, raw: bytes, *, now: int) -> ErrorWait:
+def observe_record(state: ErrorWait, status: int, raw: bytes, *, now: int, policy_v2: bool = False) -> ErrorWait:
     """A late record can settle cost, not change a frozen scientific ending.
 
     Conflicting complete cost observations fence future reconciliation rather
@@ -301,7 +352,7 @@ def observe_record(state: ErrorWait, status: int, raw: bytes, *, now: int) -> Er
     _require(state.generation_id is not None, "HTTP_RECORD_NO_ID")
     # Establish the timeout *before* considering evidence at/after cutoff.
     state = expire_wait(state, now=now)
-    record = parse_record(status, raw, state.generation_id)
+    record = parse_record(status, raw, state.generation_id, policy_v2=policy_v2)
     contradiction = ((state.output_observed or state.record_output_positive) and record.zero_proven
                      or (state.ending == "reissue_exhausted" and
                          (record.output_positive or (record.cost_units or 0) > 0))
@@ -326,7 +377,11 @@ def observe_record(state: ErrorWait, status: int, raw: bytes, *, now: int) -> Er
                     record_conflict=state.record_conflict or contradiction,
                     late_cost_observed=state.late_cost_observed or
                     (now >= state.cutoff_epoch and record.cost_units is not None))
-    if state.ending is not None or state.record_conflict:
+    if state.ending is not None:
+        return state
+    if policy_v2 and (record.output_positive or (record.cost_units or 0) > 0):
+        return replace(state, ending="failed", ending_reason="record_positive")
+    if state.record_conflict:
         return state
     if record.zero_proven and not state.output_observed:
         return replace(state, ending="reissue_exhausted", ending_reason="record_zero")

@@ -33,7 +33,7 @@ from .store import AppendRequest
 
 from .aggregates.offline_probe import (
     STREAM, KIND_STREAM, EVENTS, project, phase_liability, account_liability,
-    reduce_event, unresolved_ids, _account_fenced,
+    reduce_event, unresolved_ids, _account_fenced, _http_sse_ready,
 )
 
 
@@ -48,7 +48,7 @@ def validate_context(current, envelope, load_state, load_version):
         "OfflineProbeReserved": "offline_probe_reserve",
         "OfflineProbeStarted": "offline_probe_start",
         "OfflineProbeWireChunk": "offline_probe_wire_chunk",
-        "OfflineProbeHTTPObservation": ("offline_probe_http_observe" if event.get("observation") in {"head", "error"}
+        "OfflineProbeHTTPObservation": ("offline_probe_http_observe" if event.get("observation") in {"head", "error", "stream_error"}
                                          else "offline_probe_http_close" if event.get("observation") == "abandon"
                                          else "offline_probe_http_reconcile"),
         "OfflineProbePaused": ("offline_probe_pause" if event.get("reason") == "operator_pause"
@@ -349,6 +349,11 @@ class OfflineProbeRuntime:
             return self._settle(grant_id, attempt_id, outcome="reissue_exhausted", tokens=0,
                                 cost=0, evidence=None, reason="reserved_without_start",
                                 actor=actor, command_id=command_id, recovery=True)
+        if _http_sse_ready(attempt) and attempt["wire"]["terminal"] != "error":
+            m, plan = project(phase["manifestRaw"])
+            result = wire.decision(attempt["wire"], m, plan.calls[attempt_id],
+                                   None if attempt["wire"]["terminal"] is not None or wire.complete_usage(attempt["wire"]) else "worker_lost")
+            return self._settle_wire(grant_id, attempt_id, result, actor, command_id, recovery=True)
         if "http" in attempt:
             return self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id)
         if "wire" in attempt:
@@ -361,14 +366,14 @@ class OfflineProbeRuntime:
                             command_id=command_id, recovery=True)
 
     def _http_event(self, grant_id, attempt_id, observation, *, actor, command_id, **fields):
-        action = ("offline_probe_http_observe" if observation in {"head", "error"}
+        action = ("offline_probe_http_observe" if observation in {"head", "error", "stream_error"}
                   else "offline_probe_http_close" if observation == "abandon"
                   else "offline_probe_http_reconcile")
         return self._apply(action, actor, command_id, {
             "eventType": "OfflineProbeHTTPObservation", "grantId": grant_id,
             "attemptId": attempt_id, "observation": observation, "nowEpoch": self._now(), **fields})
 
-    def execute_http_error_fixture(self, grant_id, attempt_id, *, body, response, actor, command_id):
+    def execute_http_error_fixture(self, grant_id, attempt_id, *, body, response, actor, command_id, stream=False):
         """Internal AF_UNIX fixture only; no provider route, credentials or IPC exposure.
 
         The connected fixture supplies HTTP bytes. This lane observes a response
@@ -376,10 +381,11 @@ class OfflineProbeRuntime:
         """
         _require(type(response) is OfflineHTTPResponse and not response.closed
                  and not response.head_attempted, "HTTP_FIXTURE_STATE")
+        _require(type(stream) is bool, "HTTP_FIXTURE_MODE")
         started = False
         try:
             self.start(grant_id, attempt_id, body=body, actor=actor,
-                       command_id=command_id+"-start", stream_mode="offline_http_error_v1")
+                       command_id=command_id+"-start", stream_mode="offline_http_sse_v1" if stream else "offline_http_error_v1")
             started = True
             try:
                 response.read_head(clock=self._now)
@@ -389,7 +395,12 @@ class OfflineProbeRuntime:
             if head is not None:
                 self._http_event(grant_id, attempt_id, "head", actor=actor, command_id=command_id+"-head",
                                  status=head.status, generationId=head.generation_id,
-                                 contentType=head.content_type, observedEpoch=head.observed_epoch)
+                                 contentType=head.content_type, observedEpoch=head.observed_epoch,
+                                 **({"framingValid": response.head is not None} if stream else {}))
+            attempt = self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]
+            if _http_sse_ready(attempt):
+                return self._consume_http_sse(grant_id, attempt_id, response=response, actor=actor,
+                                              command_id=command_id)
             if head is not None and 400 <= head.status <= 599:
                 raw, complete = response.read_error() if response.head is not None else (b"", False)
                 response.close()
@@ -403,6 +414,48 @@ class OfflineProbeRuntime:
             raise
         finally:
             response.close()
+
+    def _consume_http_sse(self, grant_id, attempt_id, *, response, actor, command_id):
+        """Transfer-decoded SSE from a qualified 200 head; never a send API."""
+        fault = None
+        while True:
+            phase = self.store.require_state(STREAM)["phases"][grant_id]
+            w = phase["attempts"][attempt_id]["wire"]
+            if w["terminal"] is not None:
+                break
+            remaining = w["byteLimit"] - w["bytes"]
+            if remaining <= 0 or w["sequence"] >= w["chunkLimit"]:
+                fault = "wire_bound"
+                break
+            try:
+                raw = response.read_chunk(min(wire.CHUNK_LIMIT, remaining))
+            except ManifestDenied:
+                fault = "wire_bound"
+                break
+            except TimeoutError:
+                fault = "deadline"
+                break
+            except (OSError, http.client.HTTPException, ValueError):
+                fault = "connection_lost"
+                break
+            if not raw:
+                fault = "connection_lost"
+                break
+            seq = w["sequence"] + 1
+            self._apply("offline_probe_wire_chunk", actor, command_id+"-chunk-"+str(seq), {
+                "eventType":"OfflineProbeWireChunk", "grantId":grant_id, "attemptId":attempt_id,
+                "nowEpoch":self._now(), "sequence":seq, "dataBase64":wire.encode(raw)})
+        response.close()
+        phase = self.store.require_state(STREAM)["phases"][grant_id]
+        w = phase["attempts"][attempt_id]["wire"]
+        if w["terminal"] == "error":
+            self._http_event(grant_id, attempt_id, "stream_error", actor=actor, command_id=command_id+"-error")
+            return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
+        m, plan = project(phase["manifestRaw"])
+        if self._now() < phase["lastEpoch"]:
+            fault = "clock_disagreement"
+        return self._settle_wire(grant_id, attempt_id, wire.decision(w,m,plan.calls[attempt_id],fault),
+                                 actor, command_id+"-settle")
 
     def observe_http_record_fixture(self, grant_id, attempt_id, *, status, raw, actor, command_id):
         """Governance-only synthetic record ingestion; no authenticated lookup yet."""
@@ -628,7 +681,7 @@ class OfflineProbeRuntime:
                          "R0_DISPATCH_FENCED")
             except ManifestDenied:
                 fault = "dispatch_fenced"
-            if self._storage_fenced.is_set() or (local_stop is not None and local_stop.is_set()):
+            if fault == "dispatch_fenced" or self._storage_fenced.is_set() or (local_stop is not None and local_stop.is_set()):
                 return self._settle_unsent(grant_id, attempt_id, transport, actor, command_id+"-unsent")
             if fault is None:
                 try:

@@ -69,13 +69,16 @@ def phase_liability(phase) -> Liability:
     for i, a in phase["attempts"].items():
         c = plan.calls[i]
         tokens, cost = a["reportedTokens"], a["reportedCostUnits"]
-        if "http" in a:
+        if "http" in a and (not a["http"].get("stream") or a["http"].get("wait") is not None):
             w = _http_wait(a)
             # Native counts are not an established charter-token conversion.
             # Keep the full token hold, never discard observed native usage.
-            t += max(c.token_limit, ((w.native_prompt or 0) + (w.native_completion or 0)
-                                    + (w.native_reasoning or 0)) if w else 0)
-            u += w.cost_units if w and w.cost_settleable else max(c.max_cost_units, (w.cost_units or 0) if w else 0)
+            proven_zero = (a["http"].get("stream") and w and w.ending == "reissue_exhausted"
+                           and not w.record_conflict and not w.output_observed
+                           and not (a.get("wire", {}).get("observedTokens") or 0))
+            t += 0 if proven_zero else max(c.token_limit, a.get("wire", {}).get("observedTokens") or 0,
+                    ((w.native_prompt or 0) + (w.native_completion or 0) + (w.native_reasoning or 0)) if w else 0)
+            u += max(w.cost_units, a.get("wire", {}).get("observedCostUnits") or 0) if w and w.cost_settleable else max(c.max_cost_units, (w.cost_units or 0) if w else 0, a.get("wire", {}).get("observedCostUnits") or 0)
             continue
         if (a["state"] in OPEN or a["state"] == "indeterminate" or
                 (a["state"] == "failed" and a["receipt"]["reason"] in
@@ -198,9 +201,14 @@ def reduce_event(current, event):
                      "R0_SEND_ORDER")
             attempt.update(state="started", startedEpoch=now)
             if event.get("streamMode") is not None:
-                _require(event["streamMode"] in {"offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1"}, "WIRE_MODE")
+                _require(event["streamMode"] in {"offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1", "offline_http_sse_v1"}, "WIRE_MODE")
                 if event["streamMode"] == "offline_http_error_v1":
                     attempt["http"] = {"head": None, "wait": None}
+                elif event["streamMode"] == "offline_http_sse_v1":
+                    attempt["http"] = {"head": None, "wait": None, "stream": True,
+                                       "framingValid": False, "streamErrorEpoch": None}
+                    attempt["wire"] = wire.initial(c.token_limit, normalize_cost=True)
+                    attempt["wire"]["errorEvent"] = None
                 else:
                     attempt["wire"] = wire.initial(c.token_limit, normalize_cost=event["streamMode"] == "offline_pipe_sse_v2")
         elif typ == "OfflineProbeHTTPObservation":
@@ -208,6 +216,8 @@ def reduce_event(current, event):
         elif typ == "OfflineProbeWireChunk":
             _require(attempt["state"] == "started" and "wire" in attempt, "WIRE_NOT_STARTED")
             _require(now >= p["lastEpoch"], "R0_CLOCK_BACKWARD")
+            if "http" in attempt:
+                _require(_http_sse_ready(attempt), "HTTP_SSE_HEAD_REQUIRED")
             attempt["wire"] = wire.ingest(attempt["wire"], wire.decode(event["dataBase64"]), event["sequence"])
             observed = attempt["wire"]
             generation = observed["generationId"]
@@ -218,6 +228,8 @@ def reduce_event(current, event):
                     for other in other_phase["attempts"].values()
                     if other is not attempt):
                 observed["terminal"] = "malformed"
+            if "http" in attempt and observed["terminal"] == "error":
+                attempt["http"]["streamErrorEpoch"] = now
             if (observed["unboundedUsage"] or (observed["observedTokens"] or 0) > c.token_limit
                     or (observed["observedCostUnits"] or 0) > c.max_cost_units):
                 p["overrun"] = True
@@ -239,7 +251,9 @@ def reduce_event(current, event):
                     or (observed["provider"] is not None and observed["provider"] not in m["accepted_provider_names"])):
                 _stop_phase(p, plan, "route_mismatch", "not_sent_gate_failed" if c.role == "probe" else "not_sent_phase_ended")
         elif typ == "OfflineProbeSettled":
-            _require("http" not in attempt, "HTTP_LEGACY_SETTLEMENT")
+            _require("http" not in attempt or (_http_sse_ready(attempt) and
+                     attempt["wire"]["terminal"] != "error" and attempt["http"]["wait"] is None
+                     and event["reason"] != "send_not_attempted"), "HTTP_LEGACY_SETTLEMENT")
             outcome = event["outcome"]
             reason = event["reason"]
             _require(reason in REASONS, "R0_REASON")
@@ -343,6 +357,14 @@ def _http_bytes(value):
     return raw
 
 
+def _http_sse_ready(attempt):
+    h = attempt.get("http", {})
+    head = h.get("head") or {}
+    content = head.get("content_type") or ""
+    return bool(h.get("stream") and h.get("framingValid") and head.get("status") == 200
+                and content.split(";", 1)[0].strip().lower() == "text/event-stream")
+
+
 def _http_observation(state, p, plan, c, attempt, event, now):
     """Versioned scratch-only observations; endings and cost derived on replay."""
     _require("http" in attempt and now >= p["lastEpoch"], "HTTP_LEDGER_STATE")
@@ -351,6 +373,9 @@ def _http_observation(state, p, plan, c, attempt, event, now):
     fields = {"head": {"status", "generationId", "contentType", "observedEpoch"},
               "error": {"dataBase64", "bodyComplete"},
               "record": {"status", "dataBase64"}, "expire": set(), "abandon": set()}
+    if h.get("stream"):
+        fields["head"] = fields["head"] | {"framingValid"}
+        fields["stream_error"] = set()
     _require(kind in fields and set(event) == fields[kind] |
              {"eventType", "grantId", "attemptId", "nowEpoch", "observation"}, "HTTP_EVENT_FIELDS")
     w = _http_wait(attempt)
@@ -368,6 +393,11 @@ def _http_observation(state, p, plan, c, attempt, event, now):
             for q in state["phases"].values() for other in q["attempts"].values()
             if other is not attempt), "HTTP_GENERATION_DUPLICATE")
         h["head"] = asdict(head)
+        if h.get("stream"):
+            _require(type(event["framingValid"]) is bool, "HTTP_FRAMING_OBSERVATION")
+            h["framingValid"] = event["framingValid"]
+            if _http_sse_ready(attempt):
+                attempt["wire"]["generationId"] = head.generation_id
         if 400 <= head.status <= 599 and c.role == "probe":
             _stop_phase(p, plan, "http_probe_error", "not_sent_gate_failed")
         scope = {401: "key_refusal", 402: "balance_refusal"}.get(head.status)
@@ -377,16 +407,39 @@ def _http_observation(state, p, plan, c, attempt, event, now):
                 if q["accountId"] == p["accountId"]:
                     _stop_phase(q, project(q["manifestRaw"])[1], scope)
         return
-    if kind in {"error", "abandon"}:
+    if kind == "stream_error" or (kind == "abandon" and _http_sse_ready(attempt)
+                                  and attempt["wire"]["terminal"] == "error"):
+        _require(attempt["state"] == "started" and w is None and _http_sse_ready(attempt)
+                 and attempt["wire"]["terminal"] == "error", "HTTP_STREAM_ERROR_STATE")
+        sw = attempt["wire"]
+        head = http.HTTPHead(**h["head"])
+        raw = wire.decode(sw["errorEvent"]) if sw["errorEvent"] else b""
+        # An over-bound error never constitutes affirmative zero evidence.
+        raw = raw[:http.ERROR_BODY_LIMIT]
+        positive = bool(sw["contentBytes"] or sw["reasoningBytes"] or (sw["observedCostUnits"] or 0)
+                        or ((sw["usage"] or {}).get("completion") or 0))
+        generation = sw["generationId"]
+        # The SSE parser admits broader legacy IDs. Only valid generation IDs
+        # may be used for record lookup; the original wire identity is retained.
+        if generation is not None and not http.GENERATION_ID.fullmatch(generation):
+            generation = None
+        w = http.observe_error(head, raw, observed_epoch=h["streamErrorEpoch"],
+                               body_complete=bool(raw), output_observed=positive,
+                               stream_generation_id=generation, policy_v2=True)
+        w = http.expire_wait(w, now=now)
+    elif kind in {"error", "abandon"}:
         _require(attempt["state"] == "started" and w is None, "HTTP_ERROR_STATE")
         head = http.HTTPHead(**h["head"]) if h["head"] else None
         if kind == "error":
+            _require(not h.get("stream") or h["framingValid"] or not event["bodyComplete"], "HTTP_FRAMING_PROOF")
             _require(head is not None and 400 <= head.status <= 599, "HTTP_ERROR_STATUS")
             w = http.observe_error(head, _http_bytes(event["dataBase64"]), observed_epoch=now,
-                                   body_complete=event["bodyComplete"], output_observed=False)
+                                   body_complete=event["bodyComplete"], output_observed=False, policy_v2=bool(h.get("stream")))
         elif head is not None and 400 <= head.status <= 599:
-            w = http.observe_error(head, b"", observed_epoch=now, body_complete=False, output_observed=False)
+            w = http.observe_error(head, b"", observed_epoch=now, body_complete=False, output_observed=False, policy_v2=bool(h.get("stream")))
         else:
+            _require(not _http_sse_ready(attempt) or not wire.complete_usage(attempt["wire"]),
+                     "HTTP_COMPLETE_STREAM_RECOVERY")
             # No trustworthy first-error time; no new wait or affirmative proof.
             attempt.update(state="indeterminate", receipt={"attemptId": c.invocation_id,
                            "ending": "indeterminate", "outcome": "indeterminate",
@@ -398,7 +451,7 @@ def _http_observation(state, p, plan, c, attempt, event, now):
     else:
         _require(w is not None, "HTTP_WAIT_MISSING")
         if kind == "record":
-            w = http.observe_record(w, event["status"], _http_bytes(event["dataBase64"]), now=now)
+            w = http.observe_record(w, event["status"], _http_bytes(event["dataBase64"]), now=now, policy_v2=bool(h.get("stream")))
         else:
             _require(w.waiting_for_record and now >= w.cutoff_epoch, "HTTP_WAIT_NOT_DUE")
             w = http.expire_wait(w, now=now)
@@ -408,10 +461,12 @@ def _http_observation(state, p, plan, c, attempt, event, now):
         if w.ending:
             _require(c.invocation_id not in p["dispositions"], "R0_DUPLICATE_DISPOSITION")
             attempt["reportedCostUnits"] = w.cost_units if w.cost_settleable else None
+            if h.get("stream") and w.ending == "reissue_exhausted" and not w.record_conflict and not w.output_observed and not (attempt.get("wire", {}).get("observedTokens") or 0):
+                attempt["reportedTokens"] = 0
             attempt["receipt"] = {"attemptId": c.invocation_id, "ending": w.ending,
                                   "outcome": w.ending, "reason": w.ending_reason,
                                   "probePassed": False, "generationId": w.generation_id,
-                                  "reportedTokens": None, "reportedCostUnits": attempt["reportedCostUnits"],
+                                  "reportedTokens": attempt["reportedTokens"], "reportedCostUnits": attempt["reportedCostUnits"],
                                   "errorDigest": w.error_digest, "recordDigest": w.record_digest,
                                   "cutoffEpoch": w.cutoff_epoch, "endingEpoch": now}
             p["dispositions"][c.invocation_id] = w.ending

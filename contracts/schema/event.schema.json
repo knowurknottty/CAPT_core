@@ -223,7 +223,7 @@
             },
             "streamMode": {
               "type": "string",
-              "enum": ["offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1"]
+              "enum": ["offline_pipe_sse", "offline_pipe_sse_v2", "offline_http_error_v1", "offline_http_sse_v1"]
             },
             "requestDigest": {
               "$ref": "common.schema.json#/$defs/Digest"
@@ -310,6 +310,7 @@
               "enum": [
                 "head",
                 "error",
+                "stream_error",
                 "record",
                 "expire",
                 "abandon"
@@ -344,6 +345,9 @@
               "maxLength": 174764
             },
             "bodyComplete": {
+              "type": "boolean"
+            },
+            "framingValid": {
               "type": "boolean"
             }
           }

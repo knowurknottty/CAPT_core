@@ -231,6 +231,8 @@ def ingest(previous, raw, sequence):
                     w["data"], w["dataBytes"] = [], 0
                     _event(w, event)
                     if w["terminal"] == "error":
+                        if "errorEvent" in w:
+                            w["errorEvent"] = encode(event)
                         buf = b""
                         break
             elif line.startswith(b":"):

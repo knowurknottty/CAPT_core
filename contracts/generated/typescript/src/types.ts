@@ -4,7 +4,7 @@
 // regenerate:     python3 contracts/tools/generate.py
 // drift check:    python3 contracts/tools/check_drift.py
 // schema version: 1.0.0
-// source digest:  sha256:080859cefbe9fea056aa02c1d2e9e9497c80c54f2a8c651aeca5ffaee922a0d5
+// source digest:  sha256:70f591cc19601e07020841a81478f7e138776d8ff1c47c4439c37da093647a6d
 //
 // The JSON Schema source is normative (ADR-0101). Edits made here are
 // erased on the next generation and will fail the CI drift check.
@@ -2090,6 +2090,7 @@ export interface OfflineProbeHTTPObservationPayload {
   readonly bodyComplete?: boolean;
   readonly contentType?: string | null;
   readonly dataBase64?: string;
+  readonly framingValid?: boolean;
   readonly generationId?: string | null;
   readonly observedEpoch?: number;
   readonly status?: number;
