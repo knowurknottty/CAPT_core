@@ -43,13 +43,17 @@ class RuntimeService(object):
 
     def __init__(self, store: EventStore, *, provider_approval_verifier=None,
                  provider_running_commit=None, provider_clock=None,
-                 provider_credential_root=None, provider_credential_bindings=None) -> None:
+                 provider_credential_root=None, provider_credential_bindings=None,
+                 manifest_phase_verifier=None, manifest_phase_commit=None, manifest_phase_clock=None) -> None:
         self.store = store
         self._provider_approval_verifier = provider_approval_verifier
         self._provider_running_commit = provider_running_commit
         self._provider_clock = provider_clock
         self._provider_credential_root = provider_credential_root
         self._provider_credential_bindings = dict(provider_credential_bindings or {})
+        self._manifest_phase_verifier = manifest_phase_verifier
+        self._manifest_phase_commit = manifest_phase_commit
+        self._manifest_phase_clock = manifest_phase_clock
 
     # -- helpers -----------------------------------------------------------
 
@@ -819,7 +823,8 @@ class RuntimeService(object):
         require("CommandMetadata", metadata)
         require_authority("issue_grant", metadata["actor"]["kind"])
         from .manifest_probe_authority import PROVIDER_CAPABILITY
-        if grant["capabilityId"] == PROVIDER_CAPABILITY:
+        from .manifest_phase_authority import CAPABILITY as MANIFEST_PHASE_CAPABILITY
+        if grant["capabilityId"] in {PROVIDER_CAPABILITY, MANIFEST_PHASE_CAPABILITY}:
             raise AuthorityViolation("MANHATTAN_PROVIDER_GRANT_NOT_ENABLED")
 
         if grant["issuedBy"]["kind"] != "governance_kernel":
@@ -878,12 +883,43 @@ class RuntimeService(object):
         *, use_id: str, now: Optional[str] = None,
     ) -> Dict[str, Any]:
         from .manifest_probe_authority import PROVIDER_CAPABILITY
+        from .manifest_phase_authority import CAPABILITY as MANIFEST_PHASE_CAPABILITY
         require("CapabilityGrant", grant)
         require("CommandMetadata", metadata)
         require_authority("issue_grant", metadata["actor"]["kind"])
-        if grant["capabilityId"] == PROVIDER_CAPABILITY:
+        if grant["capabilityId"] in {PROVIDER_CAPABILITY, MANIFEST_PHASE_CAPABILITY}:
             raise AuthorityViolation("MANHATTAN_PROVIDER_GRANT_NOT_ENABLED")
         return self._issue_grant_from_human_approval(request_id, grant, metadata, use_id=use_id, now=now)
+
+    def issue_manifest_phase_grant(self, request_id, grant, metadata, *, use_id,
+                                   manifest_raw, schedule, call_list, signature, account_id):
+        """Transfer exact signed offline-only phase authority; no execution."""
+        from .manifest_execution_contract import _require
+        from .manifest_external_approval import ApprovalVerifier
+        from .manifest_phase_authority import verify_authority
+        from .manifest_probe_authority import utc_timestamp
+        require("CapabilityGrant",grant)
+        require("CommandMetadata",metadata)
+        require_authority("issue_grant",metadata["actor"]["kind"])
+        verifier=self._manifest_phase_verifier
+        _require(type(verifier) is ApprovalVerifier and callable(self._manifest_phase_clock),
+                 "MEA_PHASE_HOST_NOT_CONFIGURED")
+        with self.store.authority_section():
+            epoch=self._manifest_phase_clock()
+            now=utc_timestamp(epoch)
+            _require(now==metadata["issuedAt"]==grant["issuedAt"]==grant["validFrom"],"MEA_PHASE_ISSUE_TIME")
+            approval=self.store.require_state(HumanApprovalAggregate.stream_id(request_id))
+            prospective=approval if approval["state"]=="consumed" else HumanApprovalAggregate.consume(approval,use_id,now)
+            verify_authority(raw=manifest_raw,schedule=schedule,call_list=call_list,
+                grant=CapabilityAggregate.grant(grant),approval=prospective,verifier=verifier,signature=signature,
+                running_commit=self._manifest_phase_commit,actor_id=grant["subject"]["actorId"],
+                account_id=account_id,now=epoch)
+            _require(self._manifest_phase_clock()==epoch,"MEA_PHASE_CLOCK_CHANGED")
+            return self._issue_grant_from_human_approval(request_id,grant,metadata,use_id=use_id,now=now)
+
+    def manifest_phase_runtime(self):
+        from .manifest_phase_runtime import ManifestPhaseRuntime
+        return ManifestPhaseRuntime(self)
 
     def issue_provider_probe_grant(
         self, request_id, grant, metadata, *, use_id, manifest_raw, signature_b64,
@@ -1210,7 +1246,8 @@ class RuntimeService(object):
         stream = CapabilityAggregate.stream_id(lease["grantId"])
         expected = self.store.aggregate_version(stream)
         from .manifest_probe_authority import CAPABILITY, PROVIDER_CAPABILITY
-        if self.store.require_state(stream).get("capabilityId") in {CAPABILITY, PROVIDER_CAPABILITY}:
+        from .manifest_phase_authority import CAPABILITY as MANIFEST_PHASE_CAPABILITY
+        if self.store.require_state(stream).get("capabilityId") in {CAPABILITY, PROVIDER_CAPABILITY, MANIFEST_PHASE_CAPABILITY}:
             raise AuthorityViolation("OFFLINE_PROBE_GENERIC_LEASE_FORBIDDEN")
         state = CapabilityAggregate.activate_lease(
             self.store.require_state(stream), lease

@@ -1,0 +1,189 @@
+"""Synthetic exact signed offline phase: real EventStore, no provider or keys."""
+import base64
+import json
+import os
+from contextlib import closing
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from capt_runtime.aggregates import HumanApprovalAggregate
+from capt_runtime.aggregates.manifest_phase import stream_id
+from capt_runtime.errors import AuthorityViolation
+from capt_runtime.manifest_execution_contract import ManifestDenied,digest
+from capt_runtime.manifest_external_approval import ApprovalContext,ApprovalVerifier,approval_message
+from capt_runtime.manifest_phase_authority import CAPABILITY,CONDITIONS,SCOPE,OPERATION,commitment
+from capt_runtime.manifest_provider_authority import provider_proof_commitment
+from capt_runtime.manifest_probe_authority import utc_timestamp
+from capt_runtime.replay import full_replay
+from capt_runtime.services import RuntimeService
+from capt_runtime.store import EventStore
+from test_human_approval_capability_binding import intent,policy,grant,meta,grant_meta
+from test_manifest_execution_contract import candidate,SCHEDULE,CALL_LIST,COMMIT,H
+from test_manifest_probe_authority import ISSUED,EXPIRES
+
+GOV=("governance_kernel","gov-1")
+ACTOR=("execution_plane","exec-cvw")
+
+def provision(store,*,parallel=False):
+    clock=[ISSUED]
+    key=Ed25519PrivateKey.generate()
+    pub=key.public_key().public_bytes_raw()
+    verifier=ApprovalVerifier(trusted_public_key=pub,expected_key_digest=digest(pub))
+    i,p,g=intent(),policy(),grant()
+    obj=candidate()
+    obj.update(phase="P1a",expires_at_epoch=EXPIRES)
+    if parallel:obj["calls"][1].update(wave=1,step=1,chain_index=2,parents=[])
+    raw=json.dumps(obj,sort_keys=True,separators=(",",":")).encode()
+    account="synthetic-offline-account"
+    ctx=ApprovalContext("P1a","synthetic-p1a",raw,COMMIT,g["grantId"],ACTOR[1],account,H,ISSUED,EXPIRES)
+    signature=base64.b64encode(key.sign(approval_message(ctx,operator_public_key=pub))).decode()
+    bindings=[commitment(raw,"synthetic-p1a"),provider_proof_commitment(signature,g["grantId"])]
+    i.update(requestedCapability=CAPABILITY,scope=SCOPE,operations=[OPERATION],
+             capabilityConditions=CONDITIONS,capabilityMaxUses=9,externalCommitments=bindings)
+    p.update(requestedScope=SCOPE,requestedOperations=[OPERATION],conditions=CONDITIONS,externalCommitments=bindings)
+    g.update(capabilityId=CAPABILITY,scope=SCOPE,operations=[OPERATION],conditions=CONDITIONS,
+             maxUses=9,externalCommitments=bindings,validFrom=g["issuedAt"])
+    svc=RuntimeService(store,manifest_phase_verifier=verifier,manifest_phase_commit=COMMIT,
+                       manifest_phase_clock=lambda:clock[0])
+    svc.create_mission_with_approval(i,meta("create-phase","human","captain"))
+    svc.submit_human_approval_decision({"schemaVersion":"1.0.0","requestId":i["requestId"],"decision":"approve",
+        "operatorId":"captain","decidedAt":"2026-09-28T03:00:05Z","note":"Synthetic only",
+        "idempotencyKey":"phase-fixture-approval","correlationId":i["correlationId"],"sessionId":"fixture"},
+        meta("decide-phase","human","captain"),now="2026-09-28T03:00:05Z")
+    svc.evaluate_policy(p,meta("policy-phase",*GOV))
+    return svc,clock,i,g,dict(manifest_raw=raw,schedule=SCHEDULE,call_list=CALL_LIST,
+                             signature=signature,account_id=account)
+
+def issue(svc,i,g,opts):
+    return svc.issue_manifest_phase_grant(i["requestId"],g,grant_meta("phase-grant",g,"fixture-use"),
+                                         use_id="fixture-use",**opts)
+
+def attach(svc,g,opts):
+    rt=svc.manifest_phase_runtime()
+    rt.attach(grant_id=g["grantId"],actor_id=ACTOR[1],actor=GOV,command_id="phase-attach",**opts)
+    return rt
+
+def test_signed_transfer_and_scope():
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store)
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied,match="HOST_NOT_CONFIGURED"):
+            issue(RuntimeService(store),i,g,opts)
+        with pytest.raises(AuthorityViolation):
+            svc.issue_grant_from_human_approval(i["requestId"],g,grant_meta("generic",g,"fixture-use"),use_id="fixture-use")
+        with pytest.raises(ManifestDenied):
+            issue(svc,i,g,opts|{"account_id":"misbound-account"})
+        with pytest.raises(ManifestDenied):
+            issue(svc,i,g,opts|{"schedule":b"altered"})
+        assert store.head_sequence()==head
+        assert store.require_state(HumanApprovalAggregate.stream_id(i["requestId"]))["state"]=="approved"
+        issue(svc,i,g,opts)
+        with pytest.raises(ManifestDenied):
+            attach(svc,g,opts|{"account_id":"misbound-account"})
+        rt=attach(svc,g,opts)
+        with pytest.raises(ManifestDenied,match="ALREADY_ATTACHED"):
+            rt.attach(grant_id=g["grantId"],actor_id=ACTOR[1],actor=GOV,command_id="again",**opts)
+        assert full_replay(store).aggregates[stream_id(g["grantId"])]==store.require_state(stream_id(g["grantId"]))
+
+def test_durable_recovery_and_liability(tmp_path):
+    path=str(tmp_path/"isolated.sqlite")
+    state_key=os.urandom(32)
+    with closing(EventStore(path,explicit_state_key=state_key)) as store:
+        svc,clock,i,g,opts=provision(store)
+        issue(svc,i,g,opts)
+        rt=attach(svc,g,opts); gid=g["grantId"]; sid=stream_id(gid)
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve1")
+        with pytest.raises(ManifestDenied,match="WAVE_ORDER"):
+            rt.reserve(gid,"c2",actor=ACTOR,command_id="bad-wave")
+        rt.start(gid,"c1",actor=ACTOR,command_id="start1")
+        rt.reserve(gid,"c3",actor=ACTOR,command_id="reserve3")
+        prior=store.require_state(sid)
+        assert prior["liability"]=={"tokens":20,"cost_units":200}
+        assert full_replay(store).aggregates[sid]==prior
+        verifier=svc._manifest_phase_verifier
+    with closing(EventStore(path,explicit_state_key=state_key)) as store:
+        svc=RuntimeService(store,manifest_phase_verifier=verifier,manifest_phase_commit=COMMIT,
+                           manifest_phase_clock=lambda:ISSUED+1)
+        rt=svc.manifest_phase_runtime()
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied,match="RECOVERY_REQUIRED"):
+            rt.start(gid,"c3",actor=ACTOR,command_id="no-implicit-resume")
+        assert store.head_sequence()==head
+        rt.recover(gid,actor=GOV,command_id="recover")
+        s=store.require_state(sid)
+        assert s["paused"] and s["attempts"]["c1"]["state"]=="indeterminate"
+        assert s["attempts"]["c3"]["state"]=="never_dispatched_proven"
+        assert s["attempts"]["c3"]["reported_tokens"]==s["attempts"]["c3"]["reported_cost_units"]==0
+        assert s["liability"]=={"tokens":10,"cost_units":100}
+        assert full_replay(store).aggregates[sid]==s
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied):rt.reserve(gid,"c3-R1",actor=ACTOR,command_id="no-resume")
+        with pytest.raises(ManifestDenied):rt.recover(gid,actor=GOV,command_id="duplicate-recovery")
+        assert store.head_sequence()==head
+
+def test_actor_expiry_pause_and_wrong_host():
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store); issue(svc,i,g,opts);rt=attach(svc,g,opts);gid=g["grantId"]
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied,match="SUBJECT"):rt.reserve(gid,"c1",actor=("execution_plane","other"),command_id="wrong-subject")
+        with pytest.raises(AuthorityViolation):rt.reserve(gid,"c1",actor=GOV,command_id="wrong-plane")
+        wrongpub=Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+        bad=RuntimeService(store,manifest_phase_verifier=ApprovalVerifier(trusted_public_key=wrongpub,
+                expected_key_digest=digest(wrongpub)),manifest_phase_commit=COMMIT,manifest_phase_clock=lambda:clock[0])
+        with pytest.raises(ManifestDenied,match="HOST_IDENTITY"):bad.manifest_phase_runtime().reserve(gid,"c1",actor=ACTOR,command_id="wrong-key")
+        assert store.head_sequence()==head
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve")
+        clock[0]=EXPIRES
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied):rt.start(gid,"c1",actor=ACTOR,command_id="expired")
+        assert store.head_sequence()==head
+        rt.pause(gid,actor=GOV,command_id="pause")
+        rt.recover(gid,actor=GOV,command_id="recover")
+        assert store.require_state(stream_id(gid))["liability"]=={"tokens":0,"cost_units":0}
+        assert full_replay(store).aggregates[stream_id(gid)]==store.require_state(stream_id(gid))
+
+def test_lease_refusal_start_order_and_revocation():
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store,parallel=True)
+        issue(svc,i,g,opts); rt=attach(svc,g,opts); gid=g["grantId"]
+        lease=dict(schemaVersion="1.0.0",leaseId="synthetic-phase-lease",grantId=gid,missionId=i["missionId"],
+            taskId=i["taskId"],executionContextId="fixture",operations=[OPERATION],scope=SCOPE,
+            validFrom=utc_timestamp(ISSUED),validUntil=utc_timestamp(EXPIRES),activatedAt=utc_timestamp(ISSUED))
+        head=store.head_sequence()
+        with pytest.raises(AuthorityViolation):
+            svc.activate_lease(lease,meta("lease-denied",*GOV))
+        assert store.head_sequence()==head
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve1")
+        rt.reserve(gid,"c2",actor=ACTOR,command_id="reserve2")
+        with pytest.raises(ManifestDenied,match="START_ORDER"):
+            rt.start(gid,"c2",actor=ACTOR,command_id="out-of-order")
+        rt.start(gid,"c1",actor=ACTOR,command_id="start1")
+        rev=dict(schemaVersion="1.0.0",revocationId="revoke-synthetic",targetKind="grant",targetId=gid,
+                 reason="fixture",revokedBy={"kind":GOV[0],"actorId":GOV[1]},revokedAt=utc_timestamp(ISSUED))
+        svc.revoke(gid,rev,meta("revoke-g",*GOV))
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied,match="MEA_PHASE_GRANT"):
+            rt.start(gid,"c2",actor=ACTOR,command_id="revoked-start")
+        assert store.head_sequence()==head
+        rt.recover(gid,actor=GOV,command_id="recovery-after-revoke")
+        s=store.require_state(stream_id(gid))
+        assert s["attempts"]["c2"]["state"]=="never_dispatched_proven"
+        assert s["liability"]=={"tokens":10,"cost_units":100}
+        assert full_replay(store).aggregates[stream_id(gid)]==s
+
+def test_precommit_clock_fault_rolls_back_and_fences():
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts);gid=g["grantId"]
+        values=iter([ISSUED,ISSUED+1])
+        rt.clock=lambda:next(values)
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied,match="CLOCK_CHANGED"):
+            rt.reserve(gid,"c1",actor=ACTOR,command_id="clock-fault")
+        assert store.head_sequence()==head
+        assert not store.require_state(stream_id(gid))["attempts"]
+        rt.clock=lambda:ISSUED+1
+        with pytest.raises(ManifestDenied,match="STORAGE_FENCED"):
+            rt.reserve(gid,"c1",actor=ACTOR,command_id="fenced")
+        rt.recover(gid,actor=GOV,command_id="recover")
+        assert store.require_state(stream_id(gid))["paused"]
+        assert full_replay(store).aggregates[stream_id(gid)]==store.require_state(stream_id(gid))

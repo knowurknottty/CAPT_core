@@ -95,6 +95,8 @@ def _apply(state: ReplayState, envelope: Dict[str, Any]) -> None:
         or (isinstance(envelope_type, str) and envelope_type in MEETING_EVENT_TYPES)
     ):
         raise IntegrityViolation("private meeting events require meeting-only replay")
+    if stream_id.startswith("manifest_phase-") != event_type.startswith("ManifestPhase"):
+        raise IntegrityViolation("manifest phase event/stream mismatch")
     current = state.aggregates.get(stream_id)
 
     _CREATION_EVENTS = (
@@ -117,6 +119,7 @@ def _apply(state: ReplayState, envelope: Dict[str, Any]) -> None:
         "CloudflareResourceBindingCreated",
         "ToolExecutionPrepared",
         "OfflineProbeAccountOpened",
+        "ManifestPhaseAttached",
     )
     if event_type not in _CREATION_EVENTS and current is None:
         # A mutation event on a stream with no prior state means the ledger is
@@ -130,7 +133,11 @@ def _apply(state: ReplayState, envelope: Dict[str, Any]) -> None:
         assert current is not None  # guaranteed by the guard above
         return current
 
-    if event_type.startswith("OfflineProbe"):
+    if event_type.startswith("ManifestPhase"):
+        from .manifest_phase_runtime import validate_context, reduce_event
+        validate_context(current,envelope,state.aggregates.get)
+        nxt=reduce_event(current,payload)
+    elif event_type.startswith("OfflineProbe"):
         from .manifest_probe_runtime import STREAM, reduce_event, validate_context
         if stream_id != STREAM:
             raise IntegrityViolation("offline probe stream mismatch")

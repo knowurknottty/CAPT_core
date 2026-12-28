@@ -81,7 +81,12 @@
         "OfflineProbeWireChunk",
         "OfflineProbeHTTPObservation",
         "OfflineProbeSettled",
-        "OfflineProbePaused"
+        "OfflineProbePaused",
+        "ManifestPhaseAttached",
+        "ManifestPhaseReserved",
+        "ManifestPhaseStarted",
+        "ManifestPhaseRecovered",
+        "ManifestPhasePaused"
       ]
     },
     "EventPayload": {
@@ -89,6 +94,205 @@
       "description": "Discriminated union on eventType. Ledger Finding C: no arbitrary event payload is permitted.",
       "x-discriminator": "eventType",
       "oneOf": [
+        {
+          "title": "ManifestPhaseAttachedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "nowEpoch",
+            "actorId",
+            "accountId",
+            "manifestBase64",
+            "scheduleBase64",
+            "callListBase64",
+            "manifestDigest",
+            "runningCommit",
+            "operatorKeyDigest",
+            "operatorPublicKey",
+            "signature"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "ManifestPhaseAttached"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 253402300799
+            },
+            "actorId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "accountId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "manifestBase64": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 44739244
+            },
+            "scheduleBase64": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 44739244
+            },
+            "callListBase64": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 44739244
+            },
+            "manifestDigest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "runningCommit": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "operatorKeyDigest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "operatorPublicKey": {
+              "type": "string",
+              "minLength": 44,
+              "maxLength": 44
+            },
+            "signature": {
+              "type": "string",
+              "minLength": 88,
+              "maxLength": 88
+            }
+          }
+        },
+        {
+          "title": "ManifestPhaseReservedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "nowEpoch",
+            "attemptId"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "ManifestPhaseReserved"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 253402300799
+            },
+            "attemptId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          }
+        },
+        {
+          "title": "ManifestPhaseStartedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "nowEpoch",
+            "attemptId"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "ManifestPhaseStarted"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 253402300799
+            },
+            "attemptId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          }
+        },
+        {
+          "title": "ManifestPhaseRecoveredPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "nowEpoch"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "ManifestPhaseRecovered"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 253402300799
+            }
+          }
+        },
+        {
+          "title": "ManifestPhasePausedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "nowEpoch"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "ManifestPhasePaused"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 253402300799
+            }
+          }
+        },
         {
           "title": "OfflineProbeAccountOpenedPayload",
           "type": "object",
