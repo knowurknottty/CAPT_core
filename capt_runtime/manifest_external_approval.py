@@ -72,6 +72,10 @@ class ApprovalVerifier:
         object.__setattr__(self,"_fingerprint",expected_key_digest)
         object.__setattr__(self,"_key",Ed25519PublicKey.from_public_bytes(trusted_public_key))
 
+    @property
+    def key_digest(self):
+        return self._fingerprint
+
     def verify(self, context: ApprovalContext, *, signature_b64: str, now_epoch: int):
         """Return a non-secret proof receipt, or deny without changing state."""
         now=_integer(now_epoch,1,253402300799)

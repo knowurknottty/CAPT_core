@@ -8,6 +8,8 @@ external approval verifier, never data authored by the study driver.
 from __future__ import annotations
 
 import json
+import base64
+import binascii
 from .contracts import canonical_json
 from .manifest_execution_contract import _require, _string, _SHA, digest
 from .manifest_probe_authority import manifest_bytes, utc_timestamp, PROVIDER_CAPABILITY
@@ -31,6 +33,18 @@ def provider_manifest_bytes(plan, *, approval_key_digest, **context):
 
 def provider_commitment(raw, manifest_id):
     return {"kind":KIND,"digest":digest(raw),"reference":_string(manifest_id)}
+
+
+def provider_proof_commitment(signature_b64,grant_id):
+    _require(type(signature_b64) is str and len(signature_b64)==88,"MEA_APPROVAL_SIGNATURE")
+    try:
+        signature=base64.b64decode(signature_b64,validate=True)
+    except (ValueError,binascii.Error) as exc:
+        from .manifest_execution_contract import ManifestDenied
+        raise ManifestDenied("MEA_APPROVAL_SIGNATURE") from exc
+    _require(len(signature)==64 and base64.b64encode(signature).decode("ascii")==signature_b64,
+             "MEA_APPROVAL_SIGNATURE")
+    return {"kind":"manhattan.operator-proof.v1","digest":digest(signature),"reference":_string(grant_id)}
 
 
 def verify_provider_manifest(raw, *, call_bytes, prompt_bytes, settings_bytes, model_key, provider_name,
@@ -61,7 +75,7 @@ def verify_provider_authority(*, raw, grant, approval, trusted_verifier, signatu
              and m.get("provider_origin")=="https://openrouter.ai"
              and m.get("transport")=="direct-https-v1","R0_PROVIDER_MANIFEST_KIND")
     _require(m["code_commit"]==running_commit,"R0_RUNNING_COMMIT")
-    bindings=[provider_commitment(raw,m["manifest_id"])]
+    bindings=[provider_commitment(raw,m["manifest_id"]),provider_proof_commitment(signature_b64,grant["grantId"])]
     _require(grant.get("capabilityId")==PROVIDER_CAPABILITY and approval.get("requestedCapability")==PROVIDER_CAPABILITY
              and grant.get("operations")==approval.get("operations")==[OPERATION]
              and grant.get("scope")==approval.get("scope")==SCOPE

@@ -41,8 +41,12 @@ def _now_rfc3339() -> str:
 class RuntimeService(object):
     """Command surface for the M0-A runtime."""
 
-    def __init__(self, store: EventStore) -> None:
+    def __init__(self, store: EventStore, *, provider_approval_verifier=None,
+                 provider_running_commit=None, provider_clock=None) -> None:
         self.store = store
+        self._provider_approval_verifier = provider_approval_verifier
+        self._provider_running_commit = provider_running_commit
+        self._provider_clock = provider_clock
 
     # -- helpers -----------------------------------------------------------
 
@@ -867,6 +871,66 @@ class RuntimeService(object):
         return self._find_policy_decision(policy_decision_id) is not None
 
     def issue_grant_from_human_approval(
+        self, request_id: str, grant: Dict[str, Any], metadata: Dict[str, Any],
+        *, use_id: str, now: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from .manifest_probe_authority import PROVIDER_CAPABILITY
+        require("CapabilityGrant", grant)
+        require("CommandMetadata", metadata)
+        require_authority("issue_grant", metadata["actor"]["kind"])
+        if grant["capabilityId"] == PROVIDER_CAPABILITY:
+            raise AuthorityViolation("MANHATTAN_PROVIDER_GRANT_NOT_ENABLED")
+        return self._issue_grant_from_human_approval(request_id, grant, metadata, use_id=use_id, now=now)
+
+    def issue_provider_probe_grant(
+        self, request_id, grant, metadata, *, use_id, manifest_raw, signature_b64,
+        call_bytes, prompt_bytes, settings_bytes, model_key, provider_name, expected_precision,
+        accepted_model_names=None, deadline_ceiling_seconds=10800,
+    ):
+        """Trusted-host-only exact, signed provider authorization transfer.
+
+        No endpoint is exposed to the driver. A default RuntimeService cannot
+        issue one. This method transfers authority only, never connects or
+        sends. Provider-mode attach and stream execution are separate gates.
+        """
+        import json
+        from .manifest_external_approval import ApprovalVerifier
+        from .manifest_execution_contract import _require
+        from .manifest_probe_authority import utc_timestamp
+        from .manifest_provider_authority import verify_provider_manifest, verify_provider_authority
+        require("CapabilityGrant",grant)
+        require("CommandMetadata",metadata)
+        require_authority("issue_grant",metadata["actor"]["kind"])
+        verifier=self._provider_approval_verifier
+        _require(type(verifier) is ApprovalVerifier and callable(self._provider_clock),
+                 "R0_PROVIDER_HOST_NOT_CONFIGURED")
+        with self.store.authority_section():
+            now_epoch=self._provider_clock()
+            now=utc_timestamp(now_epoch)
+            m=json.loads(manifest_raw)
+            _require(now==metadata["issuedAt"]==grant["issuedAt"]==grant["validFrom"],
+                     "R0_PROVIDER_ISSUE_TIME")
+            approval=self.store.require_state(HumanApprovalAggregate.stream_id(request_id))
+            commitments=approval.get("externalCommitments") or []
+            _require(len(commitments)==2,"R0_PROVIDER_APPROVAL_BINDING")
+            verify_provider_manifest(manifest_raw,call_bytes=call_bytes,prompt_bytes=prompt_bytes,
+                settings_bytes=settings_bytes,model_key=model_key,provider_name=provider_name,
+                expected_precision=expected_precision,expected_digest=commitments[0]["digest"],
+                approval_key_digest=verifier.key_digest,manifest_id=m["manifest_id"],
+                code_commit=self._provider_running_commit,credential_identity=m["credential_identity"],
+                account_identity=m["account_identity"],expires_at_epoch=m["expires_at_epoch"],
+                max_open=m["max_open"],accepted_model_names=accepted_model_names,
+                deadline_ceiling_seconds=deadline_ceiling_seconds)
+            prospective=(approval if approval["state"]=="consumed" else
+                         HumanApprovalAggregate.consume(approval,use_id,now))
+            verify_provider_authority(raw=manifest_raw,grant=CapabilityAggregate.grant(grant),
+                approval=prospective,trusted_verifier=verifier,signature_b64=signature_b64,
+                running_commit=self._provider_running_commit,expected_actor_id=grant["subject"]["actorId"],
+                now_epoch=now_epoch)
+            _require(self._provider_clock()==now_epoch,"R0_PROVIDER_ISSUE_CLOCK_CHANGED")
+            return self._issue_grant_from_human_approval(request_id,grant,metadata,use_id=use_id,now=now)
+
+    def _issue_grant_from_human_approval(
         self,
         request_id: str,
         grant: Dict[str, Any],
@@ -885,9 +949,6 @@ class RuntimeService(object):
         require("CapabilityGrant", grant)
         require("CommandMetadata", metadata)
         require_authority("issue_grant", metadata["actor"]["kind"])
-        from .manifest_probe_authority import PROVIDER_CAPABILITY
-        if grant["capabilityId"] == PROVIDER_CAPABILITY:
-            raise AuthorityViolation("MANHATTAN_PROVIDER_GRANT_NOT_ENABLED")
         expected_fingerprint = commands.fingerprint(
             "issue_grant_from_human_approval",
             {"requestId": request_id, "grant": grant, "useId": use_id},
@@ -1140,8 +1201,8 @@ class RuntimeService(object):
 
         stream = CapabilityAggregate.stream_id(lease["grantId"])
         expected = self.store.aggregate_version(stream)
-        from .manifest_probe_authority import CAPABILITY
-        if self.store.require_state(stream).get("capabilityId") == CAPABILITY:
+        from .manifest_probe_authority import CAPABILITY, PROVIDER_CAPABILITY
+        if self.store.require_state(stream).get("capabilityId") in {CAPABILITY, PROVIDER_CAPABILITY}:
             raise AuthorityViolation("OFFLINE_PROBE_GENERIC_LEASE_FORBIDDEN")
         state = CapabilityAggregate.activate_lease(
             self.store.require_state(stream), lease

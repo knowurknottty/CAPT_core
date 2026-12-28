@@ -11,7 +11,7 @@ from capt_runtime.manifest_execution_contract import ManifestDenied,digest
 from capt_runtime.manifest_external_approval import ApprovalContext,ApprovalVerifier,approval_message
 from capt_runtime.manifest_probe_authority import manifest_bytes,utc_timestamp,PROVIDER_CAPABILITY
 from capt_runtime.manifest_provider_authority import (provider_manifest_bytes,verify_provider_manifest,provider_commitment,
-    verify_provider_authority,OPERATION,SCOPE,CONDITIONS)
+    verify_provider_authority,provider_proof_commitment,OPERATION,SCOPE,CONDITIONS)
 from capt_runtime.manifest_route_probe import compile_probe_plan
 from test_manifest_route_probe import sources
 from test_manifest_probe_authority import COMMIT,ISSUED,EXPIRES
@@ -26,10 +26,10 @@ def setup():
                  account_identity="fixture-account",expires_at_epoch=EXPIRES,max_open=96)
     key=Ed25519PrivateKey.generate(); public=key.public_key().public_bytes_raw()
     raw=provider_manifest_bytes(plan,approval_key_digest=digest(public),**context)
-    bind=[provider_commitment(raw,context["manifest_id"])]
     sigcontext=ApprovalContext("R0",context["manifest_id"],raw,COMMIT,"fixture-grant","exec-cvw",
                     context["account_identity"],context["credential_identity"],ISSUED,EXPIRES)
     sig=base64.b64encode(key.sign(approval_message(sigcontext,operator_public_key=public))).decode()
+    bind=[provider_commitment(raw,context["manifest_id"]),provider_proof_commitment(sig,"fixture-grant")]
     g=dict(grantId="fixture-grant",capabilityId=PROVIDER_CAPABILITY,operations=[OPERATION],
            scope=copy.deepcopy(SCOPE),conditions=copy.deepcopy(CONDITIONS),externalCommitments=bind,
            grantState="granted",revocation=None,lease=None,subjectActorId="exec-cvw",maxUses=99,
