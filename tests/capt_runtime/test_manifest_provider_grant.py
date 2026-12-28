@@ -190,7 +190,7 @@ def test_provider_preflight_denials_without_dns(tmp_path,monkeypatch):
         assert store.require_state(STREAM)["phases"][g]["attempts"][c]["state"]=="reserved"
 
 
-@pytest.mark.parametrize("variant",["valid","success-record","success-record-mismatch","success-record-wrong-id","pause","rotate-before-send","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp","lookup-sweep","lookup-auto","reopen","reopen-credit","connect-retry","connect-fail","dns-retry","retry-pause"])
+@pytest.mark.parametrize("variant",["valid","success-record","success-record-sweep","success-record-unavailable","success-record-mismatch","success-record-wrong-id","pause","rotate-before-send","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp","lookup-sweep","lookup-auto","reopen","reopen-credit","connect-retry","connect-fail","dns-retry","retry-pause"])
 def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monkeypatch,variant):
     """Actual credential, request writer, TLS, SSE and ledger; no TCP qualification.
 
@@ -269,6 +269,8 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
         connect_count=[]; dns_count=[]
         def connect(req,resolution,*,deadline):
             connect_count.append(1)
+            if variant=="success-record-unavailable" and threads:
+                raise ConnectionResetError("synthetic lookup preconnect failure")
             if variant=="connect-fail" or (variant in {"connect-retry","retry-pause"} and len(connect_count)==1):
                 if variant=="retry-pause": rt.pause(g,actor=gov,command_id="pause-during-retry")
                 raise ConnectionResetError("synthetic before TLS")
@@ -394,7 +396,34 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
             assert receipt["ending"]=="valid"
             with pytest.raises(ManifestDenied,match="HTTP_LOOKUP_AUTHORITY"):
                 rt.execute_provider_lookup(g,c,actor=actor,command_id="not-governance")
-            result=rt.execute_provider_lookup(g,c,actor=gov,command_id="success-record")
+            if variant=="success-record-unavailable":
+                from capt_runtime.manifest_provider_supervisor import ProviderPhaseSupervisor
+                sup=ProviderPhaseSupervisor(rt,grant_id=g,actor_id=actor[1],governance_actor_id=gov[1],
+                                            compiled_plan=plan,collect_success_records=True)
+                sup.start(start_sweeper=False)
+                try:
+                    h0=store.head_sequence()
+                    for _ in range(3):
+                        sup._last_lookup_attempt[c]=-float("inf")  # synthetic cadence witness
+                        assert sup.sweep_once()==((c,"unavailable"),)
+                    sup._last_lookup_attempt[c]=-float("inf")
+                    assert sup.sweep_once()==()
+                    assert len(connect_count)==4 and len(threads)==1 and store.head_sequence()==h0
+                    assert full_replay(store).aggregates[STREAM]==store.require_state(STREAM)
+                finally:assert sup.stop()
+                return
+            if variant=="success-record-sweep":
+                from capt_runtime.manifest_provider_supervisor import ProviderPhaseSupervisor
+                sup=ProviderPhaseSupervisor(rt,grant_id=g,actor_id=actor[1],governance_actor_id=gov[1],
+                                             compiled_plan=plan,collect_success_records=True)
+                sup.start(start_sweeper=False)
+                try:
+                    assert sup.sweep_once()==((c,"observed"),)
+                    assert sup.sweep_once()==()
+                    result=store.require_state(STREAM)["phases"][g]["attempts"][c]["http"]["lookupAttempts"][-1]
+                finally:assert sup.stop()
+            else:
+                result=rt.execute_provider_lookup(g,c,actor=gov,command_id="success-record")
             for thread in threads: thread.join(6)
             assert not errors and received==[body,b""]
             state=store.require_state(STREAM)

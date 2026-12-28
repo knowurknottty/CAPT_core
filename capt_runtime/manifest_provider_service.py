@@ -136,7 +136,7 @@ def load_supervisor(root,store):
     # pin first; active grant and credential checks follow recovery.
     _require(verifier.key_digest==m["approval_key_digest"],"R0_PROVIDER_APPROVAL_KEY")
     supervisor=ProviderPhaseSupervisor(runtime,grant_id=config["grantId"],actor_id=config["actorId"],
-        governance_actor_id=config["governanceActorId"],compiled_plan=plan)
+        governance_actor_id=config["governanceActorId"],compiled_plan=plan,collect_success_records=True)
     return config,supervisor
 
 
