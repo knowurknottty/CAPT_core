@@ -7,6 +7,7 @@ import base64
 import binascii
 from dataclasses import asdict
 from .. import provider_http_evidence as http
+from .. import manifest_native_record_wait as native_wait
 from types import MappingProxyType
 
 from ..manifest_execution_contract import ManifestDenied, Liability, _SHA, _integer, _require, _string, digest
@@ -62,11 +63,23 @@ def _http_wait(a):
     return http.ErrorWait(**dict(raw, head=http.HTTPHead(**raw["head"]))) if raw else None
 
 
+def _native_wait(attempt):
+    raw = attempt.get("http", {}).get("nativeRecordWait")
+    return native_wait.NativeRecordWait(**raw) if raw else None
+
+
 def _history(phase):
-    return {i: ProbeAttempt(a["state"], a["reportedTokens"],
-                            w.cost_units if (w := _http_wait(a)) and w.cost_settleable else a["reportedCostUnits"],
-                            bool(w and w.cost_settleable))
-            for i, a in phase["attempts"].items()}
+    result = {}
+    for i, a in phase["attempts"].items():
+        w = _http_wait(a)
+        n = _native_wait(a)
+        state = a["state"]
+        if n and state == "passed" and n.outcome != "passed":
+            state = "record_wait" if n.outcome == "pending" else "failed"
+        result[i] = ProbeAttempt(state, a["reportedTokens"],
+                                 w.cost_units if w and w.cost_settleable else a["reportedCostUnits"],
+                                 bool(w and w.cost_settleable))
+    return result
 
 
 def phase_liability(phase) -> Liability:
@@ -97,6 +110,18 @@ def phase_liability(phase) -> Liability:
         if "wire" in a:
             tokens = max(tokens, a["wire"]["observedTokens"] or 0)
             cost = max(cost, a["wire"]["observedCostUnits"] or 0)
+        n = _native_wait(a)
+        if n:
+            # Pending or missing record leaves the full hold. Complete
+            # observations can never shrink below prior observed maxima.
+            if n.outcome in {"pending", "missing"}:
+                tokens=max(tokens,c.token_limit)
+                cost=max(cost,c.max_cost_units)
+            tokens=max(tokens,n.held_tokens or 0)
+            cost=max(cost,n.held_cost or 0)
+            t+=tokens
+            u+=cost
+            continue
         for record in a.get("http",{}).get("lookupAttempts",[]):
             evidence=record.get("evidence")
             if evidence:
@@ -302,7 +327,7 @@ def reduce_event(current, event):
             elif refusal == "request_refusal":
                 _stop_phase(p, plan, refusal)
             usage = observed["usage"]
-            if (usage is not None and usage["cost"] is not None and
+            if (m.get("native_count_binding") is None and usage is not None and usage["cost"] is not None and
                     usage["cost"] > usage["prompt"] * c.prompt_rate_units + usage["completion"] * c.completion_rate_units):
                 _stop_phase(p, plan, "price_overrun", "not_sent_gate_failed" if c.role == "probe" else "not_sent_phase_ended")
             if ((observed["model"] is not None and observed["model"] not in m["accepted_model_names"])
@@ -369,7 +394,8 @@ def reduce_event(current, event):
                 _require(tokens is None and cost is None, "R0_UNKNOWN_USAGE_REQUIRED")
             overrun = ((tokens is not None and tokens > c.token_limit) or
                        (cost is not None and cost > c.max_cost_units))
-            rate_overrun = tokens is not None and cost is not None and cost * c.token_limit > tokens * c.max_cost_units
+            rate_overrun = (m.get("native_count_binding") is None and tokens is not None and cost is not None
+                            and cost * c.token_limit > tokens * c.max_cost_units)
             _require(not (overrun or rate_overrun) or outcome != "passed", "R0_OVERRUN_PASS")
             # Legacy outcome is the qualification verdict, not C15's ending.
             # Both are derived on replay; completed responses can fail route checks.
@@ -386,6 +412,12 @@ def reduce_event(current, event):
                                outputTokens=(u["completion"] - reasoning if reasoning is not None else None))
             attempt.update(state=outcome, reportedTokens=tokens, reportedCostUnits=cost,
                            receipt=receipt)
+            if (m.get("native_count_binding") is not None and ending=="valid"
+                    and attempt.get("http",{}).get("providerTransport")):
+                generation=receipt.get("generationId")
+                if type(generation) is str and http.GENERATION_ID.fullmatch(generation):
+                    attempt["http"]["nativeRecordWait"]=asdict(native_wait.start_wait(generation,ended_epoch=now))
+                receipt["probePassed"]=False
             _require(i not in p["dispositions"], "R0_DUPLICATE_DISPOSITION")
             p["dispositions"][i] = ending
             if event.get("grantStateAtSettlement") == "revoked":
@@ -431,6 +463,17 @@ def _successful_lookup_id(attempt):
     return None
 
 
+def _native_observation(p,plan,c,attempt,n):
+    attempt["http"]["nativeRecordWait"]=asdict(n)
+    attempt["receipt"]["probePassed"]=(attempt["state"]=="passed" and n.outcome=="passed")
+    if n.stop_model or (c.role=="probe" and n.outcome in {"failed","missing"}):
+        _stop_phase(p,plan,"native_record_"+n.outcome,
+                    "not_sent_gate_failed" if c.role=="probe" else "not_sent_phase_ended")
+    if ((n.held_tokens is not None and n.held_tokens>c.token_limit)
+            or (n.held_cost is not None and n.held_cost>c.max_cost_units)):
+        p["overrun"]=True
+
+
 def _http_observation(state, p, plan, c, attempt, event, now):
     """Versioned scratch-only observations; endings and cost derived on replay."""
     _require("http" in attempt and now >= p["lastEpoch"], "HTTP_LEDGER_STATE")
@@ -455,6 +498,8 @@ def _http_observation(state, p, plan, c, attempt, event, now):
         fields["lookup_start"] = {"lookupSequence", "lookupRequestDigest", "tlsPeerDigest"}
         fields["lookup_result"] = {"lookupSequence", "lookupStatus", "dataBase64", "bodyComplete"}
         fields["lookup_abandon"] = {"lookupSequence"}
+        if _native_wait(attempt) is not None:
+            fields["native_expire"] = set()
         if h.get("providerTransport"):
             fields["lookup_start"] |= {"publicHeaderDigest","accountIdentity","credentialIdentity",
                                        "tlsHost","tlsVersion"}
@@ -465,12 +510,21 @@ def _http_observation(state, p, plan, c, attempt, event, now):
              {"eventType", "grantId", "attemptId", "nowEpoch", "observation"}, "HTTP_EVENT_FIELDS")
     w = _http_wait(attempt)
     prior_stop=w.stop_scope if w else None
+    n = _native_wait(attempt)
+    if kind == "native_expire":
+        _require(n is not None and n.outcome=="pending" and now>=n.cutoff_epoch,
+                 "J13_RECORD_WAIT_NOT_DUE")
+        _native_observation(p,plan,c,attempt,native_wait.expire(n,now=now))
+        return
     if kind == "lookup_start":
         success_id=_successful_lookup_id(attempt)
         generation=w.generation_id if w else success_id
         _require(generation is not None and h["request"] is not None,"HTTP_LOOKUP_STATE")
         entries = h["lookupAttempts"]
-        _require(not success_id or not entries,"HTTP_LOOKUP_CADENCE")
+        _require(n is not None or not success_id or not entries,"HTTP_LOOKUP_CADENCE")
+        if n is not None:
+            n=native_wait.begin_lookup(n,now=now)
+            _require(n.sequence==event["lookupSequence"],"J13_RECORD_LOOKUP_SEQUENCE")
         _require(len(entries) < 256 and event["lookupSequence"] == len(entries)+1
                  and (not entries or (entries[-1]["outcome"] is not None and now >= entries[-1]["epoch"]+5)),
                  "HTTP_LOOKUP_CADENCE")
@@ -491,6 +545,33 @@ def _http_observation(state, p, plan, c, attempt, event, now):
             _require(event["lookupRequestDigest"] == digest(lookup_frame(w.generation_id))
                      and event["tlsPeerDigest"] == h["request"]["tlsPeerDigest"], "HTTP_LOOKUP_IDENTITY")
         entries.append(entry)
+        if n is not None:
+            attempt["http"]["nativeRecordWait"]=asdict(n)
+        return
+    if kind in {"lookup_result","lookup_abandon"} and n is not None:
+        entries=h["lookupAttempts"]
+        _require(bool(entries) and entries[-1]["sequence"]==event["lookupSequence"]
+                 and entries[-1]["outcome"] is None,"HTTP_LOOKUP_STATE")
+        entry=entries[-1]
+        if kind=="lookup_abandon":
+            n=native_wait.abandon_lookup(n,now=now,sequence=event["lookupSequence"])
+            entry.update(outcome="abandoned",resultEpoch=now)
+        else:
+            raw=_http_bytes(event["dataBase64"])
+            from ..manifest_prompt_counts import project_count_binding
+            m,_=project(p["manifestRaw"])
+            counts=project_count_binding(m["native_count_binding"],plan)
+            n,evidence=native_wait.observe_lookup(n,sequence=event["lookupSequence"],now=now,
+                status=event["lookupStatus"],raw=raw,body_complete=event["bodyComplete"],
+                count_record=counts[c.invocation_id],plan=plan,
+                stream_usage=attempt["wire"]["usage"] or {},stream_cost=attempt["reportedCostUnits"])
+            entry.update(status=event["lookupStatus"],bodyComplete=event["bodyComplete"],
+                         responseDigest=digest(raw),resultEpoch=now,
+                         outcome=("success_record" if evidence and evidence["recordComplete"] else
+                                  "partial_record" if evidence else "unqualified"))
+            if evidence is not None:
+                entry["evidence"]=evidence
+        _native_observation(p,plan,c,attempt,n)
         return
     if kind in {"lookup_result","lookup_abandon"} and _successful_lookup_id(attempt):
         entries=h["lookupAttempts"]

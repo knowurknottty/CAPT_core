@@ -317,7 +317,8 @@ def decision(w, manifest, call, fault=None):
         # byte-to-token heuristic: actual local tokenizer reconciliation is
         # a separate gate. Keep liability until trustworthy usage arrives.
         return "failed", None, None, evidence, "usage_content_conflict"
-    if u["cost"] > u["prompt"] * call.prompt_rate_units + u["completion"] * call.completion_rate_units:
+    if (manifest.get("native_count_binding") is None and
+            u["cost"] > u["prompt"] * call.prompt_rate_units + u["completion"] * call.completion_rate_units):
         return "failed", u["total"], u["cost"], evidence, "price_overrun"
     valid = (w["generationId"] is not None and w["model"] in manifest["accepted_model_names"]
              and w["provider"] in manifest["accepted_provider_names"]  # approved names, no real precision proof
