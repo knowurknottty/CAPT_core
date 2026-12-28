@@ -135,7 +135,7 @@ def test_provider_cannot_attach_offline_budget():
         assert store.head_sequence()==head and not store.require_state(STREAM)["phases"]
 
 
-def _reserved_provider(store, root):
+def _reserved_provider(store, root, *, reserve_first=True):
     from capt_runtime.aggregates.offline_probe import project
     svc,i,g,opts=provision(store)
     svc.issue_provider_probe_grant(i["requestId"],g,grant_meta("provider-grant",g,"fixture-use"),**opts)
@@ -155,7 +155,8 @@ def _reserved_provider(store, root):
     plan=compile_probe_plan(call_bytes=c,prompt_bytes=p,settings_bytes=s,expected_call_hash=digest(c),
         expected_prompt_hash=digest(p),expected_settings_hash=digest(s),model_key="FIX",provider_name="Fixture",expected_precision="fp8")
     call_id=next(iter(plan.calls))
-    rt.reserve(g["grantId"],call_id,actor=actor,command_id="provider-reserve")
+    if reserve_first:
+        rt.reserve(g["grantId"],call_id,actor=actor,command_id="provider-reserve")
     return rt,g["grantId"],call_id,plan,secret,actor,gov
 
 
@@ -179,7 +180,7 @@ def test_provider_preflight_denials_without_dns(tmp_path,monkeypatch):
         assert store.require_state(STREAM)["phases"][g]["attempts"][c]["state"]=="reserved"
 
 
-@pytest.mark.parametrize("variant",["valid","pause","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp"])
+@pytest.mark.parametrize("variant",["valid","pause","lookup","lookup-expired","lookup-wrong-key","lookup-late","lookup-tcp","lookup-sweep","lookup-auto"])
 def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monkeypatch,variant):
     """Actual credential, request writer, TLS, SSE and ledger; no TCP qualification.
 
@@ -315,7 +316,25 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
             else:
                 if variant=="lookup-late":
                     rt.clock=lambda:ISSUED+600
-                result=rt.execute_provider_lookup(g,c,actor=gov,command_id="lookup")
+                if variant in {"lookup-sweep","lookup-auto"}:
+                    from capt_runtime.manifest_provider_supervisor import ProviderPhaseSupervisor
+                    supervisor=ProviderPhaseSupervisor(rt,grant_id=g,actor_id=actor[1],
+                        governance_actor_id=gov[1],compiled_plan=plan)
+                    supervisor.start(start_sweeper=variant=="lookup-auto")
+                    try:
+                        if variant=="lookup-sweep":
+                            assert supervisor.sweep_once()==((c,"observed"),)
+                        else:
+                            import time
+                            deadline=time.monotonic()+10
+                            while store.require_state(STREAM)["phases"][g]["attempts"][c]["state"]=="record_wait":
+                                assert time.monotonic()<deadline and not supervisor._worker_fault
+                                time.sleep(.02)
+                        result=store.require_state(STREAM)["phases"][g]["attempts"][c]["http"]["lookupAttempts"][-1]
+                    finally:
+                        assert supervisor.stop()
+                else:
+                    result=rt.execute_provider_lookup(g,c,actor=gov,command_id="lookup")
                 for thread in threads: thread.join(6)
                 assert len(threads)==2 and all(not t.is_alive() for t in threads) and not errors
                 assert received==[body,b""] and result["outcome"]=="record"
@@ -341,7 +360,7 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
         assert full_replay(store).aggregates[STREAM]==state
 
 
-@pytest.mark.parametrize("lane",["socketpair","tcp","prestart-pause","mixed"])
+@pytest.mark.parametrize("lane",["socketpair","tcp","prestart-pause","mixed","supervised"])
 def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
     """Three actual probe streams followed by 96 exact concurrent requests.
 
@@ -349,7 +368,7 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
     connection/response constructors only, retaining TLS, actual HTTP bytes,
     runtime send ownership, parsed results, and replay. No provider network.
     """
-    import socket,threading,ssl,json
+    import socket,threading,ssl,json,time
     from types import SimpleNamespace
     from capt_runtime import manifest_provider_runtime as pr,manifest_provider_transport as pt
     from capt_runtime.aggregates.offline_probe import STREAM,account_liability
@@ -357,9 +376,17 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
     from test_manifest_https_fixture import contexts
     from test_manifest_probe_stream import stream,frame
     with closing(EventStore(":memory:")) as store:
-        rt,g,c,plan,secret,actor,gov=_reserved_provider(store,tmp_path/"private")
+        rt,g,c,plan,secret,actor,gov=_reserved_provider(store,tmp_path/"private",reserve_first=lane!="supervised")
         client,server,der=contexts(tmp_path,hostname="openrouter.ai")
         server.num_tickets=0
+        supervisor=None
+        all_sent=threading.Event(); allow_reply=threading.Event()
+        if lane=="supervised":
+            from capt_runtime.manifest_provider_supervisor import ProviderPhaseSupervisor,BURST_ID
+            supervisor=ProviderPhaseSupervisor(rt,grant_id=g,actor_id=actor[1],governance_actor_id=gov[1],compiled_plan=plan)
+            supervisor.start(start_sweeper=False)
+            def dispatch(op,i):
+                return supervisor.dispatch({"op":op,"grantId":g,"callId":i})
         received={}; errors=[]; threads=[]; lock=threading.Lock()
         barrier=threading.Barrier(96,timeout=45)
         by_body={row.request_bytes:int(row.invocation_id.split("-")[-1]) for row in plan.calls.values()}
@@ -384,7 +411,11 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
                     with lock:
                         assert n not in received
                         received[n]=data
-                    if n>3: barrier.wait()
+                    if n>3:
+                        barrier.wait()
+                        if lane=="supervised":
+                            all_sent.set()
+                            assert allow_reply.wait(30)
                     gid=f"gen-fixture-{n:03}".encode()
                     raw_sse=stream(SimpleNamespace(plan=plan)).replace(b"gen-fixture-001",gid)
                     def http(status,b,ctype="application/json",extra=0):
@@ -450,17 +481,24 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
         try:
             for n in range(1,4):
                 i=f"fixture-{n}"
-                if n>1: rt.reserve(g,i,actor=actor,command_id=f"reserve-{n}")
-                result=rt.execute_provider_request(g,i,body=plan.calls[i].request_bytes,actor=actor,command_id=f"probe-{n}")
+                if supervisor:
+                    assert dispatch("run_probe",i)["status"]=="accepted"
+                    supervisor._worker.join(10)
+                    assert not supervisor._worker.is_alive()
+                    result=dispatch("receipt",i)["receipt"]
+                else:
+                    if n>1: rt.reserve(g,i,actor=actor,command_id=f"reserve-{n}")
+                    result=rt.execute_provider_request(g,i,body=plan.calls[i].request_bytes,actor=actor,command_id=f"probe-{n}")
                 assert result["probePassed"]
             entries=tuple((f"fixture-{n}",plan.calls[f"fixture-{n}"].request_bytes) for n in range(4,100))
-            for n,(i,_) in enumerate(entries,4): rt.reserve(g,i,actor=actor,command_id=f"reserve-{n}")
-            before=store.head_sequence()
-            with pytest.raises(ManifestDenied,match="R0_BURST_REQUIRED"):
-                rt.execute_provider_request(g,entries[0][0],body=entries[0][1],actor=actor,command_id="single-burst")
-            with pytest.raises(ManifestDenied,match="R0_BURST_BINDING"):
-                rt.execute_provider_burst(g,requests=entries[::-1],actor=actor,command_id="reversed")
-            assert store.head_sequence()==before and len(lookup_count)==3
+            if not supervisor:
+                for n,(i,_) in enumerate(entries,4): rt.reserve(g,i,actor=actor,command_id=f"reserve-{n}")
+                before=store.head_sequence()
+                with pytest.raises(ManifestDenied,match="R0_BURST_REQUIRED"):
+                    rt.execute_provider_request(g,entries[0][0],body=entries[0][1],actor=actor,command_id="single-burst")
+                with pytest.raises(ManifestDenied,match="R0_BURST_BINDING"):
+                    rt.execute_provider_burst(g,requests=entries[::-1],actor=actor,command_id="reversed")
+                assert store.head_sequence()==before and len(lookup_count)==3
             if lane=="prestart-pause":
                 start=rt.start
                 def paused_start(*a,**kw):
@@ -468,9 +506,28 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
                     if a[1]=="fixture-99": rt.pause(g,actor=gov,command_id="pause-before-release")
                     return result
                 monkeypatch.setattr(rt,"start",paused_start)
-            receipts=rt.execute_provider_burst(g,requests=entries,actor=actor,command_id="burst")
+            if supervisor:
+                assert dispatch("run_burst",BURST_ID)["status"]=="accepted"
+                assert not all_sent.is_set()
+                assert all_sent.wait(30)
+                assert dispatch("receipt","fixture-4")["status"]=="pending"
+                with pytest.raises(ManifestDenied,match="R0_IPC_WORKER_BUSY"):
+                    dispatch("run_burst",BURST_ID)
+                # Operator pause can commit even while all 96 possible sends
+                # are outstanding; in-flight receipts remain recoverable.
+                supervisor.pause()
+                allow_reply.set()
+                supervisor._worker.join(45)
+                assert not supervisor._worker.is_alive() and not supervisor._worker_fault
+                receipts=[dispatch("receipt",i)["receipt"] for i,_ in entries]
+                with pytest.raises(ManifestDenied,match="R0_IPC_ALREADY_USED"):
+                    dispatch("run_burst",BURST_ID)
+            else:
+                receipts=rt.execute_provider_burst(g,requests=entries,actor=actor,command_id="burst")
             assert len(receipts)==96 and len(lookup_count)==4
         finally:
+            allow_reply.set()
+            if supervisor: supervisor.stop(timeout=15)
             if listener is not None: listener.close()
             if acceptor is not None: acceptor.join(10)
             for t in threads: t.join(10)
@@ -498,3 +555,32 @@ def test_provider_joined_99_call_cohort(tmp_path,monkeypatch,lane):
             assert account_liability(state,"fixture-account").tokens==9900
         assert secret.decode() not in repr(state) and digest(secret) not in repr(state)
         assert full_replay(store).aggregates[STREAM]==state
+
+
+def test_provider_supervisor_startup_reconciles_first_admission_without_resend(tmp_path,monkeypatch):
+    from capt_runtime import manifest_provider_runtime as pr
+    from capt_runtime.aggregates.offline_probe import STREAM,account_liability
+    from capt_runtime.manifest_provider_supervisor import ProviderPhaseSupervisor,BURST_ID
+    # Emulates process death between durable first admission and worker launch.
+    with closing(EventStore(":memory:")) as store:
+        rt,g,c,plan,secret,actor,gov=_reserved_provider(store,tmp_path/"private")
+        monkeypatch.setattr(pr,"resolve_fixed_host",lambda **kw: pytest.fail("startup must not send"))
+        supervisor=ProviderPhaseSupervisor(rt,grant_id=g,actor_id=actor[1],
+            governance_actor_id=gov[1],compiled_plan=plan)
+        request={"op":"run_probe","grantId":g,"callId":c}
+        with pytest.raises(ManifestDenied,match="R0_SUPERVISOR_STATE"):
+            supervisor.dispatch(request)
+        supervisor.start(start_sweeper=False)
+        try:
+            state=store.require_state(STREAM); p=state["phases"][g]
+            assert p["paused"] and len(p["dispositions"])==99
+            assert p["attempts"][c]["receipt"]["ending"]=="reissue_exhausted"
+            assert account_liability(state,"fixture-account").tokens==0
+            head=store.head_sequence()
+            for req in (request,{"op":"run_burst","grantId":g,"callId":BURST_ID}):
+                with pytest.raises(ManifestDenied,match="R0_IPC_ALREADY_USED"):
+                    supervisor.dispatch(req)
+            assert supervisor.dispatch(dict(request,op="receipt"))["status"]=="recorded"
+            assert store.head_sequence()==head and full_replay(store).aggregates[STREAM]==state
+        finally:
+            assert supervisor.stop()

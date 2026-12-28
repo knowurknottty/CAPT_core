@@ -56,7 +56,7 @@ def write_frame(conn, obj, limit, deadline):
 
 def request(socket_path, op, grant_id, call_id, *, timeout=120.0):
     """Exactly one request on an AF_UNIX socket; never retry automatically."""
-    if op not in {"run_probe", "receipt"} or not 0 < timeout <= 86400:
+    if op not in {"run_probe", "run_burst", "receipt"} or not 0 < timeout <= 86400:
         raise ValueError("R0_IPC_CLIENT_ARGUMENT")
     deadline = time.monotonic() + timeout
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
