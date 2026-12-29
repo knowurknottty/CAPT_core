@@ -4,11 +4,11 @@
 // regenerate:     python3 contracts/tools/generate.py
 // drift check:    python3 contracts/tools/check_drift.py
 // schema version: 1.0.0
-// source digest:  sha256:aee8c552777d5063977a1c27aa083923dd6f6cc74d234ff4f315a868e6192024
+// source digest:  sha256:acfc62aed32e4011384c257c49af2b7e2861686a902f00102025edff8384306f
 //
 // The JSON Schema source is normative (ADR-0101). Edits made here are
 // erased on the next generation and will fail the CI drift check.
 
 export const CONTRACT_SCHEMA_VERSION = "1.0.0";
 export const RUNTIME_VERSION = "0.1.0";
-export const SOURCE_DIGEST = "sha256:aee8c552777d5063977a1c27aa083923dd6f6cc74d234ff4f315a868e6192024";
+export const SOURCE_DIGEST = "sha256:acfc62aed32e4011384c257c49af2b7e2861686a902f00102025edff8384306f";

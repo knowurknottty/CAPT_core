@@ -10,7 +10,9 @@ import base64
 from ..manifest_execution_contract import ManifestDenied, _require, _integer, _string, digest, load_manifest, Liability
 from ..contracts import canonical_json
 from .. import manifest_phase_wire as wire
-from ..manifest_phase_settlement import canonical_artifact
+from ..manifest_phase_settlement import canonical_artifact, artifact_receipt, ARTIFACT_TOKEN_CEILING, check_receipt, ArtifactReceipt
+from ..manifest_phase_sources import verify_task
+from ..manifest_validation_host import CHECK_STOP, CHECK_FAULTS
 from ..manifest_execution_admission import Attempt, evaluate_admission, OPEN, REISSUABLE, REISSUE_WINDOW_SECONDS
 
 KIND_STREAM="manhattan_offline_phase"
@@ -22,6 +24,8 @@ EVENTS={
     "ManifestPhaseWireChunk":"manifest_phase_observe",
     "ManifestPhaseWireClosed":"manifest_phase_observe",
     "ManifestPhaseArtifactShapeObserved":"manifest_phase_observe",
+    "ManifestPhaseValidationObserved":"manifest_phase_observe",
+    "ManifestPhaseArtifactSettled":"manifest_phase_observe",
     "ManifestPhaseRecovered":"manifest_phase_recover",
     "ManifestPhasePaused":"manifest_phase_pause",
     "ManifestPhaseRowStopped":"manifest_phase_row_stop",
@@ -83,9 +87,19 @@ def row_stop_reason(m,records,row_id,now):
         return "reissue_exhausted"
     return None
 
+def require_no_validation_fault(s,m,records,row_id):
+    _require(not any(records[i].state=="started" and v["status"]=="tokenizer_fault"
+                     and m.calls[m.attempts[i]].row_id==row_id
+                     for i,v in s.get("validations",{}).items()),"MEA_PHASE_ROW_VALIDATION_PENDING")
+    _require(not any(records[i].state=="started" and v.get("fault") is not None
+                     and m.calls[m.attempts[i]].row_id==row_id
+                     for i,v in s.get("checks",{}).items()),"MEA_PHASE_ROW_CHECK_PENDING")
+
+
 def require_dispatch_row(s,m,records,attempt_id,now):
     """Reservation is not a permit: recheck row and window at start/write."""
     call=m.calls[m.attempts[attempt_id]]
+    require_no_validation_fault(s,m,records,call.row_id)
     _require(call.row_id not in s.get("stoppedRows",{}),"MEA_PHASE_ROW_STOPPED")
     reason=row_stop_reason(m,records,call.row_id,now)
     _require(reason!="indeterminate","MEA_PHASE_ROW_INDETERMINATE")
@@ -100,7 +114,7 @@ def finalizer_not_required(m,records,call):
         (h:=chain(c,records)) and h[-1].state=="failed" for c in workers)
 
 def closure(m,records,s,now,*,logical_policy=1):
-    _require(type(logical_policy) is int and logical_policy in {1,2},"MEA_PHASE_CLOSURE_POLICY")
+    _require(type(logical_policy) is int and logical_policy in {1,2,3},"MEA_PHASE_CLOSURE_POLICY")
     _require(not any(a.state in OPEN for a in records.values()),"MEA_PHASE_OPEN_LIABILITY")
     logical={}
     stopped=s.get("stoppedRows",{})
@@ -111,14 +125,14 @@ def closure(m,records,s,now,*,logical_policy=1):
             _require(h[-1].state!="indeterminate" or s["paused"] or c.row_id in stopped,
                      "MEA_PHASE_ROW_STOP_REQUIRED")
             logical[i]=h[-1].state
-        elif logical_policy==2 and h and h[-1].state in REISSUABLE and (
+        elif logical_policy in {2,3} and h and h[-1].state in REISSUABLE and (
                 len(h)==1+len(c.reissues) or now>=h[0].reserved_at_epoch+REISSUE_WINDOW_SECONDS):
             _require(s["paused"] or c.row_id in stopped,"MEA_PHASE_ROW_STOP_REQUIRED")
             logical[i]="reissue_exhausted"
         elif c.row_id in stopped:
-            logical[i]="not_sent_row_stopped" if logical_policy==2 or not h else h[-1].state
+            logical[i]="not_sent_row_stopped" if logical_policy in {2,3} or not h else h[-1].state
         elif s["paused"]:
-            logical[i]="not_sent_phase_ended" if logical_policy==2 or not h else h[-1].state
+            logical[i]="not_sent_phase_ended" if logical_policy in {2,3} or not h else h[-1].state
         else: _require(False,"MEA_PHASE_UNFINISHED")
     complete=not s["paused"] and not stopped and all(
         v in {"succeeded","failed","not_required"} for v in logical.values())
@@ -146,6 +160,8 @@ def reduce_event(current,event):
     if typ=="ManifestPhaseReserved":
         _require(not s["paused"],"MEA_PHASE_PAUSED")
         i=event["attemptId"]
+        _require(i in m.attempts,"MEA_UNKNOWN_ATTEMPT")
+        require_no_validation_fault(s,m,records,m.calls[m.attempts[i]].row_id)
         evaluate_admission(m,attempt_id=i,now_epoch=now,revoked=False,attempts=records,
                            omitted=frozenset(s.get("omitted",{})),stopped_rows=frozenset(s.get("stoppedRows",{})),liability=liability(m,records,wires))
         records[i]=Attempt("reserved",now)
@@ -212,6 +228,72 @@ def reduce_event(current,event):
             shape={"status":"structural_valid","reason":None,"artifactDigest":digest(artifact.encode())}
         shape.update(visibleDigest=candidate["visible_digest"],epoch=now)
         s.setdefault("artifactShapes",{})[i]=shape
+    elif typ=="ManifestPhaseValidationObserved":
+        i=event["attemptId"]; candidate=s.get("wireCandidates",{}).get(i)
+        prior=s.get("validations",{}).get(i,{})
+        _require(m.phase=="P1a" and i in records and records[i].state=="started"
+                 and candidate is not None and candidate["ending"]=="wire_complete"
+                 and prior.get("status") in {None,"tokenizer_fault"},"MEA_VALIDATION_STATE")
+        visible=candidate["visible"]
+        _require(type(visible) is str and digest(visible.encode())==candidate["visible_digest"]==event["visibleDigest"]
+                 and event["validatorDigest"]==m.validator_hash
+                 and event["tokenizerDigest"]==m.tokenizer_hash,"MEA_VALIDATION_BINDING")
+        status=event["status"]; count=event["artifactTokens"]; fingerprint=event["artifactDigest"]
+        try: artifact=canonical_artifact(visible)
+        except ManifestDenied: artifact=None
+        evidence={k:event[k] for k in ("visibleDigest","validatorDigest","tokenizerDigest","status","artifactDigest","artifactTokens")}
+        evidence.update(epoch=now,tries=prior.get("tries",0)+1)
+        if status=="tokenizer_fault":
+            _require(artifact is not None and count is None and fingerprint is None,"MEA_VALIDATION_FAULT")
+        elif status=="invalid":
+            _require(fingerprint is None and ((artifact is None and count is None)
+                     or (artifact is not None and type(count) is int and count>ARTIFACT_TOKEN_CEILING)),
+                     "MEA_VALIDATION_INVALID")
+            # Score and accounting are separate: never release provider hold
+            # on a validator result. No reissue on a confirmed invalid reply.
+            records[i]=Attempt("failed",records[i].reserved_at_epoch,now,digest(canonical_json(evidence).encode()),None,None)
+        elif status=="valid":
+            _require(artifact is not None and fingerprint==digest(artifact.encode()),"MEA_VALIDATION_ARTIFACT")
+            receipt=artifact_receipt(m,attempt_id=i,visible=visible,artifact=artifact,counted_tokens=count)
+            evidence["receipt"]=asdict(receipt)
+            # Still started: a work artifact needs an authenticated report.
+            # Finalizer settlement also remains a distinct authoritative act.
+        else:_require(False,"MEA_VALIDATION_STATUS")
+        s.setdefault("validations",{})[i]=evidence
+    elif typ=="ManifestPhaseArtifactSettled":
+        i=event["attemptId"]; v=s.get("validations",{}).get(i,{})
+        _require(m.phase=="P1a" and i in records and records[i].state=="started"
+                 and v.get("status")=="valid" and event["artifactDigest"]==v["artifactDigest"],
+                 "MEA_SETTLE_STATE")
+        c=m.calls[m.attempts[i]];visible=s["wireCandidates"][i]["visible"]
+        artifact=canonical_artifact(visible)
+        receipt=artifact_receipt(m,attempt_id=i,visible=visible,artifact=artifact,counted_tokens=v["artifactTokens"])
+        _require(receipt==ArtifactReceipt(**v["receipt"]),"MEA_SETTLE_RECEIPT")
+        evidence={"artifactReceipt":asdict(receipt),"epoch":now}
+        fault=event["fault"]
+        if c.call_role=="work":
+            covered=event["covered"]
+            _require(type(covered) is list,"MEA_CHECK_SLOTS")
+            covered=tuple(covered)
+            verify_task(m,c.row_id,text=event["taskText"],covered=covered)
+            if fault is not None:
+                _require(fault in CHECK_FAULTS and event["report"] is None,"MEA_CHECK_FAULT")
+                s.setdefault("checks",{})[i]={"fault":fault,"epoch":now,
+                    "tries":s.get("checks",{}).get(i,{}).get("tries",0)+1}
+                if fault in CHECK_STOP:s.update(paused=True,pauseReason=s["pauseReason"] or "checker_fault")
+            else:
+                checked=check_receipt(m,receipt=receipt,visible=visible,artifact=artifact,
+                    task_text=event["taskText"],covered=covered,report=event["report"])
+                evidence["checkReceipt"]=asdict(checked)
+                s.setdefault("checks",{})[i]={"fault":None,"report":event["report"],"receipt":asdict(checked),"epoch":now}
+        else:
+            _require(all(event[k] is None for k in ("taskText","covered","report","fault")),"MEA_CHECK_FINALIZER")
+        if fault is None:
+            s.setdefault("settlements",{})[i]=evidence
+            # User-provided answer keys remain outside CAPT. Scientific
+            # success here means valid artifact eligibility, not correctness.
+            # Provider accounting is still a separate hold/reconciliation.
+            records[i]=Attempt("succeeded",records[i].reserved_at_epoch,now,digest(canonical_json(evidence).encode()),None,None)
     elif typ=="ManifestPhaseRowStopped":
         row=event["rowId"]
         _require(row in m.rows and row not in s.get("stoppedRows",{}),"MEA_PHASE_ROW_STOP_STATE")
@@ -229,7 +311,21 @@ def reduce_event(current,event):
         _require(not chain(c,records) and finalizer_not_required(m,records,c),"MEA_PHASE_OMISSION_PREDICATE")
         s.setdefault("omitted",{})[i]={"reason":"all_workers_failed","epoch":now}
     elif typ=="ManifestPhaseClosed":
-        s["closed"]=closure(m,records,s,now,logical_policy=event.get("logicalPolicy",1))
+        logical_policy=event.get("logicalPolicy",1)
+        if logical_policy==3:
+            # Only an actual last tokenizer fault permits this conversion.
+            # A merely pending/unvalidated answer cannot be discarded.
+            for i,a in records.items():
+                observation=s.get("validations",{}).get(i,{})
+                if a.state!="started" or observation.get("status")!="tokenizer_fault": continue
+                proof=digest(canonical_json({"kind":"operator-tokenizer-fault-close-v3",
+                    "grantId":s["grantId"],"attemptId":i,"observation":observation,"epoch":now}).encode())
+                records[i]=Attempt("indeterminate",a.reserved_at_epoch,now,proof,None,None)
+                row=m.calls[m.attempts[i]].row_id
+                s.setdefault("stoppedRows",{}).setdefault(row,{"reason":"indeterminate","epoch":now})
+            # Reserved-only siblings remain explicitly open until their own
+            # release or recovery; closure may not silently erase them.
+        s["closed"]=closure(m,records,s,now,logical_policy=logical_policy)
     elif typ=="ManifestPhasePaused":
         _require(not s["paused"],"MEA_PHASE_PAUSED")
         s.update(paused=True,pauseReason="operator_pause")

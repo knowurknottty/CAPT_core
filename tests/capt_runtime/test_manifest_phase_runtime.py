@@ -603,3 +603,41 @@ def test_recovery_reconstructs_complete_wire_when_close_was_never_committed(tmp_
         assert full_replay(store).aggregates[sid]==s
         rt.inspect_artifact_shape(gid,"c1",actor=ACTOR,command_id="shape-after-recovery")
         assert full_replay(store).aggregates[sid]==store.require_state(sid)
+
+
+def test_validator_event_requires_runtime_owned_observation():
+    from capt_runtime.aggregates.manifest_phase import project
+    from test_manifest_phase_wire import chunks
+    from test_manifest_probe_stream import Peer
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts)
+        gid=g["grantId"];sid=stream_id(gid)
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="validation-reserve")
+        visible=json.dumps({"answers":{f"S{i}":None for i in range(1,9)},"notes":"synthetic"})
+        peer=Peer([chunks(project(store.require_state(sid)),content=visible)])
+        try:rt.execute_offline_fixture(gid,"c1",transport=peer.transport,actor=ACTOR,command_id="validator-wire")
+        finally:peer.close()
+        before=store.require_state(sid);head=store.head_sequence()
+        m=project(before)
+        with pytest.raises(ManifestDenied,match="HOST_NOT_CONFIGURED"):
+            rt.validate_artifact(gid,"c1",actor=ACTOR,command_id="no-host")
+        with pytest.raises(ManifestDenied,match="VALIDATION_OWNER"):
+            rt._apply(dict(eventType="ManifestPhaseValidationObserved",grantId=gid,attemptId="c1",
+                           visibleDigest=digest(visible.encode()),validatorDigest=m.validator_hash,
+                           tokenizerDigest=m.tokenizer_hash,status="tokenizer_fault",
+                           artifactDigest=None,artifactTokens=None),ACTOR,"forged")
+        from capt_runtime import commands
+        from capt_runtime.aggregates.manifest_phase import KIND_STREAM,reduce_event
+        from capt_runtime.errors import IntegrityViolation
+        from capt_runtime.store import AppendRequest
+        e=dict(eventType="ManifestPhaseValidationObserved",grantId=gid,attemptId="c1",nowEpoch=clock[0],
+               visibleDigest=digest(visible.encode()),validatorDigest=m.validator_hash,
+               tokenizerDigest=m.tokenizer_hash,status="tokenizer_fault",artifactDigest=None,artifactTokens=None)
+        stamp=utc_timestamp(clock[0])
+        meta=commands.command("forged-host-event","forged-host-event",commands.fingerprint("manifest_phase_observe",e),
+                              "manhattan-offline-phase",ACTOR[1],ACTOR[0],stamp)
+        env=commands.envelope("forged-host-event-ev1",sid,e["eventType"],e,meta,stamp)
+        with pytest.raises(IntegrityViolation,match="trusted host owner"):
+            store.commit_command([AppendRequest(sid,KIND_STREAM,store.aggregate_version(sid),env,reduce_event(before,e))],
+                                 "forged-host-event","fingerprint-forged-host-event","forged-host-event")
+        assert store.head_sequence()==head and store.require_state(sid)==before

@@ -44,7 +44,8 @@ class RuntimeService(object):
     def __init__(self, store: EventStore, *, provider_approval_verifier=None,
                  provider_running_commit=None, provider_clock=None,
                  provider_credential_root=None, provider_credential_bindings=None,
-                 manifest_phase_verifier=None, manifest_phase_commit=None, manifest_phase_clock=None) -> None:
+                 manifest_phase_verifier=None, manifest_phase_commit=None, manifest_phase_clock=None,
+                 manifest_validation_host=None, manifest_checker_host=None) -> None:
         self.store = store
         self._provider_approval_verifier = provider_approval_verifier
         self._provider_running_commit = provider_running_commit
@@ -54,6 +55,8 @@ class RuntimeService(object):
         self._manifest_phase_verifier = manifest_phase_verifier
         self._manifest_phase_commit = manifest_phase_commit
         self._manifest_phase_clock = manifest_phase_clock
+        self._manifest_validation_host = manifest_validation_host
+        self._manifest_checker_host = manifest_checker_host
 
     # -- helpers -----------------------------------------------------------
 

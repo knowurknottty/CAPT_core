@@ -608,6 +608,12 @@ class EventStore(object):
                     and append.stream_id == envelope["streamId"]
                     == phase_stream(envelope["payload"]["grantId"])):
                 raise IntegrityViolation("manifest phase event/stream mismatch")
+            if envelope["eventType"] in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled"}:
+                payload=envelope["payload"]
+                key=(payload["grantId"],payload["attemptId"])
+                observation={k:v for k,v in payload.items() if k!="nowEpoch"}
+                if getattr(self,"_manifest_validation_observations",{}).get(key)!=observation:
+                    raise IntegrityViolation("manifest validation observation requires trusted host owner")
             current = self.load_state(append.stream_id)
             phase_context(current, envelope, self.load_state)
             if phase_reduce(current, envelope["payload"]) != append.state:

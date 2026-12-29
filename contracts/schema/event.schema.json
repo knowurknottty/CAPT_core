@@ -90,6 +90,8 @@
         "ManifestPhaseWireChunk",
         "ManifestPhaseWireClosed",
         "ManifestPhaseArtifactShapeObserved",
+        "ManifestPhaseValidationObserved",
+        "ManifestPhaseArtifactSettled",
         "ManifestPhaseRowStopped",
         "ManifestPhaseOmitted",
         "ManifestPhaseClosed",
@@ -111,6 +113,41 @@
             "grantId": {"type": "string", "minLength": 1, "maxLength": 255},
             "nowEpoch": {"type": "integer", "minimum": 1, "maximum": 253402300799},
             "attemptId": {"type": "string", "minLength": 1, "maxLength": 255}
+          }
+        },
+        {
+          "title": "ManifestPhaseValidationObservedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["eventType", "grantId", "nowEpoch", "attemptId", "visibleDigest", "validatorDigest", "tokenizerDigest", "status", "artifactDigest", "artifactTokens"],
+          "properties": {
+            "eventType": {"type": "string", "const": "ManifestPhaseValidationObserved"},
+            "grantId": {"type": "string", "minLength": 1, "maxLength": 255},
+            "nowEpoch": {"type": "integer", "minimum": 1, "maximum": 253402300799},
+            "attemptId": {"type": "string", "minLength": 1, "maxLength": 255},
+            "visibleDigest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "validatorDigest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "tokenizerDigest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "status": {"enum": ["valid", "invalid", "tokenizer_fault"]},
+            "artifactDigest": {"type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$"},
+            "artifactTokens": {"type": ["integer", "null"], "minimum": 1}
+          }
+        },
+        {
+          "title": "ManifestPhaseArtifactSettledPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["eventType", "grantId", "nowEpoch", "attemptId", "artifactDigest", "taskText", "covered", "report", "fault"],
+          "properties": {
+            "eventType": {"type": "string", "const": "ManifestPhaseArtifactSettled"},
+            "grantId": {"type": "string", "minLength": 1, "maxLength": 255},
+            "nowEpoch": {"type": "integer", "minimum": 1, "maximum": 253402300799},
+            "attemptId": {"type": "string", "minLength": 1, "maxLength": 255},
+            "artifactDigest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "taskText": {"type": ["string", "null"], "maxLength": 50000},
+            "covered": {"type": ["array", "null"], "items": {"type": "string", "pattern": "^S[1-8]$"}, "minItems": 4, "maxItems": 4},
+            "report": {"type": ["string", "null"], "maxLength": 4096},
+            "fault": {"type": ["string", "null"], "maxLength": 64}
           }
         },
         {
@@ -233,7 +270,7 @@
               "minimum": 1,
               "maximum": 253402300799
             },
-            "logicalPolicy": {"type": "integer", "const": 2}
+            "logicalPolicy": {"type": "integer", "enum": [2, 3]}
           }
         },
         {

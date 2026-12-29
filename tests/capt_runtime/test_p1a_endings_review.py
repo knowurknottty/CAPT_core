@@ -68,3 +68,114 @@ def test_cached_manifest_cannot_be_changed():
         with pytest.raises((AttributeError, TypeError)):
             change()
     assert type(m.calls["c1"].parents) is tuple and type(m.calls["c1"].reissues) is tuple
+
+
+def test_tokenizer_fault_closure_and_recovery_keep_full_hold(monkeypatch):
+    from capt_runtime.manifest_execution_contract import digest, ManifestDenied
+    import json
+    from test_manifest_execution_contract import candidate
+    obj=candidate();obj["phase"]="P1a";m=load(obj)
+    monkeypatch.setattr(A,"project",lambda s:m)
+    visible=json.dumps({"answers":{f"S{i}":None for i in range(1,9)},"notes":"synthetic"})
+    wire=fold(m,chunks(m,content=visible))
+    s=dict(grantId="g",attempts={"c1":A.asdict(A.Attempt("started",1))},paused=False,
+           pauseReason=None,lastEpoch=1,wires={"c1":wire},
+           wireCandidates={"c1":A.asdict(w.conclude(wire,m,m.calls["c1"]))})
+    s["liability"]=A.asdict(A.liability(m,A.attempts(s),s["wires"]))
+    # Synthetic ledger replay witness: not evidence of actual tokenizer I/O.
+    e=dict(eventType="ManifestPhaseValidationObserved",grantId="g",attemptId="c1",nowEpoch=2,
+           visibleDigest=digest(visible.encode()),validatorDigest=m.validator_hash,
+           tokenizerDigest=m.tokenizer_hash,status="tokenizer_fault",artifactDigest=None,artifactTokens=None)
+    with pytest.raises(ManifestDenied,match="BINDING"):
+        reduce_event(s,e|{"tokenizerDigest":digest(b"wrong")})
+    with pytest.raises(ManifestDenied,match="FAULT"):
+        reduce_event(s,e|{"artifactTokens":1})
+    s=reduce_event(s,e)
+    assert s["attempts"]["c1"]["state"]=="started" and s["validations"]["c1"]["tries"]==1
+    with pytest.raises(ManifestDenied,match="VALIDATION_PENDING"):
+        A.require_dispatch_row(s,m,A.attempts(s),"c2",2)
+    s=reduce_event(s,e|{"nowEpoch":3})
+    assert s["validations"]["c1"]["tries"]==2
+    s=reduce_event(s,dict(eventType="ManifestPhaseRecovered",grantId="g",nowEpoch=4,recoveryPolicy=3))
+    assert s["attempts"]["c1"]["state"]=="started"
+    old=s["liability"]
+    s=reduce_event(s,dict(eventType="ManifestPhaseClosed",grantId="g",nowEpoch=5,logicalPolicy=3))
+    assert s["closed"]["logicalDispositions"]["c1"]=="indeterminate"
+    assert s["closed"]["ending"]=="halted" and s["liability"]==old
+
+
+def test_validated_work_requires_exact_checker_and_finalizer_does_not(monkeypatch):
+    from capt_runtime.manifest_execution_contract import digest, ManifestDenied
+    from capt_runtime.manifest_phase_settlement import canonical_artifact
+    from test_manifest_phase_sources import fixture
+    from test_manifest_phase_settlement import VISIBLE, REPORT
+    import json
+    obj,_,_,_,_,task,slots=fixture()
+    m=load(obj)
+    monkeypatch.setattr(A,"project",lambda s:m)
+    wire=fold(m,chunks(m,content=VISIBLE))
+    s=dict(grantId="g",attempts={"c1":A.asdict(A.Attempt("started",1))},paused=False,
+           pauseReason=None,lastEpoch=1,wires={"c1":wire},
+           wireCandidates={"c1":A.asdict(w.conclude(wire,m,m.calls["c1"]))})
+    s["liability"]=A.asdict(A.liability(m,A.attempts(s),s["wires"]))
+    fingerprint=digest(canonical_artifact(VISIBLE).encode())
+    e=dict(eventType="ManifestPhaseValidationObserved",grantId="g",attemptId="c1",nowEpoch=2,
+           visibleDigest=digest(VISIBLE.encode()),validatorDigest=m.validator_hash,
+           tokenizerDigest=m.tokenizer_hash,status="valid",artifactDigest=fingerprint,artifactTokens=2)
+    # Replay fixtures exercise predicates, not actual tokenizer or peer I/O.
+    s=reduce_event(s,e)
+    assert s["attempts"]["c1"]["state"]=="started"
+    close=dict(eventType="ManifestPhaseArtifactSettled",grantId="g",attemptId="c1",nowEpoch=3,
+               artifactDigest=fingerprint,taskText=task,covered=list(slots),report=REPORT,fault=None)
+    with pytest.raises(ManifestDenied,match="TASK_HASH"):
+        reduce_event(s,close|{"taskText":task+" changed"})
+    with pytest.raises(ManifestDenied):
+        reduce_event(s,close|{"report":REPORT.replace("S3 blank","S3 fail")})
+    with pytest.raises(ManifestDenied):
+        reduce_event(s,close|{"report":None,"fault":None})
+    waiting=reduce_event(s,close|{"report":None,"fault":"unreachable"})
+    assert waiting["attempts"]["c1"]["state"]=="started" and waiting["liability"]==s["liability"]
+    with pytest.raises(ManifestDenied,match="CHECK_PENDING"):
+        A.require_dispatch_row(waiting,m,A.attempts(waiting),"c2",3)
+    paused=reduce_event(s,close|{"report":None,"fault":"wrong_service"})
+    assert paused["paused"] and paused["attempts"]["c1"]["state"]=="started"
+    done=reduce_event(waiting,close|{"nowEpoch":4})
+    assert done["attempts"]["c1"]["state"]=="succeeded" and done["liability"]==s["liability"]
+    with pytest.raises(ManifestDenied,match="SETTLE_STATE"):
+        reduce_event(done,close|{"nowEpoch":5})
+    # Same valid artifact, separate finalizer role. No checker is permitted.
+    # The manifest contract requires a finalizer at the last wave; use c2.
+    obj,_,_,_,_,task,slots=fixture()
+    obj["calls"][1].update(call_role="finalizer",role_id="finalizer",chain_index=0,step=1,artifact_order=["C1"])
+    m=load(obj);monkeypatch.setattr(A,"project",lambda s:m)
+    wire=w.ingest(w.initial(m.calls["c2"]),chunks(m,content=VISIBLE),1)
+    t=dict(grantId="g",attempts={"c2":A.asdict(A.Attempt("started",1))},paused=False,
+           pauseReason=None,lastEpoch=1,wires={"c2":wire},
+           wireCandidates={"c2":A.asdict(w.conclude(wire,m,m.calls["c2"]))})
+    t["liability"]=A.asdict(A.liability(m,A.attempts(t),t["wires"]))
+    t=reduce_event(t,e|{"attemptId":"c2"})
+    with pytest.raises(ManifestDenied,match="CHECK_FINALIZER"):
+        reduce_event(t,close|{"attemptId":"c2"})
+    settled=reduce_event(t,close|{"attemptId":"c2","taskText":None,"covered":None,"report":None})
+    assert settled["attempts"]["c2"]["state"]=="succeeded" and settled["liability"]==t["liability"]
+
+
+def test_invalid_artifact_is_failure_not_zero_cost_or_retry(monkeypatch):
+    from capt_runtime.manifest_execution_contract import digest, ManifestDenied
+    from test_manifest_phase_sources import fixture
+    m=load(fixture()[0])
+    monkeypatch.setattr(A,"project",lambda s:m)
+    wire=fold(m,chunks(m,content="not JSON"))
+    s=dict(grantId="g",attempts={"c1":A.asdict(A.Attempt("started",1))},paused=False,
+           pauseReason=None,lastEpoch=1,wires={"c1":wire},
+           wireCandidates={"c1":A.asdict(w.conclude(wire,m,m.calls["c1"]))})
+    s["liability"]=A.asdict(A.liability(m,A.attempts(s),s["wires"]))
+    e=dict(eventType="ManifestPhaseValidationObserved",grantId="g",attemptId="c1",nowEpoch=2,
+           visibleDigest=digest(b"not JSON"),validatorDigest=m.validator_hash,
+           tokenizerDigest=m.tokenizer_hash,status="invalid",artifactDigest=None,artifactTokens=None)
+    with pytest.raises(ManifestDenied,match="VALIDATION_FAULT"):
+        reduce_event(s,e|{"status":"tokenizer_fault"})
+    t=reduce_event(s,e)
+    assert t["attempts"]["c1"]["state"]=="failed" and t["liability"]==s["liability"]
+    with pytest.raises(ManifestDenied,match="VALIDATION_STATE"):
+        reduce_event(t,e|{"nowEpoch":3})

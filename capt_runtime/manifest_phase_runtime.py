@@ -11,6 +11,9 @@ from .manifest_phase_authority import verify_authority
 from .manifest_probe_authority import utc_timestamp
 from .store import AppendRequest
 from .offline_probe_pipe import OfflinePipe,PipeDeadline
+from .manifest_validation_host import PinnedValidationHost, PinnedCheckerHost
+from .manifest_phase_sources import verify_task
+from .manifest_phase_settlement import canonical_artifact
 
 ACTIVE={"ManifestPhaseAttached","ManifestPhaseReserved","ManifestPhaseStarted","ManifestPhaseReservationReleased"}
 
@@ -56,6 +59,12 @@ class ManifestPhaseRuntime:
             if not hasattr(self.store,"_manifest_phase_owners"):
                 self.store._manifest_phase_owners={}
         self._owners=self.store._manifest_phase_owners
+        self.validation_host=service._manifest_validation_host
+        self.checker_host=service._manifest_checker_host
+        with self.store.authority_section():
+            if not hasattr(self.store,"_manifest_validation_observations"):
+                self.store._manifest_validation_observations={}
+        self._validation_observations=self.store._manifest_validation_observations
         _require(type(self.verifier) is ApprovalVerifier and callable(self.clock),"MEA_PHASE_HOST_NOT_CONFIGURED")
 
     def _apply(self,event,actor,command_id):
@@ -80,10 +89,15 @@ class ManifestPhaseRuntime:
                 owner=self._owners.get((e["grantId"],e["attemptId"]))
                 _require(type(owner) is OfflinePipe and (typ!="ManifestPhaseWireChunk" or owner.started),
                          "MEA_PHASE_WIRE_OWNER")
+            if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled"}:
+                _require(self._validation_observations.get((e["grantId"],e["attemptId"]))==event,
+                         "MEA_VALIDATION_OWNER")
             if typ=="ManifestPhaseReservationReleased":
                 _require((e["grantId"],e["attemptId"]) not in self._owners,"MEA_PHASE_WORKER_ACTIVE")
             if typ in {"ManifestPhaseRecovered","ManifestPhaseClosed"}:
-                _require(not any(k[0]==e["grantId"] for k in self._owners),"MEA_PHASE_WORKER_ACTIVE")
+                _require(not any(k[0]==e["grantId"] for k in self._owners)
+                         and not any(k[0]==e["grantId"] for k in self._validation_observations),
+                         "MEA_PHASE_WORKER_ACTIVE")
             guards={}
             if typ in ACTIVE:
                 guards={i:self.store.aggregate_version(i) for i in guard(s,self.store.load_state,self.verifier,self.commit,now)}
@@ -199,6 +213,72 @@ class ManifestPhaseRuntime:
         return self._apply(dict(eventType="ManifestPhaseArtifactShapeObserved",grantId=grant_id,
                                 attemptId=attempt_id),actor,command_id)
 
+    def validate_artifact(self,grant_id,attempt_id,*,actor,command_id):
+        """Invoke the exact local validator, never accept caller counts or verdicts."""
+        require_authority("manifest_phase_observe",actor[0])
+        _require(type(self.validation_host) is PinnedValidationHost,"MEA_VALIDATOR_HOST_NOT_CONFIGURED")
+        with self.store.authority_section():
+            state=self.store.require_state(stream_id(grant_id));m=project(state)
+            _require(actor[1]==state["actorId"] and not self._storage_fenced,"MEA_VALIDATION_SUBJECT")
+            _require(state["runningCommit"]==self.commit and state["operatorKeyDigest"]==self.verifier.key_digest,
+                     "MEA_PHASE_HOST_IDENTITY")
+            key=(grant_id,attempt_id)
+            _require(key not in self._owners and key not in self._validation_observations,"MEA_VALIDATION_OWNER")
+            candidate=state.get("wireCandidates",{}).get(attempt_id)
+            _require("closed" not in state and candidate is not None and candidate["ending"]=="wire_complete"
+                     and attempts(state)[attempt_id].state=="started"
+                     and state.get("validations",{}).get(attempt_id,{}).get("status")!="valid",
+                     "MEA_VALIDATION_STATE")
+            self._validation_observations[key]=None
+        try:
+            # No EventStore lock held across local child process execution.
+            result=self.validation_host.observe(m,candidate["visible"])
+            event=dict(eventType="ManifestPhaseValidationObserved",grantId=grant_id,attemptId=attempt_id,
+                       visibleDigest=candidate["visible_digest"],validatorDigest=m.validator_hash,
+                       tokenizerDigest=m.tokenizer_hash,status=result["status"],
+                       artifactDigest=digest(result["artifact"].encode()) if type(result["artifact"]) is str else None,
+                       artifactTokens=result["tokens"])
+            with self.store.authority_section():
+                self._validation_observations[key]=event
+                return self._apply(event,actor,command_id)
+        finally:
+            with self.store.authority_section():self._validation_observations.pop(key,None)
+
+    def settle_validated(self,grant_id,attempt_id,*,actor,command_id,task_text=None,covered=None):
+        """Settle only a durable validated artifact; work requires authenticated check."""
+        require_authority("manifest_phase_observe",actor[0])
+        with self.store.authority_section():
+            s=self.store.require_state(stream_id(grant_id));m=project(s)
+            _require(actor[1]==s["actorId"] and not self._storage_fenced
+                     and s["runningCommit"]==self.commit and s["operatorKeyDigest"]==self.verifier.key_digest,
+                     "MEA_VALIDATION_SUBJECT")
+            key=(grant_id,attempt_id)
+            _require(key not in self._owners and key not in self._validation_observations,"MEA_VALIDATION_OWNER")
+            v=s.get("validations",{}).get(attempt_id,{})
+            _require("closed" not in s and v.get("status")=="valid"
+                     and attempts(s)[attempt_id].state=="started","MEA_SETTLE_STATE")
+            c=m.calls[m.attempts[attempt_id]]
+            artifact=canonical_artifact(s["wireCandidates"][attempt_id]["visible"])
+            if c.call_role=="work":
+                _require(type(self.checker_host) is PinnedCheckerHost and
+                         self.checker_host.validation==self.validation_host,"MEA_CHECK_HOST_NOT_CONFIGURED")
+                verify_task(m,c.row_id,text=task_text,covered=covered)
+            else:
+                _require(task_text is None and covered is None,"MEA_CHECK_FINALIZER")
+            self._validation_observations[key]=None
+        try:
+            if c.call_role=="work":
+                out=self.checker_host.ask(m,c.invocation_id,m.rows[c.row_id].task_id,artifact)
+            else:out={"report":None,"fault":None}
+            event=dict(eventType="ManifestPhaseArtifactSettled",grantId=grant_id,attemptId=attempt_id,
+                       artifactDigest=v["artifactDigest"],taskText=task_text,covered=list(covered) if covered is not None else None,
+                       report=out["report"],fault=out["fault"])
+            with self.store.authority_section():
+                self._validation_observations[key]=event
+                return self._apply(event,actor,command_id)
+        finally:
+            with self.store.authority_section():self._validation_observations.pop(key,None)
+
     def stop_row(self,grant_id,row_id,*,actor,command_id):
         return self._apply(dict(eventType="ManifestPhaseRowStopped",grantId=grant_id,rowId=row_id),actor,command_id)
 
@@ -206,7 +286,7 @@ class ManifestPhaseRuntime:
         return self._apply(dict(eventType="ManifestPhaseOmitted",grantId=grant_id,invocationId=invocation_id),actor,command_id)
 
     def close_phase(self,grant_id,*,actor,command_id):
-        return self._apply(dict(eventType="ManifestPhaseClosed",grantId=grant_id,logicalPolicy=2),actor,command_id)
+        return self._apply(dict(eventType="ManifestPhaseClosed",grantId=grant_id,logicalPolicy=3),actor,command_id)
 
     def release_unstarted(self,grant_id,attempt_id,*,actor,command_id):
         """Only a durable reserved attempt with no transport owner can release."""
