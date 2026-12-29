@@ -4,7 +4,7 @@
 # regenerate:     python3 contracts/tools/generate.py
 # drift check:    python3 contracts/tools/check_drift.py
 # schema version: 1.0.0
-# source digest:  sha256:ea74a56d68b0f88b086706b6e06f34cda98afcecb46147667f33e7d61acc8f46
+# source digest:  sha256:7ab4f0e149d9741099121624d2cea12279397d460b03d0ece84cb81dafbd152e
 #
 # The JSON Schema source is normative (ADR-0101). Edits made here are
 # erased on the next generation and will fail the CI drift check.
@@ -2166,6 +2166,41 @@ class ManifestPhaseClosedPayload(object):
 
 
 @dataclass(frozen=True)
+class ManifestPhaseLateRecordLookupAbandonedPayload(object):
+    """ManifestPhaseLateRecordLookupAbandonedPayload"""
+
+    attemptId: str
+    eventType: Literal["ManifestPhaseLateRecordLookupAbandoned"]
+    grantId: str
+    lastStart: int
+    nowEpoch: int
+
+
+@dataclass(frozen=True)
+class ManifestPhaseLateRecordLookupObservedPayload(object):
+    """ManifestPhaseLateRecordLookupObservedPayload"""
+
+    attemptId: str
+    complete: bool
+    eventType: Literal["ManifestPhaseLateRecordLookupObserved"]
+    grantId: str
+    lastStart: int
+    nowEpoch: int
+    responseBase64: str
+
+
+@dataclass(frozen=True)
+class ManifestPhaseLateRecordLookupStartedPayload(object):
+    """ManifestPhaseLateRecordLookupStartedPayload"""
+
+    attemptId: str
+    eventType: Literal["ManifestPhaseLateRecordLookupStarted"]
+    grantId: str
+    nowEpoch: int
+    requestDigest: str
+
+
+@dataclass(frozen=True)
 class ManifestPhaseOmittedPayload(object):
     """ManifestPhaseOmittedPayload"""
 
@@ -2726,7 +2761,7 @@ class ToolExecutionTerminatedPayload(object):
 
 
 # discriminated on 'eventType'
-EventPayload = Union[ManifestPhaseArtifactShapeObservedPayload, ManifestPhaseValidationObservedPayload, ManifestPhaseArtifactSettledPayload, ManifestPhasePromptPreparedPayload, ManifestPhaseReservationReleasedPayload, ManifestPhaseRowStoppedPayload, ManifestPhaseOmittedPayload, ManifestPhaseClosedPayload, ManifestPhaseWireChunkPayload, ManifestPhaseWireClosedPayload, ManifestPhaseRecordLookupStartedPayload, ManifestPhaseRecordLookupObservedPayload, ManifestPhaseRecordWaitExpiredPayload, ManifestPhaseAttachedPayload, ManifestPhaseReservedPayload, ManifestPhaseStartedPayload, ManifestPhaseRecoveredPayload, ManifestPhasePausedPayload, OfflineProbeAccountOpenedPayload, OfflineProbeAccountReopenedPayload, OfflineProbePhaseAttachedPayload, OfflineProbeReservedPayload, OfflineProbeStartedPayload, OfflineProbeWireChunkPayload, OfflineProbeHTTPObservationPayload, OfflineProbeSettledPayload, OfflineProbePausedPayload, MissionCreatedPayload, PolicyEvaluatedPayload, MissionStateChangedPayload, CheckpointCreatedPayload, MissionResumedPayload, TaskCreatedPayload, TaskTransitionedPayload, TaskResultSubmittedPayload, CapabilityGrantedPayload, CapabilityLeaseActivatedPayload, CapabilityUseReservedPayload, CapabilityUseFinalizedPayload, CapabilityReservationReconciledPayload, CapabilityGrantRevokedPayload, CapabilityLeaseRevokedPayload, DriverRunCreatedPayload, DriverRunStateChangedPayload, DriverRunDispatchBoundaryRecordedPayload, ClaimCreatedPayload, EvidenceRecordedPayload, ClaimVerifiedPayload, ClaimGuardDecidedPayload, HumanApprovalRequestedPayload, HumanApprovalDecidedPayload, HumanApprovalRevokedPayload, HumanApprovalConsumedPayload, HumanApprovalConsumedForCapabilityPayload, ArtifactPromotionPreparedPayload, ArtifactPromotionAuthorizedPayload, ArtifactPromotionAdoptedPayload, ArtifactPromotionDiscardedPayload, CohortCreatedPayload, CohortSnapshotPersistedPayload, CohortSteeredPayload, CouncilAdmittedPayload, CouncilAnalysisRecordedPayload, ReplayForkCreatedPayload, ToolExecutionPreparedPayload, ToolExecutionAdmittedPayload, ToolExecutionDispatchingPayload, ToolExecutionEffectObservedPayload, ToolExecutionSettlingPayload, ToolExecutionTerminatedPayload, PromptProposalCreatedPayload, PromptProposalRevisedPayload, PromptProposalCancelledPayload, BotRegisteredPayload, CognitiveCandidateProposedPayload, CognitiveCandidateDecidedPayload, SkillCandidateCreatedPayload, SkillCandidateTransitionedPayload, LabBoardItemCreatedPayload, LabBoardItemTransitionedPayload, DelegateAssignedPayload, DelegateAssignmentTransitionedPayload, CloudflareResourceAdoptionApprovalConsumedPayload, CloudflareResourceBindingCreatedPayload, SandboxLeaseReservedPayload, SandboxLeaseTransitionedPayload, MeetingLedgerBoundPayload, MeetingConvenedPayload, MeetingJoinedPayload, MeetingContributionRecordedPayload, MeetingEndedPayload]
+EventPayload = Union[ManifestPhaseArtifactShapeObservedPayload, ManifestPhaseValidationObservedPayload, ManifestPhaseArtifactSettledPayload, ManifestPhasePromptPreparedPayload, ManifestPhaseReservationReleasedPayload, ManifestPhaseRowStoppedPayload, ManifestPhaseOmittedPayload, ManifestPhaseClosedPayload, ManifestPhaseWireChunkPayload, ManifestPhaseWireClosedPayload, ManifestPhaseRecordLookupStartedPayload, ManifestPhaseRecordLookupObservedPayload, ManifestPhaseRecordWaitExpiredPayload, ManifestPhaseLateRecordLookupStartedPayload, ManifestPhaseLateRecordLookupObservedPayload, ManifestPhaseLateRecordLookupAbandonedPayload, ManifestPhaseAttachedPayload, ManifestPhaseReservedPayload, ManifestPhaseStartedPayload, ManifestPhaseRecoveredPayload, ManifestPhasePausedPayload, OfflineProbeAccountOpenedPayload, OfflineProbeAccountReopenedPayload, OfflineProbePhaseAttachedPayload, OfflineProbeReservedPayload, OfflineProbeStartedPayload, OfflineProbeWireChunkPayload, OfflineProbeHTTPObservationPayload, OfflineProbeSettledPayload, OfflineProbePausedPayload, MissionCreatedPayload, PolicyEvaluatedPayload, MissionStateChangedPayload, CheckpointCreatedPayload, MissionResumedPayload, TaskCreatedPayload, TaskTransitionedPayload, TaskResultSubmittedPayload, CapabilityGrantedPayload, CapabilityLeaseActivatedPayload, CapabilityUseReservedPayload, CapabilityUseFinalizedPayload, CapabilityReservationReconciledPayload, CapabilityGrantRevokedPayload, CapabilityLeaseRevokedPayload, DriverRunCreatedPayload, DriverRunStateChangedPayload, DriverRunDispatchBoundaryRecordedPayload, ClaimCreatedPayload, EvidenceRecordedPayload, ClaimVerifiedPayload, ClaimGuardDecidedPayload, HumanApprovalRequestedPayload, HumanApprovalDecidedPayload, HumanApprovalRevokedPayload, HumanApprovalConsumedPayload, HumanApprovalConsumedForCapabilityPayload, ArtifactPromotionPreparedPayload, ArtifactPromotionAuthorizedPayload, ArtifactPromotionAdoptedPayload, ArtifactPromotionDiscardedPayload, CohortCreatedPayload, CohortSnapshotPersistedPayload, CohortSteeredPayload, CouncilAdmittedPayload, CouncilAnalysisRecordedPayload, ReplayForkCreatedPayload, ToolExecutionPreparedPayload, ToolExecutionAdmittedPayload, ToolExecutionDispatchingPayload, ToolExecutionEffectObservedPayload, ToolExecutionSettlingPayload, ToolExecutionTerminatedPayload, PromptProposalCreatedPayload, PromptProposalRevisedPayload, PromptProposalCancelledPayload, BotRegisteredPayload, CognitiveCandidateProposedPayload, CognitiveCandidateDecidedPayload, SkillCandidateCreatedPayload, SkillCandidateTransitionedPayload, LabBoardItemCreatedPayload, LabBoardItemTransitionedPayload, DelegateAssignedPayload, DelegateAssignmentTransitionedPayload, CloudflareResourceAdoptionApprovalConsumedPayload, CloudflareResourceBindingCreatedPayload, SandboxLeaseReservedPayload, SandboxLeaseTransitionedPayload, MeetingLedgerBoundPayload, MeetingConvenedPayload, MeetingJoinedPayload, MeetingContributionRecordedPayload, MeetingEndedPayload]
 
 
 class EventType(str, Enum):
@@ -2815,6 +2850,9 @@ class EventType(str, Enum):
     MANIFESTPHASERECORDLOOKUPSTARTED = "ManifestPhaseRecordLookupStarted"
     MANIFESTPHASERECORDLOOKUPOBSERVED = "ManifestPhaseRecordLookupObserved"
     MANIFESTPHASERECORDWAITEXPIRED = "ManifestPhaseRecordWaitExpired"
+    MANIFESTPHASELATERECORDLOOKUPSTARTED = "ManifestPhaseLateRecordLookupStarted"
+    MANIFESTPHASELATERECORDLOOKUPOBSERVED = "ManifestPhaseLateRecordLookupObserved"
+    MANIFESTPHASELATERECORDLOOKUPABANDONED = "ManifestPhaseLateRecordLookupAbandoned"
     MANIFESTPHASEARTIFACTSHAPEOBSERVED = "ManifestPhaseArtifactShapeObserved"
     MANIFESTPHASEVALIDATIONOBSERVED = "ManifestPhaseValidationObserved"
     MANIFESTPHASEPROMPTPREPARED = "ManifestPhasePromptPrepared"

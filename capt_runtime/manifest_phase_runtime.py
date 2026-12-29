@@ -158,12 +158,14 @@ class ManifestPhaseRuntime:
                 owner=self._owners.get((e["grantId"],e["attemptId"]))
                 _require(type(owner) is OfflinePipe and (typ!="ManifestPhaseWireChunk" or owner.started),
                          "MEA_PHASE_WIRE_OWNER")
-            if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled","ManifestPhasePromptPrepared","ManifestPhaseRecordLookupStarted","ManifestPhaseRecordLookupObserved"}:
+            if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled","ManifestPhasePromptPrepared","ManifestPhaseRecordLookupStarted","ManifestPhaseRecordLookupObserved","ManifestPhaseLateRecordLookupStarted","ManifestPhaseLateRecordLookupObserved"}:
                 _require(self._validation_observations.get((e["grantId"],e["attemptId"]))==event,
                          "MEA_VALIDATION_OWNER")
             if typ=="ManifestPhaseReservationReleased":
                 _require((e["grantId"],e["attemptId"]) not in self._owners
                          and (e["grantId"],e["attemptId"]) not in self._validation_observations,"MEA_PHASE_WORKER_ACTIVE")
+            if typ=="ManifestPhaseLateRecordLookupAbandoned":
+                _require((e["grantId"],e["attemptId"]) not in self._validation_observations,"MEA_RECORD_LOOKUP_ACTIVE")
             if typ in {"ManifestPhaseRecovered","ManifestPhaseClosed"}:
                 _require(not any(k[0]==e["grantId"] for k in self._owners)
                          and not any(k[0]==e["grantId"] for k in self._validation_observations),
@@ -337,11 +339,12 @@ class ManifestPhaseRuntime:
             return self._apply(dict(eventType="ManifestPhaseRecordWaitExpired",grantId=grant_id,
                 attemptId=attempt_id),actor,command_id)
 
-    def lookup_record_offline_fixture(self,grant_id,attempt_id,*,transport,actor,command_id,local_timeout=5):
+    def lookup_record_offline_fixture(self,grant_id,attempt_id,*,transport,actor,command_id,local_timeout=5,late=False):
         """Synthetic generation-record witness: 3 ASCII status bytes + JSON + EOF.
         No HTTP, credentials, API endpoint, caller verdict or real provider proof.
         """
         require_authority("manifest_phase_observe",actor[0])
+        _require(type(late) is bool,"MEA_LATE_RECORD_MODE")
         _require(type(transport) is OfflinePipe and not transport.started and not transport.closed,
                  "MEA_PHASE_PIPE_ONLY")
         _require(type(local_timeout) in {int,float} and 0<local_timeout<=5,"MEA_PHASE_FIXTURE_TIMEOUT")
@@ -353,11 +356,12 @@ class ManifestPhaseRuntime:
                 _require(key not in self._owners and key not in self._validation_observations,
                          "MEA_RECORD_LOOKUP_ACTIVE")
                 body=record_request(s,attempt_id)
-                event=dict(eventType="ManifestPhaseRecordLookupStarted",grantId=grant_id,
+                event=dict(eventType="ManifestPhaseLateRecordLookupStarted" if late else "ManifestPhaseRecordLookupStarted",grantId=grant_id,
                     attemptId=attempt_id,requestDigest=digest(body))
                 self._validation_observations[key]=event; owned=True
                 self._apply(event,actor,command_id+"-start"); started=True
-                last=self.store.require_state(stream_id(grant_id))["recordWaits"][attempt_id]["lastStart"]
+                latest=self.store.require_state(stream_id(grant_id))
+                last=(latest["lateRecordLookups"][attempt_id]["startEpoch"] if late else latest["recordWaits"][attempt_id]["lastStart"])
             deadline=time.monotonic()+local_timeout
             raw=bytearray(); complete=False
             try:
@@ -371,8 +375,9 @@ class ManifestPhaseRuntime:
                 pass
             if len(raw)>RECORD_BODY_LIMIT+3:
                 complete=False; del raw[RECORD_BODY_LIMIT+3:]
-            event=dict(eventType="ManifestPhaseRecordLookupObserved",grantId=grant_id,
-                attemptId=attempt_id,lastStart=last,responseBase64=encode(bytes(raw)),complete=complete,zeroPolicy=2)
+            event=dict(eventType="ManifestPhaseLateRecordLookupObserved" if late else "ManifestPhaseRecordLookupObserved",grantId=grant_id,
+                attemptId=attempt_id,lastStart=last,responseBase64=encode(bytes(raw)),complete=complete,
+                **({} if late else {"zeroPolicy":2}))
             with self.store.authority_section():
                 self._validation_observations[key]=event
                 return self._apply(event,actor,command_id+"-observe")
@@ -384,6 +389,15 @@ class ManifestPhaseRuntime:
             finally:
                 if owned:
                     with self.store.authority_section(): self._validation_observations.pop(key,None)
+
+    def abandon_late_record(self,grant_id,attempt_id,*,actor,command_id):
+        """One bounded late witness; after a crash, mark abandoned without reissue."""
+        with self.store.authority_section():
+            s=self.store.require_state(stream_id(grant_id))
+            prior=s.get("lateRecordLookups",{}).get(attempt_id,{})
+            _require(prior.get("status")=="started","MEA_LATE_RECORD_STATE")
+            return self._apply(dict(eventType="ManifestPhaseLateRecordLookupAbandoned",
+                grantId=grant_id,attemptId=attempt_id,lastStart=prior["startEpoch"]),actor,command_id)
 
     def inspect_artifact_shape(self,grant_id,attempt_id,*,actor,command_id):
         """Re-derive deterministic shape from durable wire; no caller verdict."""

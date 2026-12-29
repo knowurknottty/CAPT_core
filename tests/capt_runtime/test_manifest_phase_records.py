@@ -135,3 +135,58 @@ def test_usage_optional_reasoning_metadata(first,second,ending):
         s=store.require_state(sid)
         assert s["liability"]=={"tokens":10,"cost_units":100}
         assert full_replay(store).aggregates[sid]==s
+
+@pytest.mark.parametrize("fields,cost,status",[
+    ({"total_cost":0},100,"parsed"),
+    ({"total_cost":0.000001},10000,"parsed"),
+    ({"id":"gen-wrong","total_cost":0.000001},100,"unknown"),
+    ({"total_cost":None},100,"parsed"),
+])
+def test_post_close_late_record_is_cost_only_and_bounded(fields,cost,status):
+    with closing(EventStore(":memory:")) as store:
+        rt,clock,gid,sid=start(store)
+        clock[0]+=600
+        rt.expire_record_wait(gid,"c1",actor=ACTOR,command_id="expire")
+        rt.pause(gid,actor=GOV,command_id="pause")
+        rt.close_phase(gid,actor=GOV,command_id="close")
+        before=store.require_state(sid)
+        peer=Peer([response(**fields)])
+        try:rt.lookup_record_offline_fixture(gid,"c1",transport=peer.transport,actor=ACTOR,command_id="late",late=True)
+        finally:peer.close()
+        after=store.require_state(sid)
+        assert after["closed"]==before["closed"]
+        for key in ("state","settled_at_epoch","evidence_hash","reported_tokens"):
+            assert after["attempts"]["c1"][key]==before["attempts"]["c1"][key]
+        assert after["liability"]=={"tokens":10,"cost_units":cost}
+        assert after["lateRecordLookups"]["c1"]["status"]==status
+        head=store.head_sequence()
+        peer=Peer([response()])
+        try:
+            with pytest.raises(ManifestDenied,match="LATE_RECORD_ONCE"):
+                rt.lookup_record_offline_fixture(gid,"c1",transport=peer.transport,actor=ACTOR,command_id="late-repeat",late=True)
+            assert not peer.transport.started and store.head_sequence()==head
+        finally:peer.close()
+        assert full_replay(store).aggregates[sid]==after
+
+def test_late_record_crash_abandonment_without_new_send(monkeypatch):
+    from capt_runtime.offline_probe_pipe import OfflinePipe
+    from capt_runtime.services import RuntimeService
+    with closing(EventStore(":memory:")) as store:
+        rt,clock,gid,sid=start(store)
+        clock[0]+=600
+        rt.expire_record_wait(gid,"c1",actor=ACTOR,command_id="expire")
+        def crash(*args,**kwargs):raise RuntimeError("fixture death")
+        monkeypatch.setattr(OfflinePipe,"send",crash)
+        peer=Peer([])
+        try:
+            with pytest.raises(RuntimeError,match="fixture death"):
+                rt.lookup_record_offline_fixture(gid,"c1",transport=peer.transport,actor=ACTOR,command_id="crash",late=True)
+        finally:peer.close()
+        survivor=RuntimeService(store,manifest_phase_verifier=rt.verifier,manifest_phase_commit=rt.commit,
+                                 manifest_phase_clock=lambda:clock[0]).manifest_phase_runtime()
+        survivor.abandon_late_record(gid,"c1",actor=GOV,command_id="abandon")
+        state=store.require_state(sid)
+        assert state["lateRecordLookups"]["c1"]["status"]=="abandoned"
+        assert state["attempts"]["c1"]["state"]=="indeterminate"
+        assert state["liability"]=={"tokens":10,"cost_units":100}
+        assert full_replay(store).aggregates[sid]==state

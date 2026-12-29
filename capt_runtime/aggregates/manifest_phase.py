@@ -30,6 +30,9 @@ EVENTS={
     "ManifestPhaseRecordLookupStarted":"manifest_phase_observe",
     "ManifestPhaseRecordLookupObserved":"manifest_phase_observe",
     "ManifestPhaseRecordWaitExpired":"manifest_phase_observe",
+    "ManifestPhaseLateRecordLookupStarted":"manifest_phase_observe",
+    "ManifestPhaseLateRecordLookupObserved":"manifest_phase_observe",
+    "ManifestPhaseLateRecordLookupAbandoned":"manifest_phase_recover",
     "ManifestPhaseArtifactShapeObserved":"manifest_phase_observe",
     "ManifestPhaseValidationObserved":"manifest_phase_observe",
     "ManifestPhaseArtifactSettled":"manifest_phase_observe",
@@ -195,7 +198,8 @@ def reduce_event(current,event):
         return s
     _require(current is not None and current["grantId"]==event["grantId"],"MEA_PHASE_STATE")
     s=deepcopy(current)
-    _require("closed" not in s,"MEA_PHASE_CLOSED")
+    late=typ in {"ManifestPhaseLateRecordLookupStarted","ManifestPhaseLateRecordLookupObserved","ManifestPhaseLateRecordLookupAbandoned"}
+    _require("closed" not in s or late,"MEA_PHASE_CLOSED")
     _require(now>=s["lastEpoch"],"MEA_PHASE_CLOCK_BACKWARD")
     m=project(s); records=attempts(s)
     wires=s.get("wires",{})
@@ -315,6 +319,41 @@ def reduce_event(current,event):
                     # C7 policy 2: native prompt count is evidence, not output.
                     # Policy 1 is retained for previously written records.
                     resolve_record(s,records,i,now,"refused_zero_proven",r.evidence_digest,cost=0,tokens=0)
+    elif late:
+        i=event["attemptId"];w=s.get("recordWaits",{}).get(i)
+        a=records.get(i)
+        _require(w is not None and w["ending"]=="indeterminate" and a is not None and
+                 a.state=="indeterminate" and now>=w["cutoffEpoch"],"MEA_LATE_RECORD_STATE")
+        history=s.setdefault("lateRecordLookups",{})
+        if typ=="ManifestPhaseLateRecordLookupStarted":
+            _require(i not in history and event["requestDigest"]==digest(record_request(s,i)),
+                     "MEA_LATE_RECORD_ONCE")
+            history[i]={"startEpoch":now,"status":"started"}
+        else:
+            prior=history.get(i,{})
+            _require(prior.get("status")=="started" and event["lastStart"]==prior["startEpoch"],
+                     "MEA_LATE_RECORD_OWNER")
+            if typ=="ManifestPhaseLateRecordLookupAbandoned":
+                prior.update(status="abandoned",observedEpoch=now)
+            else:
+                raw=decode(event["responseBase64"])
+                _require(len(raw)<=RECORD_BODY_LIMIT+3 and type(event["complete"]) is bool,
+                         "MEA_RECORD_LOOKUP_BOUND")
+                prior.update(status="unknown",observedEpoch=now,digest=digest(raw),complete=event["complete"])
+                r=None
+                if event["complete"] and len(raw)>=3 and raw[:3].isdigit():
+                    try:r=parse_record(int(raw[:3]),raw[3:],w["generationId"],policy_v2=True)
+                    except ManifestDenied:pass
+                if r is not None:
+                    prior.update(status="parsed",record=asdict(r))
+                    if r.cost_units is not None:
+                        c=m.calls[m.attempts[i]]
+                        # An offline witness can raise exposure, not release the
+                        # hold. Scientific state and first ending receipt stay fixed.
+                        cost=max(c.max_cost_units,a.reported_cost_units or 0,r.cost_units)
+                        records[i]=Attempt(a.state,a.reserved_at_epoch,a.settled_at_epoch,
+                            a.evidence_hash,a.reported_tokens,cost)
+                        if cost>c.max_cost_units:s.update(paused=True,pauseReason=s["pauseReason"] or "record_overrun")
     elif typ=="ManifestPhaseArtifactShapeObserved":
         i=event["attemptId"]
         candidate=s.get("wireCandidates",{}).get(i)

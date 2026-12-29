@@ -626,13 +626,13 @@ class EventStore(object):
                 from .offline_probe_pipe import OfflinePipe
                 if type(owners.get((payload["grantId"],payload["attemptId"]))) is not OfflinePipe:
                     raise IntegrityViolation("prepared request requires transport owner")
-            if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled","ManifestPhasePromptPrepared","ManifestPhaseRecordLookupStarted","ManifestPhaseRecordLookupObserved"}:
+            if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled","ManifestPhasePromptPrepared","ManifestPhaseRecordLookupStarted","ManifestPhaseRecordLookupObserved","ManifestPhaseLateRecordLookupStarted","ManifestPhaseLateRecordLookupObserved"}:
                 payload=envelope["payload"]
                 key=(payload["grantId"],payload["attemptId"])
                 observation={k:v for k,v in payload.items() if k!="nowEpoch"}
                 if getattr(self,"_manifest_validation_observations",{}).get(key)!=observation:
                     raise IntegrityViolation("manifest validation observation requires trusted host owner")
-            if typ=="ManifestPhaseRecordWaitExpired" and (payload["grantId"],payload["attemptId"]) in observations:
+            if typ in {"ManifestPhaseRecordWaitExpired","ManifestPhaseLateRecordLookupAbandoned"} and (payload["grantId"],payload["attemptId"]) in observations:
                 raise IntegrityViolation("manifest record lookup is active")
             current = self.load_state(append.stream_id)
             if typ in ACCOUNT_ACTIVE and payload.get("accountPolicy")!=2:

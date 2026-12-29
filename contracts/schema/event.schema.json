@@ -92,6 +92,10 @@
         "ManifestPhaseRecordLookupStarted",
         "ManifestPhaseRecordLookupObserved",
         "ManifestPhaseRecordWaitExpired",
+        "ManifestPhaseLateRecordLookupStarted",
+        "ManifestPhaseLateRecordLookupObserved",
+        "ManifestPhaseLateRecordLookupAbandoned",
+
 
         "ManifestPhaseArtifactShapeObserved",
         "ManifestPhaseValidationObserved",
@@ -508,6 +512,128 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 255
+            }
+          }
+        },
+        {
+          "title": "ManifestPhaseLateRecordLookupStartedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "nowEpoch",
+            "attemptId",
+            "requestDigest"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "ManifestPhaseLateRecordLookupStarted"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 253402300799
+            },
+            "attemptId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "requestDigest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
+          }
+        },
+        {
+          "title": "ManifestPhaseLateRecordLookupObservedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "nowEpoch",
+            "attemptId",
+            "lastStart",
+            "responseBase64",
+            "complete"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "ManifestPhaseLateRecordLookupObserved"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 253402300799
+            },
+            "attemptId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "lastStart": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 253402300799
+            },
+            "responseBase64": {
+              "type": "string",
+              "maxLength": 174768
+            },
+            "complete": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "title": "ManifestPhaseLateRecordLookupAbandonedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "nowEpoch",
+            "attemptId",
+            "lastStart"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "ManifestPhaseLateRecordLookupAbandoned"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 253402300799
+            },
+            "attemptId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "lastStart": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 253402300799
             }
           }
         },
