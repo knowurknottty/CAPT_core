@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from types import MappingProxyType
 from typing import Mapping
 
@@ -139,6 +140,23 @@ def load_manifest(raw: bytes, *, expected_digest: str, running_commit: str,
     _require(type(raw) is bytes and 0 < len(raw) <= MAX_MANIFEST_BYTES,
              "MANIFEST_SIZE")
     _require(digest(raw) == _string(expected_digest, _SHA), "MANIFEST_DIGEST")
+    # Cache only the immutable parsed contract. Recompute commitments on
+    # every access, including cache hits; never cache grants, expiry checks,
+    # reservations, actor authority, or mutable ledger projections. Keep
+    # only two raw manifests/parsed results per process, not source files.
+    return _parse_manifest(raw, expected_digest, _string(running_commit, _COMMIT),
+                           digest(schedule_bytes), digest(call_list_bytes))
+
+
+@lru_cache(maxsize=2)
+def _parse_manifest(raw: bytes, expected_digest: str, running_commit: str,
+                    schedule_digest: str, call_list_digest: str) -> Manifest:
+    """Bounded process-local memo of a deterministic immutable parse.
+
+    All inputs in the key are exact bytes or validated commitments calculated
+    from bytes by load_manifest. No evidence, authorization or policy is
+    inferred from a hit. Exceptions are never cached.
+    """
     try:
         obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object,
                          parse_constant=lambda _: (_ for _ in ()).throw(
@@ -156,10 +174,10 @@ def load_manifest(raw: bytes, *, expected_digest: str, running_commit: str,
     hashes = {k: _string(root[k], _SHA) for k in (
         "schedule_hash", "call_list_hash", "spec_hash", "compiler_hash", "tokenizer_hash",
         "validator_hash", "build_hash", "credential_identity", "route_hash")}
-    _require(digest(schedule_bytes) == hashes["schedule_hash"], "MANIFEST_SCHEDULE")
-    _require(digest(call_list_bytes) == hashes["call_list_hash"], "MANIFEST_CALL_LIST")
+    _require(schedule_digest == hashes["schedule_hash"], "MANIFEST_SCHEDULE")
+    _require(call_list_digest == hashes["call_list_hash"], "MANIFEST_CALL_LIST")
     commit = _string(root["code_commit"], _COMMIT)
-    _require(commit == _string(running_commit, _COMMIT), "MANIFEST_COMMIT")
+    _require(commit == running_commit, "MANIFEST_COMMIT")
     strings = {k: _string(root[k]) for k in ("phase", "model", "endpoint", "precision")}
     caps = {k: _integer(root[k], 1) for k in (
         "expires_at_epoch", "logical_ceiling", "attempt_ceiling", "token_ceiling",

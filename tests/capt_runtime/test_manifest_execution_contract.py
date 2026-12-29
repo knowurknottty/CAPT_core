@@ -428,3 +428,34 @@ class TestAdmissionPolicy(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_manifest_cache_is_immutable_bounded_and_does_not_bypass_pins():
+    import pytest
+    from capt_runtime.manifest_execution_contract import _parse_manifest
+    _parse_manifest.cache_clear()
+    try:
+        first = load()
+        second = load()
+        assert first is second
+        assert _parse_manifest.cache_info().hits == 1
+        with pytest.raises(TypeError):
+            first.attempts["foreign"] = "c1"
+        # Warm cache must not authorize changed source bytes, digest or commit.
+        for overrides, reason in (
+            ({"schedule_bytes": SCHEDULE + b"x"}, "MANIFEST_SCHEDULE"),
+            ({"call_list_bytes": CALL_LIST + b"x"}, "MANIFEST_CALL_LIST"),
+            ({"expected_digest": H}, "MANIFEST_DIGEST"),
+            ({"running_commit": "2" * 40}, "MANIFEST_COMMIT"),
+        ):
+            with pytest.raises(ManifestDenied, match=reason):
+                load(**overrides)
+        assert _parse_manifest.cache_info().currsize == 1
+        for delta in range(1, 4):
+            obj = candidate()
+            obj["expires_at_epoch"] += delta
+            assert load(obj).expires_at_epoch == obj["expires_at_epoch"]
+        assert _parse_manifest.cache_info().currsize == 2
+        assert load() == first and load() is not first
+    finally:
+        _parse_manifest.cache_clear()
