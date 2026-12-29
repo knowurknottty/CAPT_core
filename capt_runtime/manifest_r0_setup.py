@@ -29,7 +29,7 @@ from .manifest_provider_transport import register_service_credential
 from .services import RuntimeService
 from .store import EventStore
 
-from .manifest_execution_contract import _require, _unique_object, _integer, digest
+from .manifest_execution_contract import ManifestDenied, _require, _unique_object, _integer, digest
 from .manifest_external_approval import ApprovalContext, ApprovalVerifier, approval_message
 from .manifest_prompt_counts import CountPolicy, build_count_binding
 from .manifest_provider_authority import R0_APPROVED_MODEL_NAMES, provider_manifest_bytes
@@ -217,14 +217,22 @@ def attach_initial_phase(store, prepared, public_key, *, manifest, message, sign
         "rationale":"Exact verified R0 scope only.","decidedBy":gov,"decidedAt":stamp,
         "externalCommitments":bindings}
     svc.evaluate_policy(policy,metadata(gov["kind"],gov["actorId"],"policy",stamp))
-    stamp = utc_timestamp(clock())
-    grant = {"schemaVersion":"1.0.0","grantId":c.grant_id,"subject":subject,"capabilityId":PROVIDER_CAPABILITY,
-        "operations":[OPERATION],"scope":SCOPE,"policyDecisionId":policy_id,"policyBundleDigest":policy_digest,
-        "approvalRequestId":req,"conditions":CONDITIONS,"maxUses":99,"validFrom":utc_timestamp(c.not_before_epoch),
-        "validUntil":utc_timestamp(c.expires_at_epoch),"issuedBy":gov,"issuedAt":stamp,"externalCommitments":bindings}
-    fp = commands.fingerprint("issue_grant_from_human_approval",{"requestId":req,"grant":grant,"useId":use})
-    svc.issue_provider_probe_grant(req,grant,metadata(gov["kind"],gov["actorId"],"grant",stamp,fp),
-                                  use_id=use,signature_b64=sig,**prepared.options)
+    # Issuance must start and end within one clock second. A refusal for that
+    # reason commits nothing, so only it is repeated, with a new true timestamp.
+    for attempt in range(5):
+        stamp = utc_timestamp(clock())
+        grant = {"schemaVersion":"1.0.0","grantId":c.grant_id,"subject":subject,"capabilityId":PROVIDER_CAPABILITY,
+            "operations":[OPERATION],"scope":SCOPE,"policyDecisionId":policy_id,"policyBundleDigest":policy_digest,
+            "approvalRequestId":req,"conditions":CONDITIONS,"maxUses":99,"validFrom":utc_timestamp(c.not_before_epoch),
+            "validUntil":utc_timestamp(c.expires_at_epoch),"issuedBy":gov,"issuedAt":stamp,"externalCommitments":bindings}
+        fp = commands.fingerprint("issue_grant_from_human_approval",{"requestId":req,"grant":grant,"useId":use})
+        try:
+            svc.issue_provider_probe_grant(req,grant,metadata(gov["kind"],gov["actorId"],"grant",stamp,fp),
+                                          use_id=use,signature_b64=sig,**prepared.options)
+            break
+        except ManifestDenied as exc:
+            if attempt == 4 or str(exc) not in {"R0_PROVIDER_ISSUE_TIME","R0_PROVIDER_ISSUE_CLOCK_CHANGED"}:
+                raise
     rt = svc.provider_probe_runtime()
     actor = (gov["kind"],gov["actorId"])
     if first:

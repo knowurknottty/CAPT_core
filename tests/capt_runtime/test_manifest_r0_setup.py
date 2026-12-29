@@ -11,6 +11,7 @@ from capt_runtime.manifest_execution_contract import ManifestDenied, digest
 from capt_runtime.manifest_provider_authority import R0_APPROVED_MODEL_NAMES
 from capt_runtime.manifest_r0_setup import prepare, verify_prepared
 from capt_runtime.manifest_probe_authority import utc_timestamp
+from capt_runtime.manifest_provider_transport import register_service_credential
 from capt_runtime.store import EventStore
 from test_manifest_route_probe import sources
 from test_manifest_prompt_counts import fixture, raw
@@ -187,3 +188,44 @@ def test_rotation_preserves_single_account_and_rejects_repeat(tmp_path,monkeypat
     with pytest.raises(ManifestDenied,match="R0_SETUP_PRIOR_PHASE_NOT_CLOSED"):
         setup.rotate(q,pub,**args)
     assert len(list(root.glob("phase-*")))==1
+
+
+@pytest.mark.parametrize("ticks,ok",[(1,True),(4,True),(5,False)])
+def test_clock_tick_during_issuance_is_repeated_without_a_trace(tmp_path,monkeypatch,ticks,ok):
+    from capt_runtime import services as services_module
+    from capt_runtime.manifest_r0_setup import attach_initial_phase
+    config,data,key=inputs()
+    pub=key.public_key().public_bytes_raw()
+    p=prepare(config,data,pub)
+    cred=(tmp_path/"credentials").resolve()
+    cred.mkdir(mode=0o700)
+    f=cred/"provider-account-test.key"
+    f.write_bytes(b"synthetic-test-only-"+b"x"*32)
+    f.chmod(0o600)
+    register_service_credential(cred,account_id="account-test",credential_name=config["credential_name"])
+    now=[ISSUED]; left=[ticks]; heads=[]
+    original=services_module.RuntimeService.issue_provider_probe_grant
+    with closing(EventStore(":memory:",explicit_state_key=bytes(32))) as store:
+        def issue(self,*args,**kwargs):
+            heads.append(store.head_sequence())
+            if left[0]:
+                left[0]-=1
+                reads=[0]
+                clock=self._provider_clock
+                def ticking():
+                    reads[0]+=1
+                    if reads[0]==2: now[0]+=1
+                    return clock()
+                self._provider_clock=ticking
+                try: return original(self,*args,**kwargs)
+                finally: self._provider_clock=clock
+            return original(self,*args,**kwargs)
+        monkeypatch.setattr(services_module.RuntimeService,"issue_provider_probe_grant",issue)
+        args=dict(manifest=p.context.manifest_raw,message=p.message,signature=key.sign(p.message),
+            credential_root=cred,credential_name=config["credential_name"],clock=lambda:now[0])
+        if ok:
+            assert attach_initial_phase(store,p,pub,**args)["status"]=="attached_not_dispatched"
+        else:
+            with pytest.raises(ManifestDenied,match="R0_PROVIDER_ISSUE_CLOCK_CHANGED"):
+                attach_initial_phase(store,p,pub,**args)
+        assert len(heads)==min(ticks+1,5) and len(set(heads))==1
