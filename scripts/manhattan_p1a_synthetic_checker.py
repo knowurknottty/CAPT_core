@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import socket
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -95,25 +96,41 @@ def offline_namespace():
     return os.readlink("/proc/self/ns/net")
 
 
+def check_paths(path,db_path):
+    """Require checker-controlled, non-replaceable paths before opening them.
+
+    Shared group traversal and socket access are allowed; write access to the
+    directory would let the execution account unlink the checker database.
+    A writable or execution-owned ancestor could replace the entire directory.
+    """
+    uid=os.geteuid()
+    if (not path.is_absolute() or path!=path.resolve() or path.exists()
+            or not db_path.is_absolute() or db_path!=db_path.resolve() or path.parent!=db_path.parent
+            or path==db_path or not path.parent.is_dir() or path.parent.stat().st_uid!=uid
+            or path.parent.stat().st_mode&0o022):
+        raise SystemExit("REFUSED: existing dedicated checker-owned directory required")
+    if db_path.exists() and (not db_path.is_file() or db_path.stat().st_uid!=uid or db_path.stat().st_mode&0o077):
+        raise SystemExit("REFUSED: database custody")
+    for ancestor in path.parent.parents:
+        info=ancestor.lstat()
+        if info.st_uid not in {0,uid} or info.st_mode&0o022 or not stat.S_ISDIR(info.st_mode):
+            raise SystemExit("REFUSED: checker path ancestor custody")
+
+
 def serve(path,db_path,client_uid,max_requests):
     if not sys.platform.startswith("linux") or os.geteuid()==0 or client_uid<=0 or client_uid==os.geteuid():
         raise SystemExit("REFUSED: Linux distinct non-root UIDs required")
     namespace=offline_namespace()
     if not 1<=max_requests<=64:raise SystemExit("REFUSED: request bound")
-    if (not path.is_absolute() or path!=path.resolve() or path.exists()
-            or not db_path.is_absolute() or db_path!=db_path.resolve() or path.parent!=db_path.parent
-            or not path.parent.is_dir() or path.parent.stat().st_uid!=os.geteuid()
-            or path.parent.stat().st_mode&0o002):
-        raise SystemExit("REFUSED: existing dedicated checker-owned directory required")
-    if db_path.exists() and (not db_path.is_file() or db_path.stat().st_uid!=os.geteuid() or db_path.stat().st_mode&0o077):
-        raise SystemExit("REFUSED: database custody")
+    check_paths(path,db_path)
     os.umask(0o077)
     with sqlite3.connect(db_path) as db,socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as listener:
         initialize(db)
         listener.bind(str(path));os.chmod(path,0o660);listener.listen(4);listener.settimeout(180)
         try:
             print(json.dumps({"kind":"synthetic_checker_ready","uid":os.geteuid(),"clientUid":client_uid,
-                "scriptSha256":hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),"socket":str(path),"networkNamespace":namespace}),flush=True)
+                "scriptSha256":hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),"socket":str(path),"networkNamespace":namespace,
+                "initialReports":db.execute("SELECT count(*) FROM checked").fetchone()[0]}),flush=True)
             for _ in range(max_requests):
                 conn,_=listener.accept()
                 with conn:

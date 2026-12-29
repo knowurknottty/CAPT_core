@@ -24,7 +24,10 @@ the study checker, the host provider, or a scientific result.
   accounts. Operator provides an immutable source tree, a new scratch path
   under an execution-owned parent, and a dedicated checker-owned directory
   with traversal/socket access for the execution UID through a shared group.
-  Checker database is private to the checker. Use fresh paths per model.
+  Neither the checker directory nor its ancestors may be group/world-writable;
+  ancestors must be root- or checker-owned. Checker database is private to the
+  checker. Use fresh paths per model, with `initialReports: 0` in the checker
+  ready receipt.
 - Both processes must run in the same independently established network
   namespace with **only lo** (inspect with `ip -o link show`, not stale sysfs).
   No network installation during testing. No credentials in either environment.
