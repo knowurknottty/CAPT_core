@@ -4,7 +4,7 @@
 // regenerate:     python3 contracts/tools/generate.py
 // drift check:    python3 contracts/tools/check_drift.py
 // schema version: 1.0.0
-// source digest:  sha256:7ab4f0e149d9741099121624d2cea12279397d460b03d0ece84cb81dafbd152e
+// source digest:  sha256:649efa3f5c72df595be4c40cff39276c52a6f74b2c4e44d71276e08f2ba50ae5
 //
 // The JSON Schema source is normative (ADR-0101). Edits made here are
 // erased on the next generation and will fail the CI drift check.
@@ -2072,6 +2072,8 @@ export interface ManifestPhaseLateRecordLookupObservedPayload {
   readonly lastStart: number;
   readonly nowEpoch: number;
   readonly responseBase64: string;
+  readonly tlsPeerDigest?: string;
+  readonly transportKind?: "local_tls";
 }
 
 /** ManifestPhaseLateRecordLookupStartedPayload */
@@ -2081,6 +2083,7 @@ export interface ManifestPhaseLateRecordLookupStartedPayload {
   readonly grantId: string;
   readonly nowEpoch: number;
   readonly requestDigest: string;
+  readonly transportKind?: "local_tls";
 }
 
 /** ManifestPhaseOmittedPayload */
@@ -2128,6 +2131,8 @@ export interface ManifestPhaseRecordLookupObservedPayload {
   readonly lastStart: number;
   readonly nowEpoch: number;
   readonly responseBase64: string;
+  readonly tlsPeerDigest?: string;
+  readonly transportKind?: "local_tls";
   readonly zeroPolicy?: number;
 }
 
@@ -2138,6 +2143,7 @@ export interface ManifestPhaseRecordLookupStartedPayload {
   readonly grantId: string;
   readonly nowEpoch: number;
   readonly requestDigest: string;
+  readonly transportKind?: "local_tls";
 }
 
 /** ManifestPhaseRecordWaitExpiredPayload */

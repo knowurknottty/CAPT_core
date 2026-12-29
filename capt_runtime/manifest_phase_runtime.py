@@ -1,6 +1,7 @@
 """Trusted, offline-only lifecycle. No driver or transport entrypoint."""
 import base64
 import time
+import http.client
 from . import commands
 from .aggregates import CapabilityAggregate, HumanApprovalAggregate
 from .aggregates.manifest_phase import EVENTS,KIND_STREAM,stream_id,source_bytes,decode,reduce_event,fixture_body,project,attempts,require_dispatch_row,record_request
@@ -11,6 +12,7 @@ from .manifest_phase_authority import verify_authority
 from .manifest_probe_authority import utc_timestamp
 from .store import AppendRequest
 from .offline_probe_pipe import OfflinePipe,PipeDeadline
+from .offline_probe_http import OfflineGenerationLookup,HTTPDeadline
 from .manifest_validation_host import PinnedValidationHost, PinnedCheckerHost
 from .manifest_phase_sources import verify_task
 from .manifest_phase_settlement import canonical_artifact
@@ -340,14 +342,17 @@ class ManifestPhaseRuntime:
                 attemptId=attempt_id),actor,command_id)
 
     def lookup_record_offline_fixture(self,grant_id,attempt_id,*,transport,actor,command_id,local_timeout=5,late=False):
-        """Synthetic generation-record witness: 3 ASCII status bytes + JSON + EOF.
-        No HTTP, credentials, API endpoint, caller verdict or real provider proof.
+        """Synthetic generation-record witness: local TLS GET or anonymous pipe.
+        Local TLS validates a fixture certificate and exact GET framing. No
+        external endpoint, credentials, caller verdict or real provider proof.
         """
         require_authority("manifest_phase_observe",actor[0])
         _require(type(late) is bool,"MEA_LATE_RECORD_MODE")
-        _require(type(transport) is OfflinePipe and not transport.started and not transport.closed,
+        _require(type(transport) in {OfflinePipe,OfflineGenerationLookup} and not transport.started and not transport.closed,
                  "MEA_PHASE_PIPE_ONLY")
         _require(type(local_timeout) in {int,float} and 0<local_timeout<=5,"MEA_PHASE_FIXTURE_TIMEOUT")
+        tls=type(transport) is OfflineGenerationLookup
+        kind={"transportKind":"local_tls"} if tls else {}
         key=(grant_id,attempt_id); owned=False; started=False
         try:
             with self.store.authority_section():
@@ -355,29 +360,46 @@ class ManifestPhaseRuntime:
                 _require(actor[1]==s["actorId"] and not self._storage_fenced,"MEA_VALIDATION_SUBJECT")
                 _require(key not in self._owners and key not in self._validation_observations,
                          "MEA_RECORD_LOOKUP_ACTIVE")
-                body=record_request(s,attempt_id)
+                body=record_request(s,attempt_id,transport_kind=kind.get("transportKind"))
                 event=dict(eventType="ManifestPhaseLateRecordLookupStarted" if late else "ManifestPhaseRecordLookupStarted",grantId=grant_id,
-                    attemptId=attempt_id,requestDigest=digest(body))
+                    attemptId=attempt_id,requestDigest=digest(body),**kind)
                 self._validation_observations[key]=event; owned=True
                 self._apply(event,actor,command_id+"-start"); started=True
                 latest=self.store.require_state(stream_id(grant_id))
                 last=(latest["lateRecordLookups"][attempt_id]["startEpoch"] if late else latest["recordWaits"][attempt_id]["lastStart"])
             deadline=time.monotonic()+local_timeout
-            raw=bytearray(); complete=False
-            try:
-                transport.send(body,deadline)
-                while len(raw)<=RECORD_BODY_LIMIT+3:
-                    block=transport.read(deadline, min(65536, RECORD_BODY_LIMIT+4-len(raw)))
-                    if not block:
-                        complete=True; break
-                    raw.extend(block)
-            except (OSError,PipeDeadline):
-                pass
+            raw=bytearray(); complete=False;peer_digest=None
+            if tls:
+                receiver=None
+                try:
+                    transport.qualify_tls(deadline=deadline)
+                    peer_digest=transport._tls_proof["tlsPeerDigest"]
+                    generation=latest["recordWaits"][attempt_id]["generationId"]
+                    transport.begin_lookup(generation,deadline=deadline)
+                    transport.finish()
+                    receiver=transport.response()
+                    head=receiver.read_head(clock=self.clock)
+                    payload,complete=receiver.read_bounded_body()
+                    raw.extend(str(head.status).encode("ascii")+payload)
+                except (OSError,HTTPDeadline,http.client.HTTPException,ManifestDenied):
+                    complete=False
+                finally:
+                    if receiver is not None:receiver.close()
+            else:
+                try:
+                    transport.send(body,deadline)
+                    while len(raw)<=RECORD_BODY_LIMIT+3:
+                        block=transport.read(deadline, min(65536, RECORD_BODY_LIMIT+4-len(raw)))
+                        if not block:
+                            complete=True; break
+                        raw.extend(block)
+                except (OSError,PipeDeadline):
+                    pass
             if len(raw)>RECORD_BODY_LIMIT+3:
                 complete=False; del raw[RECORD_BODY_LIMIT+3:]
             event=dict(eventType="ManifestPhaseLateRecordLookupObserved" if late else "ManifestPhaseRecordLookupObserved",grantId=grant_id,
                 attemptId=attempt_id,lastStart=last,responseBase64=encode(bytes(raw)),complete=complete,
-                **({} if late else {"zeroPolicy":2}))
+                **({} if late else {"zeroPolicy":2}),**kind,**({"tlsPeerDigest":peer_digest} if peer_digest is not None else {}))
             with self.store.authority_section():
                 self._validation_observations[key]=event
                 return self._apply(event,actor,command_id+"-observe")

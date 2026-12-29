@@ -4,7 +4,7 @@
 # regenerate:     python3 contracts/tools/generate.py
 # drift check:    python3 contracts/tools/check_drift.py
 # schema version: 1.0.0
-# source digest:  sha256:7ab4f0e149d9741099121624d2cea12279397d460b03d0ece84cb81dafbd152e
+# source digest:  sha256:649efa3f5c72df595be4c40cff39276c52a6f74b2c4e44d71276e08f2ba50ae5
 #
 # The JSON Schema source is normative (ADR-0101). Edits made here are
 # erased on the next generation and will fail the CI drift check.
@@ -2187,6 +2187,8 @@ class ManifestPhaseLateRecordLookupObservedPayload(object):
     lastStart: int
     nowEpoch: int
     responseBase64: str
+    tlsPeerDigest: Optional[str] = None
+    transportKind: Optional[Literal["local_tls"]] = None
 
 
 @dataclass(frozen=True)
@@ -2198,6 +2200,7 @@ class ManifestPhaseLateRecordLookupStartedPayload(object):
     grantId: str
     nowEpoch: int
     requestDigest: str
+    transportKind: Optional[Literal["local_tls"]] = None
 
 
 @dataclass(frozen=True)
@@ -2253,6 +2256,8 @@ class ManifestPhaseRecordLookupObservedPayload(object):
     lastStart: int
     nowEpoch: int
     responseBase64: str
+    tlsPeerDigest: Optional[str] = None
+    transportKind: Optional[Literal["local_tls"]] = None
     zeroPolicy: Optional[int] = None
 
 
@@ -2265,6 +2270,7 @@ class ManifestPhaseRecordLookupStartedPayload(object):
     grantId: str
     nowEpoch: int
     requestDigest: str
+    transportKind: Optional[Literal["local_tls"]] = None
 
 
 @dataclass(frozen=True)

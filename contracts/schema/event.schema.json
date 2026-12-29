@@ -432,7 +432,8 @@
             "requestDigest": {
               "type": "string",
               "pattern": "^sha256:[0-9a-f]{64}$"
-            }
+            },
+            "transportKind": {"type":"string","const":"local_tls"}
           }
         },
         {
@@ -480,7 +481,9 @@
             "complete": {
               "type": "boolean"
             },
-            "zeroPolicy": {"type": "integer", "const": 2}
+            "zeroPolicy": {"type": "integer", "const": 2},
+            "transportKind": {"type":"string","const":"local_tls"},
+            "tlsPeerDigest": {"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}
           }
         },
         {
@@ -549,7 +552,8 @@
             "requestDigest": {
               "type": "string",
               "pattern": "^sha256:[0-9a-f]{64}$"
-            }
+            },
+            "transportKind": {"type":"string","const":"local_tls"}
           }
         },
         {
@@ -596,7 +600,9 @@
             },
             "complete": {
               "type": "boolean"
-            }
+            },
+            "transportKind": {"type":"string","const":"local_tls"},
+            "tlsPeerDigest": {"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}
           }
         },
         {

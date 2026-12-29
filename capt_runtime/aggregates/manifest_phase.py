@@ -12,6 +12,7 @@ from ..contracts import canonical_json
 from .. import manifest_phase_wire as wire
 from ..provider_http_evidence import GENERATION_ID, WAIT_SECONDS, RECORD_BODY_LIMIT, parse_record
 from ..manifest_native_record_wait import CADENCE_SECONDS
+from ..offline_probe_http import lookup_frame
 from ..manifest_phase_settlement import canonical_artifact, artifact_receipt, ARTIFACT_TOKEN_CEILING, check_receipt, ArtifactReceipt
 from ..manifest_phase_sources import verify_task
 from ..manifest_phase_inputs import derive_prepared
@@ -179,10 +180,22 @@ def resolve_record(s,records,i,now,ending,proof,*,cost=None,tokens=None):
     records[i]=Attempt(ending,a.reserved_at_epoch,now,proof,tokens,cost)
 
 
-def record_request(s,i):
+def record_request(s,i,*,transport_kind=None):
     w=s["recordWaits"][i]
+    if transport_kind=="local_tls":return lookup_frame(w["generationId"])
+    _require(transport_kind is None,"MEA_RECORD_TRANSPORT_KIND")
     return canonical_json({"kind":"manhattan-offline-generation-record-v1",
         "grantId":s["grantId"],"attemptId":i,"generationId":w["generationId"]}).encode()
+
+
+def apply_tls_receipt(event,receipt):
+    if event.get("transportKind")=="local_tls":
+        peer=event.get("tlsPeerDigest")
+        _require(peer is None or (type(peer) is str and len(peer)==71 and peer.startswith("sha256:")
+                 and all(c in "0123456789abcdef" for c in peer[7:])),"MEA_RECORD_TLS_PEER")
+        _require(not event["complete"] or peer is not None,"MEA_RECORD_TLS_PEER")
+        receipt.update(transportKind="local_tls",tlsPeerDigest=peer)
+    else:_require("tlsPeerDigest" not in event,"MEA_RECORD_TRANSPORT_KIND")
 
 
 def reduce_event(current,event):
@@ -290,14 +303,18 @@ def reduce_event(current,event):
         elif typ=="ManifestPhaseRecordLookupStarted":
             _require(not w["inFlight"] and now<w["cutoffEpoch"] and
                 (w["lastStart"] is None or now>=w["lastStart"]+CADENCE_SECONDS),"MEA_RECORD_LOOKUP_CADENCE")
-            _require(event["requestDigest"]==digest(record_request(s,i)),"MEA_RECORD_REQUEST_BINDING")
+            _require(event["requestDigest"]==digest(record_request(s,i,transport_kind=event.get("transportKind"))),"MEA_RECORD_REQUEST_BINDING")
             w.update(lastStart=now,inFlight=True)
+            if event.get("transportKind")=="local_tls":w["lookupTransportKind"]="local_tls"
+            else:w.pop("lookupTransportKind",None)
         else:
             _require(w["inFlight"] and event["lastStart"]==w["lastStart"],"MEA_RECORD_LOOKUP_OWNER")
             raw=decode(event["responseBase64"])
             _require(len(raw)<=RECORD_BODY_LIMIT+3 and type(event["complete"]) is bool,"MEA_RECORD_LOOKUP_BOUND")
             w["inFlight"]=False
+            _require(event.get("transportKind")==w.get("lookupTransportKind"),"MEA_RECORD_TRANSPORT_KIND")
             receipt={"epoch":now,"digest":digest(raw),"complete":event["complete"],"status":"unknown"}
+            apply_tls_receipt(event,receipt)
             w["observations"].append(receipt)
             r=None
             if event["complete"] and len(raw)>=3 and raw[:3].isdigit():
@@ -326,9 +343,10 @@ def reduce_event(current,event):
                  a.state=="indeterminate" and now>=w["cutoffEpoch"],"MEA_LATE_RECORD_STATE")
         history=s.setdefault("lateRecordLookups",{})
         if typ=="ManifestPhaseLateRecordLookupStarted":
-            _require(i not in history and event["requestDigest"]==digest(record_request(s,i)),
+            _require(i not in history and event["requestDigest"]==digest(record_request(s,i,transport_kind=event.get("transportKind"))),
                      "MEA_LATE_RECORD_ONCE")
             history[i]={"startEpoch":now,"status":"started"}
+            if event.get("transportKind")=="local_tls":history[i]["transportKind"]="local_tls"
         else:
             prior=history.get(i,{})
             _require(prior.get("status")=="started" and event["lastStart"]==prior["startEpoch"],
@@ -339,7 +357,9 @@ def reduce_event(current,event):
                 raw=decode(event["responseBase64"])
                 _require(len(raw)<=RECORD_BODY_LIMIT+3 and type(event["complete"]) is bool,
                          "MEA_RECORD_LOOKUP_BOUND")
+                _require(event.get("transportKind")==prior.get("transportKind"),"MEA_RECORD_TRANSPORT_KIND")
                 prior.update(status="unknown",observedEpoch=now,digest=digest(raw),complete=event["complete"])
+                apply_tls_receipt(event,prior)
                 r=None
                 if event["complete"] and len(raw)>=3 and raw[:3].isdigit():
                     try:r=parse_record(int(raw[:3]),raw[3:],w["generationId"],policy_v2=True)

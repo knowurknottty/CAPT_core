@@ -190,3 +190,51 @@ def test_late_record_crash_abandonment_without_new_send(monkeypatch):
         assert state["attempts"]["c1"]["state"]=="indeterminate"
         assert state["liability"]=={"tokens":10,"cost_units":100}
         assert full_replay(store).aggregates[sid]==state
+
+@pytest.mark.parametrize("mode,expected",[
+    ("ok","refused_zero_proven"),("truncated","started"),("ambiguous","started"),("wrong-id","started"),
+])
+def test_real_local_tls_generation_get(tmp_path,mode,expected):
+    import threading
+    from capt_runtime.offline_probe_http import OfflineGenerationLookup,lookup_frame
+    from capt_runtime.manifest_execution_contract import digest
+    from test_manifest_https_fixture import contexts
+    client,server,_=contexts(tmp_path)
+    with closing(EventStore(":memory:")) as store:
+        rt,clock,gid,sid=start(store)
+        transport,raw=OfflineGenerationLookup.pair_tls(client)
+        received=[];errors=[]
+        body=response(native_tokens_prompt=5)[3:]
+        if mode=="wrong-id":body=body.replace(b"gen-record-fixture",b"gen-other")
+        length=len(body)+(10 if mode=="truncated" else 0)
+        headers=f"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n".encode()
+        if mode=="ambiguous":headers+=b"Transfer-Encoding: chunked\r\n"
+        def peer():
+            try:
+                raw.settimeout(5)
+                with server.wrap_socket(raw,server_side=True) as sock:
+                    with sock.makefile("rb") as rd:
+                        lines=[]
+                        while True:
+                            line=rd.readline(1024)
+                            assert line
+                            lines.append(line)
+                            if line==b"\r\n":break
+                        received.append(b"".join(lines))
+                        sock.sendall(headers+b"\r\n"+body)
+            except BaseException as exc:errors.append(exc)
+            finally:raw.close()
+        thread=threading.Thread(target=peer,daemon=True);thread.start()
+        try:rt.lookup_record_offline_fixture(gid,"c1",transport=transport,actor=ACTOR,command_id="tls")
+        finally:thread.join(8)
+        assert not thread.is_alive() and not errors
+        assert received==[lookup_frame("gen-record-fixture")]
+        assert b"Authorization:" not in received[0]
+        s=store.require_state(sid)
+        assert s["attempts"]["c1"]["state"]==expected
+        obs=s["recordWaits"]["c1"]["observations"][-1]
+        assert obs["transportKind"]=="local_tls" and obs["tlsPeerDigest"].startswith("sha256:")
+        assert s["liability"]==({"tokens":0,"cost_units":0} if expected=="refused_zero_proven" else {"tokens":10,"cost_units":100})
+        env=[e for e in store.read_stream(sid) if e["eventType"]=="ManifestPhaseRecordLookupStarted"][-1]
+        assert env["payload"]["requestDigest"]==digest(received[0])
+        assert full_replay(store).aggregates[sid]==s
