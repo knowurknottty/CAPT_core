@@ -122,7 +122,7 @@ class ManifestPhaseRuntime:
         return self._apply(dict(eventType="ManifestPhasePaused",grantId=grant_id),actor,command_id)
 
     def recover(self,grant_id,*,actor,command_id):
-        return self._apply(dict(eventType="ManifestPhaseRecovered",grantId=grant_id,recoveryPolicy=2),actor,command_id)
+        return self._apply(dict(eventType="ManifestPhaseRecovered",grantId=grant_id,recoveryPolicy=3),actor,command_id)
 
     def execute_offline_fixture(self,grant_id,attempt_id,*,transport,actor,command_id,local_timeout=5):
         """One deterministic local pipe witness, never a study/model prompt.
@@ -164,7 +164,7 @@ class ManifestPhaseRuntime:
             except ManifestDenied:
                 fault="dispatch_fenced"
             except PipeDeadline:
-                fault="deadline"
+                fault="connection_lost"  # request write did not complete
             except OSError:
                 fault="connection_lost"
             sequence=0
@@ -177,7 +177,7 @@ class ManifestPhaseRuntime:
                     state=self.store.require_state(stream_id(grant_id))["wires"][attempt_id]
                     if state["terminal"] is not None: break
             self._apply(dict(eventType="ManifestPhaseWireClosed",grantId=grant_id,attemptId=attempt_id,
-                             fault=fault),actor,command_id+"-close")
+                             fault=fault,endingPolicy=2),actor,command_id+"-close")
             candidate=self.store.require_state(stream_id(grant_id))["wireCandidates"][attempt_id]
             if candidate["ending"]=="wire_complete":
                 self.inspect_artifact_shape(grant_id,attempt_id,actor=actor,command_id=command_id+"-shape")

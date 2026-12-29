@@ -28,22 +28,24 @@ def ingest(state,raw,sequence):
     _require("visible" in state,"MEA_WIRE_CAPTURE")
     return wire.ingest(state,raw,sequence)
 
-def conclude(state,manifest: Manifest,call: Call,*,fault=None):
+def conclude(state,manifest: Manifest,call: Call,*,fault=None,ending_policy=2):
     """No proof of zero can be inferred from a streamed report of zero.
 
     A complete stop plus coherent final usage is a candidate, not a valid
-    answer. Positive observed output/charge on a partial response makes the
-    scientific call failed, but missing usage components keep full holds in
-    the later settlement reducer. Exact provider identity is conservative:
+    answer. Policy 2 distinguishes a provider-reported error or open deadline
+    from a lost connection. Missing usage components keep full holds.
+    Policy 1 is retained exclusively for historical event replay. Exact provider identity is conservative:
     aliases require a separately pinned route mapping.
     """
     _require(type(manifest) is Manifest and manifest.calls.get(call.invocation_id)==call
              and "visible" in state,"MEA_WIRE_SCOPE")
     _require(fault in {None,"deadline","connection_lost","worker_lost","dispatch_fenced","wire_bound"},
              "MEA_WIRE_FAULT")
+    _require(type(ending_policy) is int and ending_policy in {1,2},"MEA_WIRE_ENDING_POLICY")
     evidence=state["chain"] if state["sequence"] else None
     usage=state["usage"] or {}
-    complete=(wire.complete_usage(state) and not state["pending"] and not state["data"])
+    complete=(wire.complete_usage(state) and (ending_policy==2 or
+              (not state["pending"] and not state["data"])))
     if complete and fault in {"deadline","connection_lost","worker_lost"}: fault=None
     positive=bool(state["contentBytes"] or state["reasoningBytes"] or
                   state["positiveCost"] or state["observedCompletion"] or
@@ -69,8 +71,20 @@ def conclude(state,manifest: Manifest,call: Call,*,fault=None):
                              state["generationId"],evidence,tokens,cost,stop)
     if overrun:return result("failed" if positive else "indeterminate","usage_overrun")
     if mismatch:return result("failed" if positive else "indeterminate","route_mismatch")
-    if fault or not complete:
-        return result("failed" if positive else "indeterminate",fault or "incomplete_wire")
+    if ending_policy==1:
+        if fault or not complete:
+            return result("failed" if positive else "indeterminate",fault or "incomplete_wire")
+    else:
+        # A recorded provider error precedes a later close/deadline. Without
+        # positive output or charge it is not proof of zero.
+        if state["terminal"]=="error":
+            return result("failed" if positive else "indeterminate","provider_error")
+        if not complete:
+            if fault=="deadline" and state["terminal"] is None:
+                return result("failed","deadline")
+            return result("indeterminate",fault or "incomplete_wire")
+        if fault is not None:
+            return result("indeterminate",fault)
     if state["finish"]!="stop":return result("failed","provider_cutoff")
     if not state["generationId"] or state["model"]!=manifest.model or state["provider"]!=manifest.endpoint:
         stop=True

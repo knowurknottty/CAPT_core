@@ -214,7 +214,7 @@ def test_real_offline_pipe_wire_events_and_replay(kind):
             assert s["attempts"]["c1"]["state"]=="started"  # no scientific validation yet
             assert s["liability"]=={"tokens":10,"cost_units":100}
         elif kind=="partial":
-            assert receipt["ending"]=="failed" and s["attempts"]["c1"]["state"]=="failed"
+            assert receipt["ending"]=="indeterminate" and s["attempts"]["c1"]["state"]=="indeterminate"
             assert receipt["visible"] is None and s["liability"]=={"tokens":10,"cost_units":100}
         elif kind=="empty":
             assert receipt["ending"]=="indeterminate" and s["liability"]=={"tokens":10,"cost_units":100}
@@ -252,7 +252,7 @@ def test_recovery_refuses_active_fixture_owner_and_preserves_after_pause():
             assert store.head_sequence()==head
             other.pause(gid,actor=GOV,command_id="operator-pause")
             t.join(2);assert not t.is_alive() and not errors
-            assert results[0]["ending"]=="indeterminate"
+            assert results[0]["ending"]=="failed"
             s=store.require_state(sid);assert s["paused"] and s["liability"]=={"tokens":10,"cost_units":100}
             assert full_replay(store).aggregates[sid]==s
         finally:peer.close();t.join(2)
@@ -262,7 +262,7 @@ def failed_fixture(rt,store,gid,attempt_id,*,empty=False):
     from test_manifest_phase_wire import chunks
     from test_manifest_probe_stream import Peer
     m=project(store.require_state(stream_id(gid)))
-    peer=Peer([] if empty else [chunks(m,finish=None,usage=False,done=False)])
+    peer=Peer([] if empty else [chunks(m,finish=None,usage=False,done=False)+b'data: {"error":{"code":502,"message":"synthetic provider error"}}\n\n'])
     try:return rt.execute_offline_fixture(gid,attempt_id,transport=peer.transport,actor=ACTOR,
                                           command_id="wire-"+attempt_id)
     finally:peer.close()
@@ -564,4 +564,42 @@ def test_storage_rejects_forged_phase_projection_atomically():
         assert store.require_state(sid)==before
         rt.reserve(gid,"c1",actor=ACTOR,command_id="legitimate-phase")
         assert store.require_state(sid)["liability"]=={"tokens":10,"cost_units":100}
+        assert full_replay(store).aggregates[sid]==store.require_state(sid)
+
+
+def test_recovery_reconstructs_complete_wire_when_close_was_never_committed(tmp_path,monkeypatch):
+    from capt_runtime.aggregates.manifest_phase import project
+    from test_manifest_phase_wire import chunks
+    from test_manifest_probe_stream import Peer
+    path=str(tmp_path/"missing-close.sqlite");key=os.urandom(32)
+    with closing(EventStore(path,explicit_state_key=key)) as store:
+        svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts)
+        gid=g["grantId"];sid=stream_id(gid)
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve-missing-close")
+        peer=Peer([chunks(project(store.require_state(sid)),done=False)+b"data: [DO"])
+        append=rt._apply
+        def stop_before_close(event,actor,command_id):
+            if event["eventType"]=="ManifestPhaseWireClosed":raise RuntimeError("synthetic interruption before close")
+            return append(event,actor,command_id)
+        monkeypatch.setattr(rt,"_apply",stop_before_close)
+        try:
+            with pytest.raises(RuntimeError,match="interruption before close"):
+                rt.execute_offline_fixture(gid,"c1",transport=peer.transport,actor=ACTOR,command_id="interrupted")
+        finally:peer.close()
+        s=store.require_state(sid)
+        assert "c1" not in s.get("wireCandidates",{})
+        assert s["attempts"]["c1"]["state"]=="started" and s["liability"]=={"tokens":10,"cost_units":100}
+        verifier=svc._manifest_phase_verifier
+    with closing(EventStore(path,explicit_state_key=key)) as store:
+        svc=RuntimeService(store,manifest_phase_verifier=verifier,manifest_phase_commit=COMMIT,
+                           manifest_phase_clock=lambda:ISSUED+1)
+        rt=svc.manifest_phase_runtime()
+        rt.recover(gid,actor=GOV,command_id="recover-missing-close")
+        s=store.require_state(sid)
+        assert s["wireCandidates"]["c1"]["ending"]=="wire_complete"
+        assert s["wireCandidates"]["c1"]["visible"]=="héllo"
+        assert s["attempts"]["c1"]["state"]=="started"
+        assert s["liability"]=={"tokens":10,"cost_units":100}
+        assert full_replay(store).aggregates[sid]==s
+        rt.inspect_artifact_shape(gid,"c1",actor=ACTOR,command_id="shape-after-recovery")
         assert full_replay(store).aggregates[sid]==store.require_state(sid)

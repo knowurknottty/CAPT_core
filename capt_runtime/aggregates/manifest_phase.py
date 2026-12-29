@@ -186,7 +186,7 @@ def reduce_event(current,event):
                     or (observed["observedCostUnits"] or 0)>c.max_cost_units):
                 s.update(paused=True,pauseReason=s["pauseReason"] or "wire_overrun")
         else:
-            candidate=wire.conclude(wires[i],m,c,fault=event["fault"])
+            candidate=wire.conclude(wires[i],m,c,fault=event["fault"],ending_policy=event.get("endingPolicy",1))
             s.setdefault("wireCandidates",{})[i]=asdict(candidate)
             if candidate.ending!="wire_complete":
                 proof=candidate.evidence_digest or digest(("offline-wire-close:"+s["grantId"]+":"+i+":"+str(now)).encode())
@@ -237,14 +237,26 @@ def reduce_event(current,event):
         # No external observation is accepted. Evidence is mechanically
         # derived from the prior durable attempt state, not caller testimony.
         policy=event.get("recoveryPolicy",1)
-        _require(type(policy) is int and policy in {1,2},"MEA_PHASE_RECOVERY_POLICY")
+        _require(type(policy) is int and policy in {1,2,3},"MEA_PHASE_RECOVERY_POLICY")
         # Policy 2 preserves a durably closed complete wire for the local
         # validator/checker. It is NOT success and does not release liability.
         # Policy 1 remains available only for historical replay.
-        pending={i for i,a in records.items() if policy==2 and a.state=="started"
+        pending={i for i,a in records.items() if policy in {2,3} and a.state=="started"
                  and s.get("wireCandidates",{}).get(i,{}).get("ending")=="wire_complete"}
         _require(not s["paused"] or any(a.state in OPEN and i not in pending
                      for i,a in records.items()),"MEA_PHASE_RECOVERED")
+        if policy==3:
+            # Reconstruct a missing close from already durable wire only. A
+            # complete answer remains pending, even if the transport died.
+            for i,a in records.items():
+                if a.state!="started" or i not in wires or i in s.get("wireCandidates",{}): continue
+                candidate=wire.conclude(wires[i],m,m.calls[m.attempts[i]],fault="worker_lost")
+                s.setdefault("wireCandidates",{})[i]=asdict(candidate)
+                if candidate.ending=="wire_complete":
+                    pending.add(i)
+                else:
+                    proof=candidate.evidence_digest or digest(("offline-recovery-wire-v3:"+s["grantId"]+":"+i+":"+str(now)).encode())
+                    records[i]=Attempt(candidate.ending,a.reserved_at_epoch,now,proof,candidate.tokens,candidate.cost_units)
         for i,a in records.items():
             if a.state not in OPEN or i in pending: continue
             proof=digest(("offline-recovery-v1:"+s["grantId"]+":"+i+":"+a.state+":"+str(now)).encode())

@@ -42,7 +42,7 @@ def test_exact_visible_no_reasoning_and_r0_unchanged():
 ])
 def test_non_candidate_does_not_expose_partial_artifact(kw,reason,stop):
     m=load(); c=m.calls["c1"]; a=w.conclude(fold(m,chunks(m,**kw)),m,c)
-    assert a.ending=="failed" and a.reason==reason and a.stop_phase==stop
+    assert a.ending==("indeterminate" if reason=="incomplete_wire" else "failed") and a.reason==reason and a.stop_phase==stop
     assert a.visible is a.visible_digest is None
     if reason=="incomplete_wire" or reason=="usage_content_conflict":
         assert a.tokens is a.cost_units is None
@@ -60,4 +60,13 @@ def test_partial_positive_usage_even_when_other_fields_missing(usage):
     m=load();c=m.calls["c1"]
     state=fold(m,frame({"usage":usage}))
     a=w.conclude(state,m,c)
-    assert a.ending=="failed" and a.tokens is a.cost_units is None and a.visible is None
+    assert a.ending=="indeterminate" and a.tokens is a.cost_units is None and a.visible is None
+
+
+def test_old_wire_ending_replays_without_new_policy():
+    m=load(); c=m.calls["c1"]
+    state=fold(m,chunks(m,finish=None,usage=False,done=False))
+    assert w.conclude(state,m,c,fault="connection_lost",ending_policy=1).ending=="failed"
+    assert w.conclude(state,m,c,fault="connection_lost").ending=="indeterminate"
+    assert w.conclude(w.initial(c),m,c,fault="deadline",ending_policy=1).ending=="indeterminate"
+    assert w.conclude(w.initial(c),m,c,fault="deadline").ending=="failed"
