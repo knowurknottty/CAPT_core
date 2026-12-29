@@ -12,12 +12,13 @@ from .manifest_phase_authority import verify_authority
 from .manifest_probe_authority import utc_timestamp
 from .store import AppendRequest
 from .offline_probe_pipe import OfflinePipe,PipeDeadline
-from .offline_probe_http import OfflineGenerationLookup,HTTPDeadline
+from .offline_probe_http import OfflineGenerationLookup,OfflineHTTPRequest,HTTPDeadline
 from .manifest_validation_host import PinnedValidationHost, PinnedCheckerHost
 from .manifest_phase_sources import verify_task
 from .manifest_phase_settlement import canonical_artifact
 from .manifest_prompt_host import prepare_prompt as compile_prompt
 from .provider_http_evidence import RECORD_BODY_LIMIT
+from .contracts import canonical_json
 from .manifest_phase_account import AccountBudget,PhaseExposure,parse_budget,verify_budget,require_binding,capacity
 from .manifest_execution_contract import Liability
 from .aggregates.manifest_phase import liability
@@ -158,8 +159,10 @@ class ManifestPhaseRuntime:
             if typ in {"ManifestPhaseWireChunk","ManifestPhaseWireClosed"} or (
                     typ=="ManifestPhaseStarted" and ("fixtureRequestDigest" in e or "preparedRequestDigest" in e)):
                 owner=self._owners.get((e["grantId"],e["attemptId"]))
-                _require(type(owner) is OfflinePipe and (typ!="ManifestPhaseWireChunk" or owner.started),
+                _require(type(owner) in {OfflinePipe,OfflineHTTPRequest} and (typ!="ManifestPhaseWireChunk" or owner.started),
                          "MEA_PHASE_WIRE_OWNER")
+            if typ=="ManifestPhaseHTTPHeadObserved" or (typ=="ManifestPhaseWireClosed" and "httpComplete" in e):
+                _require(self._validation_observations.get((e["grantId"],e["attemptId"]))==event,"MEA_HTTP_OBSERVATION_OWNER")
             if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled","ManifestPhasePromptPrepared","ManifestPhaseRecordLookupStarted","ManifestPhaseRecordLookupObserved","ManifestPhaseLateRecordLookupStarted","ManifestPhaseLateRecordLookupObserved"}:
                 _require(self._validation_observations.get((e["grantId"],e["attemptId"]))==event,
                          "MEA_VALIDATION_OWNER")
@@ -244,10 +247,10 @@ class ManifestPhaseRuntime:
             with self.store.authority_section():self._validation_observations.pop(key,None)
 
     def execute_prepared_offline_fixture(self,grant_id,attempt_id,*,transport,actor,command_id,local_timeout=5):
-        """Send ledger-prepared request bytes only over the existing local fixture pipe.
+        """Send ledger-prepared bytes over a local pipe or AF_UNIX TLS fixture.
 
-        No HTTPS transport, provider credential or actual study execution is
-        authorized here. Use only explicitly authorized synthetic tasks.
+        No external HTTPS transport, provider credential or study execution
+        is authorized here. Use only explicitly authorized synthetic tasks.
         """
         return self._execute_fixture(grant_id,attempt_id,transport=transport,actor=actor,
                                      command_id=command_id,local_timeout=local_timeout,prepared=True)
@@ -257,7 +260,7 @@ class ManifestPhaseRuntime:
                                      command_id=command_id,local_timeout=local_timeout,prepared=False)
 
     def _execute_fixture(self,grant_id,attempt_id,*,transport,actor,command_id,local_timeout,prepared):
-        """One deterministic local pipe witness, never a study/model prompt.
+        """One bounded local fixture, never an external model call.
 
         No arbitrary request body, callback, network or credential is accepted.
         The complete visible wire candidate is retained for later validation;
@@ -265,8 +268,9 @@ class ManifestPhaseRuntime:
         in-process transport owner exists. Cross-process service ownership
         is a separate qualification requirement.
         """
-        _require(type(transport) is OfflinePipe and not transport.started and not transport.closed,
-                 "MEA_PHASE_PIPE_ONLY")
+        is_http=type(transport) is OfflineHTTPRequest
+        _require((type(transport) is OfflinePipe or (is_http and transport._tls))
+                 and not transport.started and not transport.closed,"MEA_PHASE_PIPE_ONLY")
         key=(grant_id,attempt_id); owned=False; started=False
         try:
             with self.store.authority_section():
@@ -286,10 +290,12 @@ class ManifestPhaseRuntime:
                 else:
                     body=fixture_body(s,attempt_id);binding={"fixtureRequestDigest":digest(body)}
                 self._apply(dict(eventType="ManifestPhaseStarted",grantId=grant_id,attemptId=attempt_id,
-                                 accountPolicy=2,**binding),actor,command_id+"-start")
+                                 accountPolicy=2,**binding,**({"transportKind":"local_tls"} if is_http else {})),actor,command_id+"-start")
                 started=True
             deadline=time.monotonic()+local_timeout
             fault=None
+            if is_http:
+                return self._execute_http_started(grant_id,attempt_id,transport,body,deadline,actor,command_id)
             try:
                 # Recheck authority as close to the first possible write as
                 # possible. The local pipe is bounded to five seconds.
@@ -334,6 +340,65 @@ class ManifestPhaseRuntime:
             finally:
                 if owned:
                     with self.store.authority_section():self._owners.pop(key,None)
+
+    def _execute_http_started(self,g,i,transport,body,deadline,actor,command_id):
+        """Local TLS only; durable request/head binding before body interpretation."""
+        key=(g,i);fault=None;complete=False;error=None;response=None
+        def observe(event,suffix):
+            with self.store.authority_section():
+                self._validation_observations[key]=event
+                try:self._apply(event,actor,command_id+suffix)
+                finally:self._validation_observations.pop(key,None)
+        try:
+            try:transport.qualify_tls(deadline=deadline)
+            except (ManifestDenied,OSError):fault="connection_lost"
+            if fault is None:
+                try:
+                    with self.store.authority_section():
+                        s=self.store.require_state(stream_id(g));now=self.clock()
+                        _require(not s["paused"] and not self._storage_fenced,"MEA_PHASE_DISPATCH_FENCED")
+                        guard(s,self.store.load_state,self.verifier,self.commit,now)
+                        require_dispatch_row(s,project(s),attempts(s),i,now)
+                        account_guard(s,{"eventType":"ManifestPhaseStarted"},account_states(self.store),self.store.load_state)
+                        _require(s["fixtureRequests"][i]==digest(body),"MEA_INPUT_SEND_BINDING")
+                        transport.begin(body,deadline=deadline)
+                except ManifestDenied:fault="dispatch_fenced"
+                except OSError:fault="connection_lost"
+            if fault is None:
+                try:
+                    proof=transport.finish();response=transport.response()
+                    h=response.read_head(clock=self.clock)
+                except (ManifestDenied,OSError,http.client.HTTPException):fault="connection_lost"
+            if fault is None:
+                observe(dict(eventType="ManifestPhaseHTTPHeadObserved",grantId=g,attemptId=i,
+                    headBase64=encode(canonical_json(asdict(h)).encode()),
+                    requestProofBase64=encode(canonical_json(proof).encode())),"-http-head")
+                if h.status!=200:
+                    error,complete=response.read_bounded_body()
+                else:
+                    sequence=0
+                    while True:
+                        try:raw=response.read_chunk()
+                        except (ManifestDenied,OSError,http.client.HTTPException):
+                            fault="wire_bound";break
+                        if not raw:complete=True;break
+                        state=self.store.require_state(stream_id(g))["wires"][i]
+                        if state["terminal"] is not None:
+                            fault="wire_bound";break
+                        sequence+=1
+                        self._apply(dict(eventType="ManifestPhaseWireChunk",grantId=g,attemptId=i,
+                            sequence=sequence,dataBase64=encode(raw),recordPolicy=3),actor,command_id+"-chunk-"+str(sequence))
+                        if self.store.require_state(stream_id(g))["wires"][i]["terminal"]=="malformed":
+                            fault="wire_bound";break
+        finally:
+            if response is not None:response.close()
+        observe(dict(eventType="ManifestPhaseWireClosed",grantId=g,attemptId=i,fault=fault,
+                     endingPolicy=2,accountingPolicy=2,recordPolicy=2,httpComplete=complete,
+                     **({"httpErrorBase64":encode(error)} if error is not None else {})),"-close")
+        candidate=self.store.require_state(stream_id(g))["wireCandidates"][i]
+        if candidate["ending"]=="wire_complete":
+            self.inspect_artifact_shape(g,i,actor=actor,command_id=command_id+"-shape")
+        return candidate
 
     def expire_record_wait(self,grant_id,attempt_id,*,actor,command_id):
         with self.store.authority_section():

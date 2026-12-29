@@ -621,11 +621,18 @@ class EventStore(object):
             if typ in {"ManifestPhaseStarted","ManifestPhaseReservationReleased"} and (
                     payload["grantId"],payload["attemptId"]) in observations:
                 raise IntegrityViolation("manifest phase has an active prompt owner")
-            if ((typ=="ManifestPhaseStarted" and "preparedRequestDigest" in payload) or
+            if ((typ=="ManifestPhaseStarted" and ("preparedRequestDigest" in payload or "transportKind" in payload)) or
                     (typ in {"ManifestPhaseWireChunk","ManifestPhaseWireClosed"} and payload.get("recordPolicy") in {2,3})):
                 from .offline_probe_pipe import OfflinePipe
-                if type(owners.get((payload["grantId"],payload["attemptId"]))) is not OfflinePipe:
+                from .offline_probe_http import OfflineHTTPRequest
+                owner=owners.get((payload["grantId"],payload["attemptId"]))
+                if type(owner) not in {OfflinePipe,OfflineHTTPRequest}:
                     raise IntegrityViolation("prepared request requires transport owner")
+                if typ=="ManifestPhaseStarted" and ((payload.get("transportKind")=="local_tls")!=(type(owner) is OfflineHTTPRequest)):
+                    raise IntegrityViolation("manifest HTTP transport mismatch")
+            if typ=="ManifestPhaseHTTPHeadObserved" or (typ=="ManifestPhaseWireClosed" and "httpComplete" in payload):
+                if observations.get((payload["grantId"],payload["attemptId"]))!={k:v for k,v in payload.items() if k!="nowEpoch"}:
+                    raise IntegrityViolation("manifest HTTP observation requires trusted host owner")
             if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled","ManifestPhasePromptPrepared","ManifestPhaseRecordLookupStarted","ManifestPhaseRecordLookupObserved","ManifestPhaseLateRecordLookupStarted","ManifestPhaseLateRecordLookupObserved"}:
                 payload=envelope["payload"]
                 key=(payload["grantId"],payload["attemptId"])

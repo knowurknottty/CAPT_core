@@ -7,12 +7,14 @@ conservative: an unresolved start is indeterminate, reserved-only is zero.
 from copy import deepcopy
 from dataclasses import asdict
 import base64
+import json
 from ..manifest_execution_contract import ManifestDenied, _require, _integer, _string, digest, load_manifest, Liability
 from ..contracts import canonical_json
 from .. import manifest_phase_wire as wire
 from ..provider_http_evidence import GENERATION_ID, WAIT_SECONDS, RECORD_BODY_LIMIT, parse_record
 from ..manifest_native_record_wait import CADENCE_SECONDS
-from ..offline_probe_http import lookup_frame
+from ..offline_probe_http import lookup_frame, request_header
+from ..provider_http_evidence import capture_head, ERROR_BODY_LIMIT, HTTPHead, observe_error
 from ..manifest_phase_settlement import canonical_artifact, artifact_receipt, ARTIFACT_TOKEN_CEILING, check_receipt, ArtifactReceipt
 from ..manifest_phase_sources import verify_task
 from ..manifest_phase_inputs import derive_prepared
@@ -26,6 +28,7 @@ EVENTS={
     "ManifestPhasePromptPrepared":"manifest_phase_observe",
     "ManifestPhaseStarted":"manifest_phase_start",
     "ManifestPhaseReservationReleased":"manifest_phase_release_unstarted",
+    "ManifestPhaseHTTPHeadObserved":"manifest_phase_observe",
     "ManifestPhaseWireChunk":"manifest_phase_observe",
     "ManifestPhaseWireClosed":"manifest_phase_observe",
     "ManifestPhaseRecordLookupStarted":"manifest_phase_observe",
@@ -160,8 +163,10 @@ def record_wait(s,i,candidate,now):
             or not GENERATION_ID.fullmatch(candidate.generation_id)):
         return False
     w=s["wires"][i]
-    if any(other!=i and prior.get("generationId")==candidate.generation_id
-           for other,prior in s["wires"].items()):
+    if (any(other!=i and prior.get("generationId")==candidate.generation_id
+           for other,prior in s["wires"].items()) or
+        any(other!=i and prior["head"]["generation_id"]==candidate.generation_id
+            for other,prior in s.get("httpHeads",{}).items())):
         s.update(paused=True,pauseReason=s["pauseReason"] or "duplicate_generation_id")
         return False
     if w["refusal"] or w["unboundedUsage"]:return False
@@ -266,12 +271,37 @@ def reduce_event(current,event):
             _require(event["fixtureRequestDigest"]==digest(fixture_body(s,i)),"MEA_PHASE_FIXTURE_BINDING")
             s.setdefault("wires",{})[i]=wire.initial(c)
             s.setdefault("fixtureRequests",{})[i]=event["fixtureRequestDigest"]
+        if "transportKind" in event:
+            _require(event["transportKind"]=="local_tls" and i in s.get("fixtureRequests",{}),"MEA_HTTP_TRANSPORT")
+            s.setdefault("httpRequests",{})[i]="local_tls"
+    elif typ=="ManifestPhaseHTTPHeadObserved":
+        i=event["attemptId"]
+        _require(s.get("httpRequests",{}).get(i)=="local_tls" and records[i].state=="started"
+                 and i not in s.get("httpHeads",{}) and i not in s.get("wireCandidates",{}),"MEA_HTTP_HEAD_STATE")
+        head_raw=decode(event["headBase64"]);proof_raw=decode(event["requestProofBase64"])
+        h=json.loads(head_raw);p=json.loads(proof_raw)
+        _require(canonical_json(h).encode()==head_raw and canonical_json(p).encode()==proof_raw,"MEA_HTTP_CANONICAL")
+        _require(set(h)=={"status","observed_epoch","generation_id","content_type"},"MEA_HTTP_HEAD")
+        projected=capture_head(h["status"],[(k,v) for k,v in (("x-generation-id",h["generation_id"]),("content-type",h["content_type"])) if v is not None],h["observed_epoch"])
+        _require(asdict(projected)==h and h["observed_epoch"]<=now,"MEA_HTTP_HEAD")
+        body=decode(s["preparedRequests"][i]["requestBase64"]) if i in s.get("preparedRequests",{}) else fixture_body(s,i)
+        header=request_header(len(body))
+        _require(set(p)=={"requestDigest","requestBytes","headerDigest","frameDigest","tlsPeerDigest","tlsVersion","tlsHost"}
+                 and p["requestDigest"]==digest(body)==s["fixtureRequests"][i] and p["requestBytes"]==len(body)
+                 and p["headerDigest"]==digest(header) and p["frameDigest"]==digest(header+body)
+                 and p["tlsHost"]=="fixture.invalid" and p["tlsVersion"] in {"TLSv1.2","TLSv1.3"},"MEA_HTTP_REQUEST_PROOF")
+        peer=p["tlsPeerDigest"]
+        _require(type(peer) is str and len(peer)==71 and peer.startswith("sha256:") and all(c in "0123456789abcdef" for c in peer[7:]),"MEA_HTTP_PEER")
+        s.setdefault("httpHeads",{})[i]={"head":h,"requestProof":p}
     elif typ in {"ManifestPhaseWireChunk","ManifestPhaseWireClosed"}:
         i=event["attemptId"]
         _require(i in records and records[i].state=="started" and i in wires
                  and i not in s.get("wireCandidates",{}),"MEA_PHASE_WIRE_STATE")
         c=m.calls[m.attempts[i]]
+        is_http=i in s.get("httpRequests",{})
+        head=s.get("httpHeads",{}).get(i,{}).get("head")
         if typ=="ManifestPhaseWireChunk":
+            _require(not is_http or (head is not None and head["status"]==200),"MEA_HTTP_STREAM_HEAD")
             if event.get("recordPolicy")==3:wires[i]["usagePolicy"]=2
             wires[i]=wire.ingest(wires[i],decode(event["dataBase64"]),event["sequence"])
             observed=wires[i]
@@ -282,6 +312,31 @@ def reduce_event(current,event):
                 s.update(paused=True,pauseReason=s["pauseReason"] or "wire_overrun")
         else:
             candidate=wire.conclude(wires[i],m,c,fault=event["fault"],ending_policy=event.get("endingPolicy",1))
+            if is_http:
+                _require(type(event.get("httpComplete")) is bool,"MEA_HTTP_CLOSE")
+                complete=event["httpComplete"]
+                error=decode(event["httpErrorBase64"]) if "httpErrorBase64" in event else None
+                _require((error is None or (head is not None and head["status"]!=200 and len(error)<=ERROR_BODY_LIMIT))
+                         and (not complete or head is not None),"MEA_HTTP_CLOSE")
+                s.setdefault("httpClosures",{})[i]={"complete":complete,"errorBase64":event.get("httpErrorBase64")}
+                if head is not None and head["status"]!=200:
+                    # No HTTP status or synthetic error body alone can release liability.
+                    reason="http_error";stop=False
+                    if 400<=head["status"]<=599:
+                        report=observe_error(HTTPHead(**head),error or b"",observed_epoch=now,
+                            body_complete=complete,output_observed=False,policy_v2=True)
+                        stop=report.stop_scope is not None
+                        reason=report.stop_scope or "provider_error"
+                        s.setdefault("errorEpochs",{})[i]=head["observed_epoch"]
+                    candidate=wire.WireCandidate("indeterminate",reason,None,None,head["generation_id"],
+                        digest(error) if error is not None else None,None,None,stop)
+                elif not complete and candidate.ending=="wire_complete":
+                    candidate=wire.WireCandidate("indeterminate","http_incomplete",None,None,candidate.generation_id,
+                        candidate.evidence_digest,None,None,candidate.stop_phase)
+                elif head is not None and head["generation_id"] is not None and candidate.generation_id is not None and head["generation_id"]!=candidate.generation_id:
+                    candidate=wire.WireCandidate("indeterminate","route_mismatch",None,None,candidate.generation_id,
+                        candidate.evidence_digest,None,None,True)
+            else:_require("httpComplete" not in event and "httpErrorBase64" not in event,"MEA_HTTP_TRANSPORT")
             s.setdefault("wireCandidates",{})[i]=asdict(candidate)
             if candidate.ending!="wire_complete" and not (event.get("recordPolicy")==2 and record_wait(s,i,candidate,now)):
                 proof=candidate.evidence_digest or digest(("offline-wire-close:"+s["grantId"]+":"+i+":"+str(now)).encode())

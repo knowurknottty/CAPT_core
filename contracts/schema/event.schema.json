@@ -89,6 +89,7 @@
         "ManifestPhasePaused",
         "ManifestPhaseWireChunk",
         "ManifestPhaseWireClosed",
+        "ManifestPhaseHTTPHeadObserved",
         "ManifestPhaseRecordLookupStarted",
         "ManifestPhaseRecordLookupObserved",
         "ManifestPhaseRecordWaitExpired",
@@ -384,6 +385,7 @@
               "maxLength": 255
             },
             "fault": {
+              "type": ["string", "null"],
               "enum": [
                 null,
                 "deadline",
@@ -395,7 +397,14 @@
             },
             "endingPolicy": {"type": "integer", "const": 2},
             "accountingPolicy": {"type": "integer", "const": 2},
-            "recordPolicy": {"type": "integer", "const": 2}
+            "recordPolicy": {"type": "integer", "const": 2},
+            "httpComplete": {
+              "type": "boolean"
+            },
+            "httpErrorBase64": {
+              "type": "string",
+              "maxLength": 174764
+            }
           }
         },
         {
@@ -763,6 +772,48 @@
           }
         },
         {
+          "title": "ManifestPhaseHTTPHeadObservedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "eventType",
+            "grantId",
+            "nowEpoch",
+            "attemptId",
+            "headBase64",
+            "requestProofBase64"
+          ],
+          "properties": {
+            "eventType": {
+              "type": "string",
+              "const": "ManifestPhaseHTTPHeadObserved"
+            },
+            "grantId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "nowEpoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 253402300799
+            },
+            "attemptId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "headBase64": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "requestProofBase64": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          }
+        },
+        {
           "title": "ManifestPhaseStartedPayload",
           "type": "object",
           "additionalProperties": false,
@@ -794,7 +845,11 @@
             },
             "fixtureRequestDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
             "preparedRequestDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
-            "accountPolicy": {"type":"integer","const":2}
+            "accountPolicy": {"type":"integer","const":2},
+            "transportKind": {
+              "const": "local_tls",
+              "type": "string"
+            }
           }
         },
         {

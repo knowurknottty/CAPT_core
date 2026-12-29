@@ -18,7 +18,7 @@ from .manifest_native_record_wait import CADENCE_SECONDS
 from .manifest_phase_runtime import ManifestPhaseRuntime
 from .manifest_phase_sources import verify_task
 from .offline_probe_pipe import OfflinePipe
-from .offline_probe_http import OfflineGenerationLookup
+from .offline_probe_http import OfflineGenerationLookup,OfflineHTTPRequest
 
 GOVERNANCE_STEPS=frozenset({"stop_row","omit_finalizer","close","recover","pause"})
 TRANSPORT_STEPS=frozenset({"dispatch","lookup_record"})
@@ -148,7 +148,7 @@ class ManifestPhaseRunner:
         role="governance_kernel" if action in GOVERNANCE_STEPS else "execution_plane"
         _require(type(actor) is tuple and len(actor)==2 and actor[0]==role,"MEA_RUNNER_ACTOR")
         _require((type(transport) in {OfflinePipe,OfflineGenerationLookup}) if action=="lookup_record" else
-                 ((type(transport) is OfflinePipe) if action=="dispatch" else transport is None),
+                 ((type(transport) in {OfflinePipe,OfflineHTTPRequest}) if action=="dispatch" else transport is None),
                  "MEA_RUNNER_TRANSPORT")
         s=rt.store.require_state(self.sid);m=project(s)
         need_task=action=="prepare" or (action=="settle" and m.calls[m.attempts[i]].call_role=="work")
