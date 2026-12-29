@@ -13,6 +13,30 @@ from .manifest_execution_contract import _require
 from .replay import ReplayState, _apply
 
 
+def open_together_at_least(observations):
+    """Most burst requests that must have been open at one moment.
+
+    A late save may not count. A call was open at the latest from the end of
+    the ledger second that recorded its request. It stayed open at least
+    until its last bytes, timed from the last durable start: no request of a
+    burst is sent before that. Calls without a network time don't count.
+    """
+    starts = [o["durableStart"]["epoch"] for o in observations if "durableStart" in o]
+    edges = []
+    for o in observations:
+        elapsed = o.get("networkElapsedMilliseconds")
+        if elapsed is None or "requestObserved" not in o or "streamTerminalOrClosedObserved" not in o:
+            continue
+        begin, end = o["requestObserved"]["epoch"] + 1, max(starts) + elapsed / 1000
+        if begin <= end:
+            edges += [(begin, 0), (end, 1)]
+    best = current = 0
+    for _, closes in sorted(edges):
+        current += -1 if closes else 1
+        best = max(best, current)
+    return best
+
+
 def route_observation_report(store, grant_id):
     """Read a single coherent verified prefix; caller must own isolated state.
 
@@ -62,6 +86,8 @@ def route_observation_report(store, grant_id):
             if e["eventType"] == "OfflineProbeWireChunk" and (
                     w.get("contentBytes", 0) or w.get("reasoningBytes", 0)):
                 o.setdefault("firstContentOrReasoningObserved", stamp)
+            if e["eventType"] == "OfflineProbeWireChunk":
+                o["networkElapsedMilliseconds"] = e.get("receivedMs")
             if (w.get("terminal") is not None or a["state"] != "started") and "requestObserved" in o:
                 if a["state"] != "reserved":
                     o.setdefault("streamTerminalOrClosedObserved", stamp)
@@ -87,6 +113,11 @@ def route_observation_report(store, grant_id):
             end = o.get("streamTerminalOrClosedObserved")
             elapsed = (end["epoch"] - start["epoch"] if start and end
                        and end["epoch"] >= start["epoch"] else None)
+            # CAPT's ledger may lag behind the network during a burst. Prefer
+            # the arrival time of the answer's last bytes over ledger times.
+            network = o.get("networkElapsedMilliseconds") is not None
+            if network:
+                elapsed = o["networkElapsedMilliseconds"] / 1000
             generated = receipt.get("completionTokens")
             # Never divide by zero or claim throughput from a failed/partial
             # observation. Coarse end-to-end estimate, not decoding speed.
@@ -115,7 +146,8 @@ def route_observation_report(store, grant_id):
                          "nameChecks": native.get("nameChecks"),
                          "finishReason": receipt.get("finishReason"),
                          "refusal": receipt.get("refusal"),
-                         "observedElapsedWholeSeconds": elapsed,
+                         "observedElapsedSeconds": elapsed,
+                         "elapsedClock": "network" if network else "ledger",
                          "approxEndToEndCompletionTokensPerSecond": observed_rate,
                          "roundingConservativeEndToEndCompletionTokensPerSecond": conservative_rate})
         long_call = next(r for r in rows if r["role"] == "burst-long")
@@ -137,6 +169,8 @@ def route_observation_report(store, grant_id):
                 "streamRecordMismatchFieldCount": sum(
                     v == "mismatch" for r in rows for v in (r["comparisons"] or {}).values()),
                 "highestDurablyObservedOutstandingBurstRequests": peak,
+                "burstRequestsOpenTogetherAtLeast": open_together_at_least(
+                    [observations.get(r["invocationId"], {}) for r in rows if r["role"] != "probe"]),
                 "physicalProviderConcurrency": None,
                 "longGenerationAbove90000ObservedInBothCounts": long_observed,
                 "slowestApproxEndToEndCompletionTokensPerSecond":

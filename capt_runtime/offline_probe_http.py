@@ -12,43 +12,170 @@ import io
 import re
 import socket
 import ssl
+import threading
 import time
+from collections import deque
 
-from .manifest_execution_contract import _require
+from .manifest_execution_contract import ManifestDenied, _require
 from .provider_http_evidence import ERROR_BODY_LIMIT, HEADER_BYTES_LIMIT, capture_head, GENERATION_ID
 from .offline_probe_sse import CHUNK_LIMIT
+
+BATCH_WINDOW_SECONDS = 0.02
+ARRIVAL_PAUSE_SECONDS = 0.05
+BACKLOG_LIMIT = 32 * 1024 * 1024
+_DONE_LINE = re.compile(rb"\ndata: ?\[DONE\]")
 
 
 class HTTPDeadline(TimeoutError):
     pass
 
 
+class _Arrivals:
+    """Takes bytes off one connection as they arrive, apart from ledger speed.
+
+    The deadline is judged here, at arrival. Bytes that arrived in time stay
+    readable afterwards, so slow durable writes can never turn a punctual
+    answer into a late one. Whatever ended the stream comes after its bytes.
+    """
+    def __init__(self, sock, deadline):
+        self.sock = sock
+        self.deadline = deadline
+        self.ready = threading.Condition()
+        self.stopping = threading.Event()
+        self.segments = deque()
+        self.size = 0
+        self.throttled = False
+        self.end = None
+        self.thread = threading.Thread(target=self._run, daemon=True, name="capt-http-arrivals")
+        self.thread.start()
+
+    def _run(self):
+        try:
+            while not self.stopping.is_set():
+                self._receive()
+                # Let small network pieces gather in the socket buffer, but
+                # never pause across the deadline: what is in time counts.
+                self.stopping.wait(min(ARRIVAL_PAUSE_SECONDS, self._left() / 2))
+        except BaseException as exc:
+            end = exc
+        else:
+            end = ConnectionAbortedError()
+        with self.ready:
+            self.end = end
+            self.ready.notify_all()
+
+    def _left(self):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise HTTPDeadline()
+        return left
+
+    def _receive(self):
+        with self.ready:
+            while self.size >= BACKLOG_LIMIT and not self.stopping.is_set():
+                # From here on arrival times would show CAPT's own delay.
+                self.throttled = True
+                self.ready.wait(self._left())
+            # Only this thread adds bytes, so the room can't shrink meanwhile
+            # and the backlog never holds more than BACKLOG_LIMIT.
+            room = BACKLOG_LIMIT - self.size
+        parts = []
+        at = None
+        fault = None
+        try:
+            self.sock.settimeout(self._left())
+            while room and len(parts) < 1024:
+                data = self.sock.recv(min(65536, room))
+                # This thread may have been held up at any point. A receive
+                # counts only if the clock, read after it, is still in time;
+                # otherwise its bytes, or its end of stream, are dropped.
+                now = time.monotonic()
+                if now >= self.deadline:
+                    raise HTTPDeadline()
+                if not data:
+                    raise EOFError()
+                parts.append(data)
+                room -= len(data)
+                at = now
+                self.sock.settimeout(0)
+        except (BlockingIOError, ssl.SSLWantReadError):
+            pass
+        except socket.timeout:
+            fault = HTTPDeadline()
+        except OSError as exc:
+            # A connection still open at the deadline has failed; a reset or
+            # TLS error seen only afterwards doesn't make it a lost one.
+            fault = exc if time.monotonic() < self.deadline else HTTPDeadline()
+        except Exception as exc:
+            fault = exc
+        with self.ready:
+            if parts:
+                raw = b"".join(parts)
+                self.segments.append((at, raw))
+                self.size += len(raw)
+            self.ready.notify_all()
+        if fault is not None:
+            raise fault
+
+    def take(self, count, until):
+        """(arrival time, bytes); None if nothing by ``until``; b"" at EOF."""
+        with self.ready:
+            while not self.segments:
+                if self.end is not None:
+                    if isinstance(self.end, EOFError):
+                        return None, b""
+                    raise self.end
+                left = None if until is None else until - time.monotonic()
+                if left is not None and left <= 0:
+                    return None
+                self.ready.wait(left)
+            at, raw = self.segments.popleft()
+            if len(raw) > count:
+                self.segments.appendleft((at, raw[count:]))
+                raw = raw[:count]
+            self.size -= len(raw)
+            self.ready.notify_all()
+            return at, raw
+
+    def stop(self):
+        """Wake and end the reader before its descriptor can be reused."""
+        self.stopping.set()
+        with self.ready:
+            self.ready.notify_all()
+        try:
+            # Not SSLSocket.shutdown, which would drop TLS under the reader.
+            socket.socket.shutdown(self.sock, socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.thread.join(5)
+
+
 class _BoundedRaw(io.RawIOBase):
     def __init__(self, sock, deadline):
         super().__init__()
-        self.sock = sock
-        self.deadline = deadline
+        self.arrivals = _Arrivals(sock, deadline)
         self.head_remaining = HEADER_BYTES_LIMIT
+        self.poll_until = None
+        self.last_arrival = None
 
     def readable(self):
         return True
 
     def readinto(self, buffer):
-        left = self.deadline - time.monotonic()
-        if left <= 0:
-            raise HTTPDeadline()
         if self.head_remaining is not None:
-            # Bound actual ingress during header parsing, not only the
-            # post-parse projection. Bytes read ahead count conservatively.
+            # Bound what header parsing may take, not only the post-parse
+            # projection. Bytes read ahead count conservatively.
             _require(self.head_remaining > 0, "HTTP_HEAD_WIRE_BOUND")
             buffer = memoryview(buffer)[:self.head_remaining]
-        self.sock.settimeout(left)
-        try:
-            count = self.sock.recv_into(buffer)
-        except socket.timeout as exc:
-            raise HTTPDeadline() from exc
-        if time.monotonic() >= self.deadline:
-            raise HTTPDeadline()
+        taken = self.arrivals.take(len(buffer), self.poll_until)
+        if taken is None:
+            # "Nothing yet" is None for BufferedReader, never EOF or a fault.
+            return None
+        at, raw = taken
+        count = len(raw)
+        memoryview(buffer)[:count] = raw
+        if count:
+            self.last_arrival = at
         if self.head_remaining is not None:
             self.head_remaining -= count
         return count
@@ -65,6 +192,10 @@ class _Source:
 
 
 class OfflineHTTPResponse:
+    batch_fault = None
+    batch_tail = b"\n"
+    done_seen = False
+
     def __init__(self, sock, *, deadline):
         _require(type(sock) in {socket.socket, ssl.SSLSocket} and sock.family == socket.AF_UNIX
                  and sock.type == socket.SOCK_STREAM, "HTTP_OFFLINE_ONLY")
@@ -91,8 +222,6 @@ class OfflineHTTPResponse:
         _require(not self.closed and not self.head_attempted, "HTTP_HEAD_STATE")
         self.head_attempted = True
         self.response.begin()
-        if time.monotonic() >= self.raw.deadline:
-            raise HTTPDeadline()
         _require(not self.response.headers.defects, "HTTP_HEADER_SYNTAX")
         headers = self.response.getheaders()
         head = capture_head(self.response.status, headers, clock())
@@ -145,13 +274,67 @@ class OfflineHTTPResponse:
         """One bounded transfer-decoded body read; empty means actual EOF."""
         _require(not self.closed and self.head is not None
                  and type(limit) is int and 0 < limit <= CHUNK_LIMIT, "HTTP_READ_STATE")
-        if time.monotonic() >= self.raw.deadline:
-            raise HTTPDeadline()
         data = self._read_chunked(limit) if self.chunked else self.response.read1(limit)
         # http.client can return empty on premature EOF for fixed length.
         if not data:
             _require(self.response.length in (None, 0), "HTTP_TRUNCATED")
         return data
+
+    def _ready(self, until):
+        """Whether the next body bytes start to arrive by ``until``."""
+        fp = self.response.fp
+        if self.body_done or fp is None:
+            return False
+        self.raw.poll_until = until
+        try:
+            ahead = fp.peek(1)
+            if self.chunk_remaining == 0 and ahead[:2] == b"\r\n":
+                # The delimiter of the chunk already taken isn't new data.
+                fp.read(2)
+                self.chunk_remaining = None
+                ahead = fp.peek(1)
+            return bool(ahead)
+        finally:
+            self.raw.poll_until = None
+
+    def _piece(self, limit):
+        data = self.read_chunk(limit)
+        seen = self.batch_tail + data
+        self.done_seen = self.done_seen or _DONE_LINE.search(seen) is not None
+        self.batch_tail = seen[-12:]
+        return data
+
+    def received_ms(self, since):
+        """Whole milliseconds from ``since`` to the newest byte handed out.
+
+        None once a full backlog has made CAPT itself slow the network.
+        """
+        if self.raw.arrivals.throttled:
+            return None
+        return max(0, int((self.raw.last_arrival - since) * 1000))
+
+    def read_batch(self, limit=CHUNK_LIMIT):
+        """Body bytes that arrive together, so one durable write covers them.
+
+        Waits for the first bytes like read_chunk, then takes what is already
+        here or arrives within a short window. A fault after the first bytes
+        is raised by the next call, once the caller has persisted these.
+        A batch ends with the piece that holds [DONE]: what follows the
+        answer's end is read only if the answer still isn't complete.
+        """
+        if self.batch_fault is not None:
+            raise self.batch_fault
+        data = bytearray(self._piece(limit))
+        until = time.monotonic() + BATCH_WINDOW_SECONDS
+        try:
+            while data and not self.done_seen and len(data) < limit and self._ready(until):
+                more = self._piece(limit - len(data))
+                if not more:
+                    break
+                data.extend(more)
+        except (ManifestDenied, OSError, http.client.HTTPException, ValueError) as exc:
+            self.batch_fault = exc
+        return bytes(data)
 
     def read_error(self):
         """Capture bounded bytes plus whether the HTTP body was fully framed.
@@ -181,6 +364,7 @@ class OfflineHTTPResponse:
     def close(self):
         if not self.closed:
             self.closed = True
+            self.raw.arrivals.stop()
             try:
                 self.response.close()
             finally:

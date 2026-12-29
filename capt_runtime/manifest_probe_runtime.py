@@ -478,7 +478,7 @@ class OfflineProbeRuntime:
         finally:
             response.close()
 
-    def _read_http_fixture(self, grant_id, attempt_id, *, response, actor, command_id, stream):
+    def _read_http_fixture(self, grant_id, attempt_id, *, response, actor, command_id, stream, sent=None):
         try:
             response.read_head(clock=self._now)
         except (ManifestDenied, OSError, http.client.HTTPException, ValueError):
@@ -492,7 +492,7 @@ class OfflineProbeRuntime:
         attempt = self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]
         if _http_sse_ready(attempt):
             return self._consume_http_sse(grant_id, attempt_id, response=response, actor=actor,
-                                          command_id=command_id)
+                                          command_id=command_id, sent=sent)
         if head is not None and 400 <= head.status <= 599:
             raw, complete = response.read_error() if response.head is not None else (b"", False)
             response.close()
@@ -579,28 +579,34 @@ class OfflineProbeRuntime:
                 transport.close()
                 self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-send-fault")
                 return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
+        sent = time.monotonic()
         try:
             proof = transport.finish()
         except (OSError, TimeoutError):
             transport.close()
             self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-send-fault")
             return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
-        self._http_event(grant_id, attempt_id, "request", actor=actor, command_id=command_id+"-request", **proof)
+        # Take the answer off the network from now on. Its deadline is judged
+        # at arrival, however long the ledger needs for 96 calls at once.
+        response = None
         try:
             response = transport.response()
         except ManifestDenied:
             transport.close()
-            self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-deadline")
-            return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
         try:
+            self._http_event(grant_id, attempt_id, "request", actor=actor, command_id=command_id+"-request", **proof)
+            if response is None:
+                self._http_event(grant_id, attempt_id, "abandon", actor=actor, command_id=command_id+"-deadline")
+                return self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]["receipt"]
             self._read_http_fixture(grant_id, attempt_id, response=response, actor=actor,
-                                    command_id=command_id, stream=True)
+                                    command_id=command_id, stream=True, sent=sent)
             attempt = self.store.require_state(STREAM)["phases"][grant_id]["attempts"][attempt_id]
             return attempt["receipt"] or {"attemptId": attempt_id, "status": "record_wait", "probePassed": False}
         finally:
-            response.close()
+            if response is not None:
+                response.close()
 
-    def _consume_http_sse(self, grant_id, attempt_id, *, response, actor, command_id):
+    def _consume_http_sse(self, grant_id, attempt_id, *, response, actor, command_id, sent=None):
         """Transfer-decoded SSE from a qualified 200 head; never a send API."""
         fault = None
         while True:
@@ -613,7 +619,7 @@ class OfflineProbeRuntime:
                 fault = "wire_bound"
                 break
             try:
-                raw = response.read_chunk(min(wire.CHUNK_LIMIT, remaining))
+                raw = response.read_batch(min(wire.CHUNK_LIMIT, remaining))
             except ManifestDenied:
                 fault = "wire_bound"
                 break
@@ -627,9 +633,11 @@ class OfflineProbeRuntime:
                 fault = "connection_lost"
                 break
             seq = w["sequence"] + 1
+            received = None if sent is None else response.received_ms(sent)
             self._apply("offline_probe_wire_chunk", actor, command_id+"-chunk-"+str(seq), {
                 "eventType":"OfflineProbeWireChunk", "grantId":grant_id, "attemptId":attempt_id,
-                "nowEpoch":self._now(), "sequence":seq, "dataBase64":wire.encode(raw)})
+                "nowEpoch":self._now(), "sequence":seq, "dataBase64":wire.encode(raw),
+                **({} if received is None else {"receivedMs": received})})
         response.close()
         phase = self.store.require_state(STREAM)["phases"][grant_id]
         w = phase["attempts"][attempt_id]["wire"]

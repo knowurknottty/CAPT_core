@@ -488,8 +488,9 @@ def test_provider_real_tls_stream_over_substituted_socket_boundary(tmp_path,monk
             assert row["observations"]["responseHeadObserved"]["sequence"]<=row["observations"]["firstContentOrReasoningObserved"]["sequence"]
             assert row["observations"]["firstContentOrReasoningObserved"]["sequence"]<=row["observations"]["streamTerminalOrClosedObserved"]["sequence"]
             assert row["streamPromptTokens"]==70 and row["streamCompletionTokens"]==30
+            assert row["elapsedClock"]=="network" and row["observedElapsedSeconds"]*1000==row["observations"]["networkElapsedMilliseconds"]
             if row["recordOutcome"]=="passed":
-                assert row["roundingConservativeEndToEndCompletionTokensPerSecond"]==30/(row["observedElapsedWholeSeconds"]+1)
+                assert row["roundingConservativeEndToEndCompletionTokensPerSecond"]==30/(row["observedElapsedSeconds"]+1)
             assert row["recordOutcome"]==("missing" if variant=="native-cutoff" else "passed")
             assert row["nativeCompletionTokens"]==(None if variant=="native-cutoff" else 29)
             assert report["streamRecordMismatchCallCount"]==(0 if variant=="native-cutoff" else 1)
