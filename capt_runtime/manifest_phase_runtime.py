@@ -21,7 +21,7 @@ from .provider_http_evidence import RECORD_BODY_LIMIT
 from .contracts import canonical_json
 from .manifest_phase_account import AccountBudget,PhaseExposure,parse_budget,verify_budget,require_binding,capacity
 from .manifest_execution_contract import Liability
-from .aggregates.manifest_phase import liability
+from .aggregates.manifest_phase import liability,duplicate_claims
 from dataclasses import asdict
 
 ACTIVE={"ManifestPhaseAttached","ManifestPhaseReserved","ManifestPhaseStarted","ManifestPhaseReservationReleased","ManifestPhasePromptPrepared"}
@@ -47,6 +47,42 @@ ACCOUNT_FENCE={"wire_overrun","record_overrun","record_conflict","usage_overrun"
 def account_states(store):
     return [store.require_state(sid) for sid,kind,_ in store.all_aggregates() if kind==KIND_STREAM]
 
+GENERATION_OBSERVATIONS={"ManifestPhaseWireClosed","ManifestPhaseRecordLookupObserved",
+    "ManifestPhaseLateRecordLookupObserved","ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled","ManifestPhaseRecovered"}
+
+def account_duplicates(s,states):
+    m=project(s)
+    peers=[p for p in states if p["accountId"]==s["accountId"] or project(p).credential_identity==m.credential_identity]
+    return duplicate_claims(peers)
+
+def generation_conflicts(s,states):
+    return sorted(i for g,i in account_duplicates(s,states) if g==s["grantId"])
+
+def account_generation_risk(s,states):
+    """Effective account census, including retroactive duplicate holds.
+
+    Historical scientific receipts and closed phase projections are immutable.
+    The account projection overlays duplicate holds even when the earlier
+    grant is closed and has not itself appended a conflict observation.
+    """
+    m=project(s)
+    peers=[p for p in states if p["accountId"]==s["accountId"] or project(p).credential_identity==m.credential_identity]
+    duplicates=duplicate_claims(peers)
+    totals=Liability(0,0);by_grant={}
+    for p in peers:
+        pm=project(p);records=attempts(p)
+        actual=liability(pm,records,p.get("wires",{}))
+        _require(asdict(actual)==p["liability"],"MEA_ACCOUNT_PROJECTION")
+        overlay={i:dict(w) for i,w in p.get("wires",{}).items()}
+        for g,i in duplicates:
+            if g==p["grantId"]:overlay[i]["generationConflict"]=True
+        effective=liability(pm,records,overlay)
+        by_grant[p["grantId"]]=asdict(effective)
+        totals=Liability(totals.tokens+effective.tokens,totals.cost_units+effective.cost_units)
+    return {"fenced":bool(duplicates),"duplicateAttempts":[list(x) for x in sorted(duplicates)],
+            "byGrant":by_grant,"liability":asdict(totals)}
+
+
 def account_guard(s,event,states,load):
     """Recompute every relevant grant under storage transaction or replay."""
     typ=event["eventType"]
@@ -61,6 +97,8 @@ def account_guard(s,event,states,load):
         for phase in r0["phases"].values():
             rm,_=r0_project(phase["manifestRaw"])
             _require(rm.get("credential_identity")!=b.credential_identity,"MEA_ACCOUNT_R0_OVERLAP")
+    if event.get("generationPolicy")==2:
+        _require(not account_generation_risk(s,states)["fenced"],"MEA_ACCOUNT_DUPLICATE_GENERATION")
     exposures=[]
     for prior in states:
         pm=project(prior)
@@ -113,6 +151,9 @@ def validate_context(current,envelope,load,states=()):
         verifier=ApprovalVerifier(trusted_public_key=decode(s["operatorPublicKey"]),
                                   expected_key_digest=s["operatorKeyDigest"])
         guard(s,load,verifier,s["runningCommit"],e["nowEpoch"])
+    if "generationConflicts" in e:
+        _require(typ in GENERATION_OBSERVATIONS and e["generationConflicts"]==generation_conflicts(s,states),
+                 "MEA_GENERATION_CONFLICT_BINDING")
     if typ in ACCOUNT_ACTIVE and (e.get("accountPolicy")==2 or s.get("accountPolicy")==2):
         _require(e.get("accountPolicy")==2,"MEA_ACCOUNT_POLICY_REQUIRED")
         account_guard(s,e,states,load)
@@ -180,6 +221,8 @@ class ManifestPhaseRuntime:
             guards={}
             if typ in ACTIVE:
                 guards={i:self.store.aggregate_version(i) for i in guard(s,self.store.load_state,self.verifier,self.commit,now)}
+            if typ in GENERATION_OBSERVATIONS:e["generationConflicts"]=generation_conflicts(s,account_states(self.store))
+            if typ in ACCOUNT_ACTIVE:e["generationPolicy"]=2
             nxt=reduce_event(current,e)
             if typ in ACCOUNT_ACTIVE:account_guard(s,e,account_states(self.store),self.store.load_state)
             meta=commands.command(command_id,command_id,commands.fingerprint(action,e),"manhattan-offline-phase",
@@ -198,6 +241,11 @@ class ManifestPhaseRuntime:
             if typ=="ManifestPhaseAttached": self._attached.add(e["grantId"])
             if typ in {"ManifestPhasePaused","ManifestPhaseRecovered","ManifestPhaseClosed"}: self._attached.discard(e["grantId"])
             return result
+
+    def account_generation_risk(self,grant_id):
+        with self.store.authority_section():
+            s=self.store.require_state(stream_id(grant_id))
+            return account_generation_risk(s,account_states(self.store))
 
     def attach(self,*,grant_id,manifest_raw,schedule,call_list,signature,account_id,actor_id,actor,command_id,account_budget,account_budget_signature):
         _require(type(account_budget) is AccountBudget,"MEA_ACCOUNT_BUDGET")
@@ -307,7 +355,7 @@ class ManifestPhaseRuntime:
                     now=self.clock()
                     guard(s,self.store.load_state,self.verifier,self.commit,now)
                     require_dispatch_row(s,project(s),attempts(s),attempt_id,now)
-                    account_guard(s,{"eventType":"ManifestPhaseStarted"},account_states(self.store),self.store.load_state)
+                    account_guard(s,{"eventType":"ManifestPhaseStarted","generationPolicy":2},account_states(self.store),self.store.load_state)
                     _require(s["fixtureRequests"][attempt_id]==digest(body),"MEA_INPUT_SEND_BINDING")
                     transport.send(body,deadline)
             except ManifestDenied:
@@ -361,7 +409,7 @@ class ManifestPhaseRuntime:
                         _require(not s["paused"] and not self._storage_fenced,"MEA_PHASE_DISPATCH_FENCED")
                         guard(s,self.store.load_state,self.verifier,self.commit,now)
                         require_dispatch_row(s,project(s),attempts(s),i,now)
-                        account_guard(s,{"eventType":"ManifestPhaseStarted"},account_states(self.store),self.store.load_state)
+                        account_guard(s,{"eventType":"ManifestPhaseStarted","generationPolicy":2},account_states(self.store),self.store.load_state)
                         _require(s["fixtureRequests"][i]==digest(body),"MEA_INPUT_SEND_BINDING")
                         transport.begin(body,deadline=deadline)
                 except ManifestDenied:fault="dispatch_fenced"

@@ -131,6 +131,7 @@
           "additionalProperties": false,
           "required": ["eventType", "grantId", "nowEpoch", "attemptId", "visibleDigest", "validatorDigest", "tokenizerDigest", "status", "artifactDigest", "artifactTokens"],
           "properties": {
+            "generationConflicts": {"type":"array","items":{"type":"string","minLength":1,"maxLength":255},"maxItems":100000},
             "eventType": {"type": "string", "const": "ManifestPhaseValidationObserved"},
             "grantId": {"type": "string", "minLength": 1, "maxLength": 255},
             "nowEpoch": {"type": "integer", "minimum": 1, "maximum": 253402300799},
@@ -149,6 +150,7 @@
           "additionalProperties": false,
           "required": ["eventType", "grantId", "nowEpoch", "attemptId", "artifactDigest", "taskText", "covered", "report", "fault"],
           "properties": {
+            "generationConflicts": {"type":"array","items":{"type":"string","minLength":1,"maxLength":255},"maxItems":100000},
             "eventType": {"type": "string", "const": "ManifestPhaseArtifactSettled"},
             "grantId": {"type": "string", "minLength": 1, "maxLength": 255},
             "nowEpoch": {"type": "integer", "minimum": 1, "maximum": 253402300799},
@@ -365,6 +367,7 @@
             "fault"
           ],
           "properties": {
+            "generationConflicts": {"type":"array","items":{"type":"string","minLength":1,"maxLength":255},"maxItems":100000},
             "eventType": {
               "type": "string",
               "const": "ManifestPhaseWireClosed"
@@ -460,6 +463,7 @@
             "complete"
           ],
           "properties": {
+            "generationConflicts": {"type":"array","items":{"type":"string","minLength":1,"maxLength":255},"maxItems":100000},
             "eventType": {
               "type": "string",
               "const": "ManifestPhaseRecordLookupObserved"
@@ -581,6 +585,7 @@
             "complete"
           ],
           "properties": {
+            "generationConflicts": {"type":"array","items":{"type":"string","minLength":1,"maxLength":255},"maxItems":100000},
             "eventType": {
               "type": "string",
               "const": "ManifestPhaseLateRecordLookupObserved"
@@ -674,6 +679,7 @@
             "signature"
           ],
           "properties": {
+            "generationPolicy": {"type":"integer","const":2},
             "eventType": {
               "type": "string",
               "const": "ManifestPhaseAttached"
@@ -751,6 +757,7 @@
             "attemptId"
           ],
           "properties": {
+            "generationPolicy": {"type":"integer","const":2},
             "eventType": {
               "type": "string",
               "const": "ManifestPhaseReserved"
@@ -826,6 +833,7 @@
             "attemptId"
           ],
           "properties": {
+            "generationPolicy": {"type":"integer","const":2},
             "eventType": {
               "type": "string",
               "const": "ManifestPhaseStarted"
@@ -864,6 +872,7 @@
             "nowEpoch"
           ],
           "properties": {
+            "generationConflicts": {"type":"array","items":{"type":"string","minLength":1,"maxLength":255},"maxItems":100000},
             "eventType": {
               "type": "string",
               "const": "ManifestPhaseRecovered"

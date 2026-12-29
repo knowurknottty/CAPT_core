@@ -70,11 +70,36 @@ def fixture_body(s,attempt_id):
     return canonical_json({"kind":"manhattan-offline-wire-witness-v1",
         "manifestDigest":s["manifestDigest"],"grantId":s["grantId"],"attemptId":attempt_id}).encode()
 
+def generation_claims(s):
+    """Durable valid provider IDs, deduplicated within each attempt."""
+    claims={}
+    for i,w in s.get("wires",{}).items():
+        head=s.get("httpHeads",{}).get(i,{}).get("head",{})
+        ids={w.get("generationId"),head.get("generation_id")}
+        claims[i]=frozenset(g for g in ids if type(g) is str and GENERATION_ID.fullmatch(g))
+    return claims
+
+
+def duplicate_claims(phases):
+    owners={}
+    for s in phases:
+        for i,ids in generation_claims(s).items():
+            for g in ids:owners.setdefault(g,set()).add((s["grantId"],i))
+    return frozenset(owner for group in owners.values() if len(group)>1 for owner in group)
+
+
 def liability(m, records, wires=None):
     tokens=cost=0
     wires=wires or {}
     for i,a in records.items():
         c=m.calls[m.attempts[i]]
+        observed=wires.get(i,{})
+        if observed.get("generationConflict"):
+            # A duplicate invalidates financial certainty, not a previously
+            # committed scientific receipt. Reinstate the conservative hold.
+            tokens+=max(c.token_limit,a.reported_tokens or 0,observed.get("observedTokens") or 0)
+            cost+=max(c.max_cost_units,a.reported_cost_units or 0,observed.get("observedCostUnits") or 0)
+            continue
         if a.state in REISSUABLE:
             _require(a.reported_tokens==a.reported_cost_units==0,"MEA_PHASE_ZERO_PROOF")
             continue
@@ -203,7 +228,7 @@ def terminal_cost_context(s,i):
     a=s["attempts"].get(i,{})
     if a.get("state") not in {"succeeded","failed","indeterminate"}:return None
     if i in s.get("recordWaits",{}):return None
-    if i in s.get("wires",{}) and "fixtureCostSettlement" in s["wires"][i]:return None
+    if i in s.get("wires",{}) and ("fixtureCostSettlement" in s["wires"][i] or s["wires"][i].get("generationConflict")):return None
     h=s.get("httpHeads",{}).get(i);candidate=s.get("wireCandidates",{}).get(i)
     if not h or not candidate or candidate["stop_phase"]:return None
     generation=candidate["generation_id"] or h["head"]["generation_id"]
@@ -276,7 +301,8 @@ def bound_record(s,i,w,receipt,r):
 
 
 def fixture_cost(s,i,w,r):
-    if ("originPeerDigest" not in w or w.get("recordConflict") or r is None or r.cost_units is None):
+    if ("originPeerDigest" not in w or w.get("recordConflict") or s["wires"][i].get("generationConflict")
+            or r is None or r.cost_units is None):
         return None
     s["wires"][i]["fixtureCostSettlement"]={"costUnits":r.cost_units,
         "recordDigest":r.evidence_digest,"tlsPeerDigest":w["originPeerDigest"]}
@@ -302,6 +328,15 @@ def reduce_event(current,event):
     m=project(s); records=attempts(s)
     wires=s.get("wires",{})
     _require(asdict(liability(m,records,wires))==s["liability"],"MEA_PHASE_LIABILITY")
+    conflicts=event.get("generationConflicts",[])
+    _require(type(conflicts) is list and conflicts==sorted(set(conflicts)) and all(i in wires for i in conflicts),
+             "MEA_GENERATION_CONFLICT_SET")
+    if conflicts:
+        s.update(paused=True,pauseReason=s["pauseReason"] or "duplicate_generation_id")
+        for i in conflicts:
+            wires[i]["generationConflict"]=True
+            w=s.get("recordWaits",{}).get(i)
+            if w is not None:w["recordConflict"]=True
     if typ=="ManifestPhaseReserved":
         _require(not s["paused"],"MEA_PHASE_PAUSED")
         i=event["attemptId"]
@@ -417,6 +452,9 @@ def reduce_event(current,event):
                     candidate=wire.WireCandidate("indeterminate","route_mismatch",None,None,candidate.generation_id,
                         candidate.evidence_digest,None,None,True)
             else:_require("httpComplete" not in event and "httpErrorBase64" not in event,"MEA_HTTP_TRANSPORT")
+            if wires[i].get("generationConflict"):
+                candidate=wire.WireCandidate("indeterminate","duplicate_generation_id",None,None,candidate.generation_id,
+                    candidate.evidence_digest,None,None,True)
             s.setdefault("wireCandidates",{})[i]=asdict(candidate)
             if candidate.ending!="wire_complete" and not (event.get("recordPolicy")==2 and record_wait(s,i,candidate,now,bind_tls=event.get("recordBindingPolicy")==2)):
                 proof=candidate.evidence_digest or digest(("offline-wire-close:"+s["grantId"]+":"+i+":"+str(now)).encode())
@@ -526,6 +564,7 @@ def reduce_event(current,event):
                             prior["comparisons"]=comparison["comparisons"]
                             if "mismatch" in comparison["comparisons"].values():w["recordConflict"]=True
                 r=bound_record(s,i,w,prior,r)
+                if wires[i].get("generationConflict"):prior["status"]="duplicate_generation_id"
                 if r is not None:
                     if r.cost_units is not None:
                         c=m.calls[m.attempts[i]]
@@ -669,7 +708,7 @@ def reduce_event(current,event):
         pending={i for i,a in records.items() if policy in {2,3,4,5,6} and a.state=="started"
                  and s.get("wireCandidates",{}).get(i,{}).get("ending")=="wire_complete"}
         _require(not s["paused"] or any(a.state in OPEN and i not in pending
-                     for i,a in records.items()) or (policy in {5,6} and any(w["inFlight"] for w in s.get("recordWaits",{}).values())),"MEA_PHASE_RECOVERED")
+                     for i,a in records.items()) or any(i in conflicts and a.state=="started" for i,a in records.items()) or (policy in {5,6} and any(w["inFlight"] for w in s.get("recordWaits",{}).values())),"MEA_PHASE_RECOVERED")
         if policy in {5,6}:
             for i,w in s.get("recordWaits",{}).items():
                 if records[i].state!="started" or w["ending"] is not None:continue
@@ -714,6 +753,17 @@ def reduce_event(current,event):
             records[i]=Attempt("never_dispatched_proven" if zero else "indeterminate",
                                a.reserved_at_epoch,now,proof,0 if zero else None,0 if zero else None)
         s.update(paused=True,pauseReason=s["pauseReason"] or "startup_recovery")
+    if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled","ManifestPhaseRecovered"}:
+        affected=conflicts if typ=="ManifestPhaseRecovered" else [event["attemptId"]]
+        for i in affected:
+            if not wires.get(i,{}).get("generationConflict") or current["attempts"][i]["state"]!="started":continue
+            a=records[i]
+            proof=digest(canonical_json({"kind":"duplicate-generation-v1","attemptId":i,"epoch":now}).encode())
+            records[i]=Attempt("indeterminate",a.reserved_at_epoch,now,proof,None,None)
+            s.get("settlements",{}).pop(i,None)
+            w=s.get("recordWaits",{}).get(i)
+            if w is not None and w["ending"] is None:
+                w.update(ending="indeterminate",inFlight=False,settledEpoch=now)
     s.update(attempts={i:asdict(a) for i,a in records.items()},lastEpoch=now,
              liability=asdict(liability(m,records,s.get("wires",{}))))
     return s

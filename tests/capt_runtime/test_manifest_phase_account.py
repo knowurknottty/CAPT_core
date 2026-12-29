@@ -83,3 +83,55 @@ def test_two_sqlite_connections_cannot_both_reserve_final_headroom(tmp_path,monk
         states=[sa.require_state(stream_id(gid)) for gid in (g["grantId"],g2["grantId"])]
         assert sum(s["liability"]["tokens"] for s in states)==30
         for s in states:assert full_replay(sa).aggregates[stream_id(s["grantId"])]==s
+
+
+@pytest.mark.parametrize("first_zero",[False,True])
+def test_duplicate_generation_across_grants_fences_even_prior_zero(first_zero):
+    from test_manifest_phase_records import response
+    from test_manifest_phase_wire import frame
+    from test_manifest_probe_stream import Peer
+    from capt_runtime.aggregates.manifest_phase import project
+    with closing(EventStore(":memory:")) as store:
+        key=Ed25519PrivateKey.generate()
+        phases=[]
+        for suffix in ("-one","-two"):
+            svc,_,i,g,opts=provision(store,key=key,suffix=suffix,pool_tokens=40,pool_cost=400)
+            issue(svc,i,g,opts,suffix=suffix);rt=attach(svc,g,opts,suffix=suffix)
+            gid=g["grantId"];sid=stream_id(gid)
+            rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve"+suffix)
+            phases.append((rt,gid,sid))
+        def wire(rt,gid,sid,cmd):
+            m=project(store.require_state(sid))
+            p=Peer([frame({"id":"gen-account-duplicate","model":m.model,"provider":m.endpoint,
+                           "choices":[],"error":{"code":502,"message":"fixture"}})])
+            try:return rt.execute_offline_fixture(gid,"c1",transport=p.transport,actor=ACTOR,command_id=cmd)
+            finally:p.close()
+        def zero(rt,gid,cmd):
+            p=Peer([response(id="gen-account-duplicate")])
+            try:rt.lookup_record_offline_fixture(gid,"c1",transport=p.transport,actor=ACTOR,command_id=cmd)
+            finally:p.close()
+        a,ga,sa=phases[0];b,gb,sb=phases[1]
+        wire(a,ga,sa,"first")
+        if first_zero:
+            zero(a,ga,"first-zero")
+            before=store.require_state(sa)["attempts"]["c1"].copy()
+            assert before["state"]=="refused_zero_proven"
+        result=wire(b,gb,sb,"second")
+        assert result["ending"]=="indeterminate" and result["reason"]=="duplicate_generation_id"
+        assert store.require_state(sb)["liability"]=={"tokens":10,"cost_units":100}
+        if first_zero:
+            assert store.require_state(sa)["attempts"]["c1"]==before
+        else:
+            zero(a,ga,"unusable-zero")
+            assert store.require_state(sa)["attempts"]["c1"]["state"]=="indeterminate"
+        risk=a.account_generation_risk(ga)
+        assert risk["fenced"] and risk["liability"]=={"tokens":20,"cost_units":200}
+        assert risk["duplicateAttempts"]==[[ga,"c1"],[gb,"c1"]]
+        with pytest.raises(ManifestDenied,match="ACCOUNT_DUPLICATE_GENERATION" if first_zero else "PHASE_PAUSED"):
+            a.reserve(ga,"c3",actor=ACTOR,command_id="blocked-after-duplicate")
+        svc,_,i,g,opts=provision(store,key=key,suffix="-three",pool_tokens=40,pool_cost=400)
+        issue(svc,i,g,opts,suffix="-three")
+        with pytest.raises(ManifestDenied,match="ACCOUNT_DUPLICATE_GENERATION"):
+            attach(svc,g,opts,suffix="-three")
+        replay=full_replay(store)
+        for sid in (sa,sb):assert replay.aggregates[sid]==store.require_state(sid)

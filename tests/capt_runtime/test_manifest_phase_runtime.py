@@ -560,7 +560,7 @@ def test_storage_rejects_forged_phase_projection_atomically():
     with closing(EventStore(":memory:")) as store:
         svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts)
         gid=g["grantId"];sid=stream_id(gid);before=store.require_state(sid)
-        event=dict(eventType="ManifestPhaseReserved",grantId=gid,attemptId="c1",nowEpoch=clock[0],accountPolicy=2)
+        event=dict(eventType="ManifestPhaseReserved",grantId=gid,attemptId="c1",nowEpoch=clock[0],accountPolicy=2,generationPolicy=2)
         stamp=utc_timestamp(clock[0])
         meta=commands.command("forged-phase","forged-phase",commands.fingerprint("manifest_phase_reserve",event),
                               "manhattan-offline-phase",ACTOR[1],ACTOR[0],stamp)

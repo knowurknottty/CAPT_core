@@ -4,7 +4,7 @@
 # regenerate:     python3 contracts/tools/generate.py
 # drift check:    python3 contracts/tools/check_drift.py
 # schema version: 1.0.0
-# source digest:  sha256:72c0fa4aaa2f190a6760a2fcd3c694156ae65b41bdf35b71119d62b3085afe77
+# source digest:  sha256:66dd15d22a7e30b5950cd9d00812b21e0debd8386bf9e5175737c5b784e4bda2
 #
 # The JSON Schema source is normative (ADR-0101). Edits made here are
 # erased on the next generation and will fail the CI drift check.
@@ -2121,6 +2121,7 @@ class ManifestPhaseArtifactSettledPayload(object):
     nowEpoch: int
     report: Optional[str]
     taskText: Optional[str]
+    generationConflicts: List[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -2153,6 +2154,7 @@ class ManifestPhaseAttachedPayload(object):
     accountBudgetBase64: Optional[str] = None
     accountBudgetSignature: Optional[str] = None
     accountPolicy: Optional[int] = None
+    generationPolicy: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -2199,6 +2201,7 @@ class ManifestPhaseLateRecordLookupObservedPayload(object):
     lastStart: int
     nowEpoch: int
     responseBase64: str
+    generationConflicts: List[str] = field(default_factory=list)
     tlsPeerDigest: Optional[str] = None
     transportKind: Optional[Literal["local_tls"]] = None
 
@@ -2269,6 +2272,7 @@ class ManifestPhaseRecordLookupObservedPayload(object):
     lastStart: int
     nowEpoch: int
     responseBase64: str
+    generationConflicts: List[str] = field(default_factory=list)
     tlsPeerDigest: Optional[str] = None
     transportKind: Optional[Literal["local_tls"]] = None
     zeroPolicy: Optional[int] = None
@@ -2303,6 +2307,7 @@ class ManifestPhaseRecoveredPayload(object):
     eventType: Literal["ManifestPhaseRecovered"]
     grantId: str
     nowEpoch: int
+    generationConflicts: List[str] = field(default_factory=list)
     recoveryPolicy: Optional[int] = None
 
 
@@ -2325,6 +2330,7 @@ class ManifestPhaseReservedPayload(object):
     grantId: str
     nowEpoch: int
     accountPolicy: Optional[int] = None
+    generationPolicy: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -2347,6 +2353,7 @@ class ManifestPhaseStartedPayload(object):
     nowEpoch: int
     accountPolicy: Optional[int] = None
     fixtureRequestDigest: Optional[str] = None
+    generationPolicy: Optional[int] = None
     preparedRequestDigest: Optional[str] = None
     transportKind: Optional[Literal["local_tls"]] = None
 
@@ -2365,6 +2372,7 @@ class ManifestPhaseValidationObservedPayload(object):
     tokenizerDigest: str
     validatorDigest: str
     visibleDigest: str
+    generationConflicts: List[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -2391,6 +2399,7 @@ class ManifestPhaseWireClosedPayload(object):
     nowEpoch: int
     accountingPolicy: Optional[int] = None
     endingPolicy: Optional[int] = None
+    generationConflicts: List[str] = field(default_factory=list)
     httpComplete: Optional[bool] = None
     httpErrorBase64: Optional[str] = None
     recordBindingPolicy: Optional[int] = None

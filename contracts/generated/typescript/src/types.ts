@@ -4,7 +4,7 @@
 // regenerate:     python3 contracts/tools/generate.py
 // drift check:    python3 contracts/tools/check_drift.py
 // schema version: 1.0.0
-// source digest:  sha256:72c0fa4aaa2f190a6760a2fcd3c694156ae65b41bdf35b71119d62b3085afe77
+// source digest:  sha256:66dd15d22a7e30b5950cd9d00812b21e0debd8386bf9e5175737c5b784e4bda2
 //
 // The JSON Schema source is normative (ADR-0101). Edits made here are
 // erased on the next generation and will fail the CI drift check.
@@ -2018,6 +2018,7 @@ export interface ManifestPhaseArtifactSettledPayload {
   readonly nowEpoch: number;
   readonly report: string | null;
   readonly taskText: string | null;
+  readonly generationConflicts?: readonly string[];
 }
 
 /** ManifestPhaseArtifactShapeObservedPayload */
@@ -2046,6 +2047,7 @@ export interface ManifestPhaseAttachedPayload {
   readonly accountBudgetBase64?: string;
   readonly accountBudgetSignature?: string;
   readonly accountPolicy?: number;
+  readonly generationPolicy?: number;
 }
 
 /** ManifestPhaseClosedPayload */
@@ -2084,6 +2086,7 @@ export interface ManifestPhaseLateRecordLookupObservedPayload {
   readonly lastStart: number;
   readonly nowEpoch: number;
   readonly responseBase64: string;
+  readonly generationConflicts?: readonly string[];
   readonly tlsPeerDigest?: string;
   readonly transportKind?: "local_tls";
 }
@@ -2144,6 +2147,7 @@ export interface ManifestPhaseRecordLookupObservedPayload {
   readonly lastStart: number;
   readonly nowEpoch: number;
   readonly responseBase64: string;
+  readonly generationConflicts?: readonly string[];
   readonly tlsPeerDigest?: string;
   readonly transportKind?: "local_tls";
   readonly zeroPolicy?: number;
@@ -2172,6 +2176,7 @@ export interface ManifestPhaseRecoveredPayload {
   readonly eventType: "ManifestPhaseRecovered";
   readonly grantId: string;
   readonly nowEpoch: number;
+  readonly generationConflicts?: readonly string[];
   readonly recoveryPolicy?: number;
 }
 
@@ -2190,6 +2195,7 @@ export interface ManifestPhaseReservedPayload {
   readonly grantId: string;
   readonly nowEpoch: number;
   readonly accountPolicy?: number;
+  readonly generationPolicy?: number;
 }
 
 /** ManifestPhaseRowStoppedPayload */
@@ -2208,6 +2214,7 @@ export interface ManifestPhaseStartedPayload {
   readonly nowEpoch: number;
   readonly accountPolicy?: number;
   readonly fixtureRequestDigest?: string;
+  readonly generationPolicy?: number;
   readonly preparedRequestDigest?: string;
   readonly transportKind?: "local_tls";
 }
@@ -2224,6 +2231,7 @@ export interface ManifestPhaseValidationObservedPayload {
   readonly tokenizerDigest: string;
   readonly validatorDigest: string;
   readonly visibleDigest: string;
+  readonly generationConflicts?: readonly string[];
 }
 
 /** ManifestPhaseWireChunkPayload */
@@ -2246,6 +2254,7 @@ export interface ManifestPhaseWireClosedPayload {
   readonly nowEpoch: number;
   readonly accountingPolicy?: number;
   readonly endingPolicy?: number;
+  readonly generationConflicts?: readonly string[];
   readonly httpComplete?: boolean;
   readonly httpErrorBase64?: string;
   readonly recordBindingPolicy?: number;

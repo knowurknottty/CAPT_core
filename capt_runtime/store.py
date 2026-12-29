@@ -597,7 +597,7 @@ class EventStore(object):
 
         # P1a/P1b/P2 share the same pure reducer in replay and insertion.
         # Never accept a caller-computed projection at the storage boundary.
-        from .manifest_phase_runtime import validate_context as phase_context,account_states,ACCOUNT_ACTIVE
+        from .manifest_phase_runtime import validate_context as phase_context,account_states,ACCOUNT_ACTIVE,GENERATION_OBSERVATIONS
         from .aggregates.manifest_phase import (EVENTS as PHASE_EVENTS,
             KIND_STREAM as PHASE_KIND, stream_id as phase_stream, reduce_event as phase_reduce)
         phase_relevant = (append.stream_id.startswith("manifest_phase-")
@@ -631,12 +631,12 @@ class EventStore(object):
                 if typ=="ManifestPhaseStarted" and ((payload.get("transportKind")=="local_tls")!=(type(owner) is OfflineHTTPRequest)):
                     raise IntegrityViolation("manifest HTTP transport mismatch")
             if typ=="ManifestPhaseHTTPHeadObserved" or (typ=="ManifestPhaseWireClosed" and "httpComplete" in payload):
-                if observations.get((payload["grantId"],payload["attemptId"]))!={k:v for k,v in payload.items() if k!="nowEpoch"}:
+                if observations.get((payload["grantId"],payload["attemptId"]))!={k:v for k,v in payload.items() if k not in {"nowEpoch","generationConflicts"}}:
                     raise IntegrityViolation("manifest HTTP observation requires trusted host owner")
             if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled","ManifestPhasePromptPrepared","ManifestPhaseRecordLookupStarted","ManifestPhaseRecordLookupObserved","ManifestPhaseLateRecordLookupStarted","ManifestPhaseLateRecordLookupObserved"}:
                 payload=envelope["payload"]
                 key=(payload["grantId"],payload["attemptId"])
-                observation={k:v for k,v in payload.items() if k!="nowEpoch"}
+                observation={k:v for k,v in payload.items() if k not in {"nowEpoch","generationConflicts"}}
                 if getattr(self,"_manifest_validation_observations",{}).get(key)!=observation:
                     raise IntegrityViolation("manifest validation observation requires trusted host owner")
             if typ in {"ManifestPhaseRecordWaitExpired","ManifestPhaseLateRecordLookupAbandoned"} and (payload["grantId"],payload["attemptId"]) in observations:
@@ -644,6 +644,10 @@ class EventStore(object):
             current = self.load_state(append.stream_id)
             if typ in ACCOUNT_ACTIVE and payload.get("accountPolicy")!=2:
                 raise IntegrityViolation("manifest phase account policy required")
+            if typ in ACCOUNT_ACTIVE and payload.get("generationPolicy")!=2:
+                raise IntegrityViolation("manifest phase generation policy required")
+            if typ in GENERATION_OBSERVATIONS and "generationConflicts" not in payload:
+                raise IntegrityViolation("manifest generation conflict observation required")
             phase_context(current, envelope, self.load_state, account_states(self))
             if phase_reduce(current, envelope["payload"]) != append.state:
                 raise IntegrityViolation("manifest phase state does not follow event")
