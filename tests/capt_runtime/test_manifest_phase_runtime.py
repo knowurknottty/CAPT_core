@@ -661,3 +661,22 @@ def test_prepared_path_requires_configured_compiler_and_never_sends_without_rece
         finally:peer.close()
         assert not peer.received
         assert store.head_sequence()==head and store.require_state(sid)==before
+
+
+def test_complete_cutoff_stream_does_not_release_provider_hold():
+    from capt_runtime.aggregates.manifest_phase import project
+    from test_manifest_phase_wire import chunks
+    from test_manifest_probe_stream import Peer
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts)
+        gid=g["grantId"];sid=stream_id(gid)
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="cutoff-reserve")
+        peer=Peer([chunks(project(store.require_state(sid)),finish="length")])
+        try:
+            candidate=rt.execute_offline_fixture(gid,"c1",transport=peer.transport,actor=ACTOR,command_id="cutoff-wire")
+        finally:peer.close()
+        assert candidate["ending"]=="failed" and candidate["tokens"]==4 and candidate["cost_units"]==10
+        s=store.require_state(sid)
+        assert s["attempts"]["c1"]["reported_tokens"] is None and s["attempts"]["c1"]["reported_cost_units"] is None
+        assert s["liability"]=={"tokens":10,"cost_units":100}
+        assert full_replay(store).aggregates[sid]==s

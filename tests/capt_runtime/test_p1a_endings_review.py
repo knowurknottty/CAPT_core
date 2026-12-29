@@ -179,3 +179,17 @@ def test_invalid_artifact_is_failure_not_zero_cost_or_retry(monkeypatch):
     assert t["attempts"]["c1"]["state"]=="failed" and t["liability"]==s["liability"]
     with pytest.raises(ManifestDenied,match="VALIDATION_STATE"):
         reduce_event(t,e|{"nowEpoch":3})
+
+
+def test_recovery_policy4_retains_full_cutoff_liability(monkeypatch):
+    m=load()
+    monkeypatch.setattr(A,"project",lambda s:m)
+    wire=fold(m,chunks(m,finish="length"))
+    s=dict(grantId="g",attempts={"c1":A.asdict(A.Attempt("started",1))},paused=False,
+           pauseReason=None,lastEpoch=1,wires={"c1":wire})
+    s["liability"]=A.asdict(A.liability(m,A.attempts(s),s["wires"]))
+    e=dict(eventType="ManifestPhaseRecovered",grantId="g",nowEpoch=2,recoveryPolicy=4)
+    new=reduce_event(s,e);old=reduce_event(s,e|{"recoveryPolicy":3})
+    assert new["attempts"]["c1"]["state"]==old["attempts"]["c1"]["state"]=="failed"
+    assert new["liability"]==s["liability"]=={"tokens":10,"cost_units":100}
+    assert old["liability"]=={"tokens":4,"cost_units":10}

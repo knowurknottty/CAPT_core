@@ -384,7 +384,8 @@
                 "wire_bound"
               ]
             },
-            "endingPolicy": {"type": "integer", "const": 2}
+            "endingPolicy": {"type": "integer", "const": 2},
+            "accountingPolicy": {"type": "integer", "const": 2}
           }
         },
         {
@@ -560,7 +561,7 @@
               "minimum": 1,
               "maximum": 253402300799
             },
-            "recoveryPolicy": {"type": "integer", "enum": [2, 3]}
+            "recoveryPolicy": {"type": "integer", "enum": [2, 3, 4]}
           }
         },
         {
