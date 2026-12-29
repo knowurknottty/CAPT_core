@@ -83,6 +83,23 @@ def account_generation_risk(s,states):
             "byGrant":by_grant,"liability":asdict(totals)}
 
 
+def lineage_guard(s,states):
+    """Single-grant phase/model policy until explicit continuation is reviewed.
+
+    Scope extends across accounts, credentials, price/route hashes and changed
+    call lists in this ledger. A second grant could otherwise reset attempt
+    IDs, the first-reservation clock and row dispositions. Do not silently
+    treat a continuation or changed-settings restart as a new independent run.
+    Historical events remain replayable under their original policy; current
+    dispatch may not continue from overlapping historical lineages.
+    """
+    m=project(s)
+    for prior in states:
+        if prior["grantId"]==s["grantId"]:continue
+        pm=project(prior)
+        _require((pm.phase,pm.model)!=(m.phase,m.model),"MEA_PHASE_LINEAGE_CONTINUATION_REQUIRED")
+
+
 def account_guard(s,event,states,load):
     """Recompute every relevant grant under storage transaction or replay."""
     typ=event["eventType"]
@@ -90,6 +107,7 @@ def account_guard(s,event,states,load):
     m=project(s);b=parse_budget(decode(s["accountBudgetBase64"]))
     verify_budget(b,s["accountBudgetSignature"],decode(s["operatorPublicKey"]),s["operatorKeyDigest"])
     require_binding(b,m,s["accountId"],s["operatorKeyDigest"])
+    if event.get("lineagePolicy")==1:lineage_guard(s,states)
     from .aggregates.offline_probe import STREAM as R0_STREAM,project as r0_project
     r0=load(R0_STREAM)
     if r0:
@@ -222,7 +240,7 @@ class ManifestPhaseRuntime:
             if typ in ACTIVE:
                 guards={i:self.store.aggregate_version(i) for i in guard(s,self.store.load_state,self.verifier,self.commit,now)}
             if typ in GENERATION_OBSERVATIONS:e["generationConflicts"]=generation_conflicts(s,account_states(self.store))
-            if typ in ACCOUNT_ACTIVE:e["generationPolicy"]=2
+            if typ in ACCOUNT_ACTIVE:e.update(generationPolicy=2,lineagePolicy=1)
             nxt=reduce_event(current,e)
             if typ in ACCOUNT_ACTIVE:account_guard(s,e,account_states(self.store),self.store.load_state)
             meta=commands.command(command_id,command_id,commands.fingerprint(action,e),"manhattan-offline-phase",
@@ -355,7 +373,7 @@ class ManifestPhaseRuntime:
                     now=self.clock()
                     guard(s,self.store.load_state,self.verifier,self.commit,now)
                     require_dispatch_row(s,project(s),attempts(s),attempt_id,now)
-                    account_guard(s,{"eventType":"ManifestPhaseStarted","generationPolicy":2},account_states(self.store),self.store.load_state)
+                    account_guard(s,{"eventType":"ManifestPhaseStarted","generationPolicy":2,"lineagePolicy":1},account_states(self.store),self.store.load_state)
                     _require(s["fixtureRequests"][attempt_id]==digest(body),"MEA_INPUT_SEND_BINDING")
                     transport.send(body,deadline)
             except ManifestDenied:
@@ -409,7 +427,7 @@ class ManifestPhaseRuntime:
                         _require(not s["paused"] and not self._storage_fenced,"MEA_PHASE_DISPATCH_FENCED")
                         guard(s,self.store.load_state,self.verifier,self.commit,now)
                         require_dispatch_row(s,project(s),attempts(s),i,now)
-                        account_guard(s,{"eventType":"ManifestPhaseStarted","generationPolicy":2},account_states(self.store),self.store.load_state)
+                        account_guard(s,{"eventType":"ManifestPhaseStarted","generationPolicy":2,"lineagePolicy":1},account_states(self.store),self.store.load_state)
                         _require(s["fixtureRequests"][i]==digest(body),"MEA_INPUT_SEND_BINDING")
                         transport.begin(body,deadline=deadline)
                 except ManifestDenied:fault="dispatch_fenced"

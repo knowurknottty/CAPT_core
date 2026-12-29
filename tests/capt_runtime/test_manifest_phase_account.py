@@ -135,3 +135,70 @@ def test_duplicate_generation_across_grants_fences_even_prior_zero(first_zero):
             attach(svc,g,opts,suffix="-three")
         replay=full_replay(store)
         for sid in (sa,sb):assert replay.aggregates[sid]==store.require_state(sid)
+
+
+@pytest.mark.parametrize("prior_ending",["attached","released","paused","closed"])
+@pytest.mark.parametrize("changed_route",[False,True])
+def test_same_phase_model_cannot_restart_under_new_grant(prior_ending,changed_route):
+    """Deferral of C7 continuation is fail-closed, not a fresh attempt clock."""
+    from test_manifest_execution_contract import candidate,H
+    from capt_runtime.manifest_execution_contract import digest
+    with closing(EventStore(":memory:")) as store:
+        key=Ed25519PrivateKey.generate()
+        svc,_,i,g,opts=provision(store,key=key)
+        issue(svc,i,g,opts);a=attach(svc,g,opts);gid=g["grantId"]
+        if prior_ending!="attached":
+            a.reserve(gid,"c1",actor=ACTOR,command_id="lineage-reserve")
+            a.release_unstarted(gid,"c1",actor=ACTOR,command_id="lineage-release")
+            if prior_ending in {"paused","closed"}:
+                a.pause(gid,actor=GOV,command_id="lineage-pause")
+            if prior_ending=="closed":
+                a.close_phase(gid,actor=GOV,command_id="lineage-close")
+        before=store.require_state(stream_id(gid))
+        obj=candidate()
+        if changed_route:
+            obj.update(route_hash=digest(b"new price/route commitment"),
+                       credential_identity=digest(b"new synthetic key identity"))
+            assert obj["credential_identity"]!=H
+        svc2,_,i2,g2,opts2=provision(store,key=key,suffix="-restart",manifest_obj=obj)
+        issue(svc2,i2,g2,opts2,suffix="-restart")
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied,match="PHASE_LINEAGE_CONTINUATION_REQUIRED"):
+            attach(svc2,g2,opts2,suffix="-restart")
+        assert store.head_sequence()==head
+        assert store.load_state(stream_id(g2["grantId"])) is None
+        assert store.require_state(stream_id(gid))==before==full_replay(store).aggregates[stream_id(gid)]
+
+
+def test_two_connections_cannot_attach_same_phase_model(tmp_path,monkeypatch):
+    """Both exact signed grants pass preflight; storage serialization decides."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from test_manifest_execution_contract import candidate
+    import os
+    path=str(tmp_path/"lineage.sqlite")
+    key=Ed25519PrivateKey.generate();state_key=os.urandom(32)
+    with closing(EventStore(path,explicit_state_key=state_key)) as sa, closing(EventStore(path,explicit_state_key=state_key)) as sb:
+        a,_,i,g,opts=provision(sa,key=key,manifest_obj=candidate())
+        b,_,i2,g2,opts2=provision(sb,key=key,suffix="-b",manifest_obj=candidate())
+        issue(a,i,g,opts);issue(b,i2,g2,opts2,suffix="-b")
+        barrier=Barrier(2,timeout=5)
+        for service in (a,b):
+            old=service._commit
+            def simultaneous(*args,_old=old,**kwargs):
+                barrier.wait()
+                return _old(*args,**kwargs)
+            monkeypatch.setattr(service,"_commit",simultaneous)
+        def perform(service,grant,options,suffix):
+            try:attach(service,grant,options,suffix=suffix)
+            except ManifestDenied as exc:
+                assert "PHASE_LINEAGE_CONTINUATION_REQUIRED" in str(exc)
+                return False
+            return True
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=[pool.submit(perform,a,g,opts,""),pool.submit(perform,b,g2,opts2,"-b")]
+            assert sorted(f.result(timeout=10) for f in results)==[False,True]
+        attached=[x for x in (g,g2) if sa.load_state(stream_id(x["grantId"])) is not None]
+        assert len(attached)==1
+        sid=stream_id(attached[0]["grantId"])
+        assert full_replay(sa).aggregates[sid]==sa.require_state(sid)

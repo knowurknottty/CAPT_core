@@ -646,6 +646,8 @@ class EventStore(object):
                 raise IntegrityViolation("manifest phase account policy required")
             if typ in ACCOUNT_ACTIVE and payload.get("generationPolicy")!=2:
                 raise IntegrityViolation("manifest phase generation policy required")
+            if typ in ACCOUNT_ACTIVE and payload.get("lineagePolicy")!=1:
+                raise IntegrityViolation("manifest phase lineage policy required")
             if typ in GENERATION_OBSERVATIONS and "generationConflicts" not in payload:
                 raise IntegrityViolation("manifest generation conflict observation required")
             phase_context(current, envelope, self.load_state, account_states(self))

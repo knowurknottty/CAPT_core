@@ -680,6 +680,7 @@
           ],
           "properties": {
             "generationPolicy": {"type":"integer","const":2},
+            "lineagePolicy": {"type":"integer","const":1},
             "eventType": {
               "type": "string",
               "const": "ManifestPhaseAttached"
@@ -758,6 +759,7 @@
           ],
           "properties": {
             "generationPolicy": {"type":"integer","const":2},
+            "lineagePolicy": {"type":"integer","const":1},
             "eventType": {
               "type": "string",
               "const": "ManifestPhaseReserved"
@@ -834,6 +836,7 @@
           ],
           "properties": {
             "generationPolicy": {"type":"integer","const":2},
+            "lineagePolicy": {"type":"integer","const":1},
             "eventType": {
               "type": "string",
               "const": "ManifestPhaseStarted"

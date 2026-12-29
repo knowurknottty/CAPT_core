@@ -88,6 +88,18 @@ A missing ready receipt, mismatched identity, failure, skip, timeout or
 unexpected exit is not a pass. Stop the test rather than substitute a source,
 tokenizer, checker, UID or network policy. Preserve failure logs and scratch
 evidence; leave cleanup and any VM changes to the separately approved procedure.
+Single-grant boundary: pending reviewed continuation semantics, each ledger
+admits at most one grant per phase and exact signed model identity, including
+after pause, expiry, zero proof or closure. A second grant cannot reset
+attempt IDs, first-reservation time, row outcomes or account exposure, even
+with changed credential or route commitments. Different models and phases
+still share the separately signed account ceilings. A changed-setting
+same-model restart is also refused in this ledger, rather than silently
+creating a new history. This is a conservative restriction of the staged
+single-grant qualification; it does not implement C7 continuation. A paused
+study must be reported as halted pending a separately reviewed continuation
+and explicit authorization, not relaunched on a fresh ledger.
+
 Neither the script nor the Python audit hook is sufficient by itself to
 establish OS isolation. Independent host crash/burst, cross-process ownership,
 negative custody and peer-substitution checks remain separately required.

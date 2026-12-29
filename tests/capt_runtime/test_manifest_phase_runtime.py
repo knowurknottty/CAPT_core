@@ -38,6 +38,9 @@ def provision(store,*,parallel=False,finalizer=False,key=None,suffix="",pool_tok
             for field in ("missionId","taskId","requestId","policyDecisionId","grantId","approvalRequestId","correlationId"):
                 if field in obj:obj[field]+=suffix
     obj=candidate() if manifest_obj is None else json.loads(json.dumps(manifest_obj))
+    # Default multi-grant fixtures are different model runs on one account.
+    # Explicit manifest_obj retains its model for lineage/reset tests.
+    if suffix and manifest_obj is None:obj["model"]+=suffix
     obj.update(phase="P1a",expires_at_epoch=EXPIRES,code_commit=running_commit)
     if parallel:obj["calls"][1].update(wave=1,step=1,chain_index=2,parents=[])
     if finalizer:obj["calls"][1].update(chain_index=0,step=1,call_role="finalizer",
@@ -554,7 +557,8 @@ def test_durable_artifact_shape_is_rederived_not_a_settlement(valid,tmp_path):
         assert full_replay(store).aggregates[sid]==recovered
 
 
-def test_storage_rejects_forged_phase_projection_atomically():
+@pytest.mark.parametrize("lineage_policy",[None,1])
+def test_storage_rejects_forged_phase_projection_atomically(lineage_policy):
     from capt_runtime import commands
     from capt_runtime.aggregates.manifest_phase import KIND_STREAM,reduce_event
     from capt_runtime.errors import IntegrityViolation
@@ -563,13 +567,14 @@ def test_storage_rejects_forged_phase_projection_atomically():
         svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts)
         gid=g["grantId"];sid=stream_id(gid);before=store.require_state(sid)
         event=dict(eventType="ManifestPhaseReserved",grantId=gid,attemptId="c1",nowEpoch=clock[0],accountPolicy=2,generationPolicy=2)
+        if lineage_policy is not None:event["lineagePolicy"]=lineage_policy
         stamp=utc_timestamp(clock[0])
         meta=commands.command("forged-phase","forged-phase",commands.fingerprint("manifest_phase_reserve",event),
                               "manhattan-offline-phase",ACTOR[1],ACTOR[0],stamp)
         env=commands.envelope("forged-phase-ev1",sid,event["eventType"],event,meta,stamp)
         nxt=reduce_event(before,event);nxt["liability"]={"tokens":0,"cost_units":0}
         seq=store.head_sequence();ver=store.aggregate_version(sid)
-        with pytest.raises(IntegrityViolation,match="state does not follow event"):
+        with pytest.raises(IntegrityViolation,match="state does not follow event" if lineage_policy else "lineage policy required"):
             store.commit_command([AppendRequest(sid,KIND_STREAM,ver,env,nxt)],
                                  "forged-phase","fingerprint-forged-phase","forged-phase")
         assert store.head_sequence()==seq and store.aggregate_version(sid)==ver
