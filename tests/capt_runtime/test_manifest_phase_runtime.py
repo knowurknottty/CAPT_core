@@ -641,3 +641,23 @@ def test_validator_event_requires_runtime_owned_observation():
             store.commit_command([AppendRequest(sid,KIND_STREAM,store.aggregate_version(sid),env,reduce_event(before,e))],
                                  "forged-host-event","fingerprint-forged-host-event","forged-host-event")
         assert store.head_sequence()==head and store.require_state(sid)==before
+
+
+def test_prepared_path_requires_configured_compiler_and_never_sends_without_receipt():
+    from test_manifest_probe_stream import Peer
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts)
+        gid=g["grantId"];sid=stream_id(gid)
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="prepare-reserve")
+        before=store.require_state(sid);head=store.head_sequence()
+        with pytest.raises(ManifestDenied,match="PROMPT_HOST_NOT_CONFIGURED"):
+            rt.prepare_prompt(gid,"c1",actor=ACTOR,command_id="no-compiler",
+                              task_text="synthetic",covered=("S1","S3","S6","S8"))
+        peer=Peer([])
+        try:
+            with pytest.raises(ManifestDenied,match="NOT_PREPARED"):
+                rt.execute_prepared_offline_fixture(gid,"c1",transport=peer.transport,
+                                                    actor=ACTOR,command_id="not-prepared")
+        finally:peer.close()
+        assert not peer.received
+        assert store.head_sequence()==head and store.require_state(sid)==before

@@ -98,7 +98,7 @@ class PinnedValidationHost:
     # not a proof that CAPT has inspected that program.
     checker_service_digest: str
 
-    def observe(self,manifest,visible):
+    def source_bundle(self,manifest):
         _require(manifest.phase=="P1a" and os.geteuid()!=0,"MEA_VALIDATOR_HOST_PHASE")
         root=self.root
         _require(type(root) is type(Path()) and root.is_absolute(),"MEA_VALIDATOR_PATH")
@@ -123,7 +123,11 @@ class PinnedValidationHost:
                              tokenizer_module=module,files=files)
         except OSError as exc:
             raise ManifestDenied("MEA_VALIDATOR_SOURCE_UNAVAILABLE") from exc
-        return run_verified_worker({"root":str(root),"model":self.model_key,"visible":visible,
+        return val,settings,module
+
+    def observe(self,manifest,visible):
+        val,settings,module=self.source_bundle(manifest)
+        return run_verified_worker({"root":str(self.root),"model":self.model_key,"visible":visible,
             "validator":val["manhattan_validator.py"].decode("utf-8"),
             "settle":val["p1a_settle.py"].decode("utf-8"),"tokens":module.decode("utf-8")})
 

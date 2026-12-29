@@ -12,6 +12,7 @@ from ..contracts import canonical_json
 from .. import manifest_phase_wire as wire
 from ..manifest_phase_settlement import canonical_artifact, artifact_receipt, ARTIFACT_TOKEN_CEILING, check_receipt, ArtifactReceipt
 from ..manifest_phase_sources import verify_task
+from ..manifest_phase_inputs import derive_prepared
 from ..manifest_validation_host import CHECK_STOP, CHECK_FAULTS
 from ..manifest_execution_admission import Attempt, evaluate_admission, OPEN, REISSUABLE, REISSUE_WINDOW_SECONDS
 
@@ -19,6 +20,7 @@ KIND_STREAM="manhattan_offline_phase"
 EVENTS={
     "ManifestPhaseAttached":"manifest_phase_attach",
     "ManifestPhaseReserved":"manifest_phase_reserve",
+    "ManifestPhasePromptPrepared":"manifest_phase_observe",
     "ManifestPhaseStarted":"manifest_phase_start",
     "ManifestPhaseReservationReleased":"manifest_phase_release_unstarted",
     "ManifestPhaseWireChunk":"manifest_phase_observe",
@@ -173,6 +175,13 @@ def reduce_event(current,event):
         _require(m.calls[m.attempts[i]].row_id not in s.get("stoppedRows",{}),"MEA_PHASE_ROW_STOPPED")
         proof=digest(("offline-unstarted-release-v1:"+s["grantId"]+":"+i+":"+str(now)).encode())
         records[i]=Attempt("never_dispatched_proven",records[i].reserved_at_epoch,now,proof,0,0)
+    elif typ=="ManifestPhasePromptPrepared":
+        i=event["attemptId"]
+        _require(not s["paused"] and now<m.expires_at_epoch,"MEA_PHASE_INACTIVE")
+        _require(i in records and records[i].state=="reserved" and i not in s.get("preparedRequests",{}),
+                 "MEA_INPUT_PREPARE_STATE")
+        require_dispatch_row(s,m,records,i,now)
+        s.setdefault("preparedRequests",{})[i]=derive_prepared(m,s,event)
     elif typ=="ManifestPhaseStarted":
         _require(not s["paused"] and now<m.expires_at_epoch,"MEA_PHASE_INACTIVE")
         i=event["attemptId"]
@@ -185,7 +194,16 @@ def reduce_event(current,event):
             _require(record.state!="indeterminate","MEA_PHASE_ROW_INDETERMINATE")
             if x.wave==c.wave and x.call_sequence<c.call_sequence:
                 _require(record.state!="reserved","MEA_PHASE_START_ORDER")
+        prepared=s.get("preparedRequests",{}).get(i)
+        _require(("preparedRequestDigest" in event)==(prepared is not None)
+                 and not ("fixtureRequestDigest" in event and prepared is not None),
+                 "MEA_INPUT_START_BINDING")
         records[i]=Attempt("started",records[i].reserved_at_epoch)
+        if prepared is not None:
+            _require(event["preparedRequestDigest"]==prepared["requestDigest"]==digest(decode(prepared["requestBase64"])),
+                     "MEA_INPUT_START_BINDING")
+            s.setdefault("wires",{})[i]=wire.initial(c)
+            s.setdefault("fixtureRequests",{})[i]=event["preparedRequestDigest"]
         if "fixtureRequestDigest" in event:
             _require(event["fixtureRequestDigest"]==digest(fixture_body(s,i)),"MEA_PHASE_FIXTURE_BINDING")
             s.setdefault("wires",{})[i]=wire.initial(c)

@@ -608,7 +608,22 @@ class EventStore(object):
                     and append.stream_id == envelope["streamId"]
                     == phase_stream(envelope["payload"]["grantId"])):
                 raise IntegrityViolation("manifest phase event/stream mismatch")
-            if envelope["eventType"] in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled"}:
+            payload=envelope["payload"]
+            observations=getattr(self,"_manifest_validation_observations",{})
+            owners=getattr(self,"_manifest_phase_owners",{})
+            typ=envelope["eventType"]
+            if typ in {"ManifestPhaseClosed","ManifestPhaseRecovered"} and (
+                    any(k[0]==payload["grantId"] for k in observations) or
+                    any(k[0]==payload["grantId"] for k in owners)):
+                raise IntegrityViolation("manifest phase has an active host owner")
+            if typ in {"ManifestPhaseStarted","ManifestPhaseReservationReleased"} and (
+                    payload["grantId"],payload["attemptId"]) in observations:
+                raise IntegrityViolation("manifest phase has an active prompt owner")
+            if typ=="ManifestPhaseStarted" and "preparedRequestDigest" in payload:
+                from .offline_probe_pipe import OfflinePipe
+                if type(owners.get((payload["grantId"],payload["attemptId"]))) is not OfflinePipe:
+                    raise IntegrityViolation("prepared request requires transport owner")
+            if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled","ManifestPhasePromptPrepared"}:
                 payload=envelope["payload"]
                 key=(payload["grantId"],payload["attemptId"])
                 observation={k:v for k,v in payload.items() if k!="nowEpoch"}

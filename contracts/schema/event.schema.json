@@ -91,6 +91,7 @@
         "ManifestPhaseWireClosed",
         "ManifestPhaseArtifactShapeObserved",
         "ManifestPhaseValidationObserved",
+        "ManifestPhasePromptPrepared",
         "ManifestPhaseArtifactSettled",
         "ManifestPhaseRowStopped",
         "ManifestPhaseOmitted",
@@ -148,6 +149,31 @@
             "covered": {"type": ["array", "null"], "items": {"type": "string", "pattern": "^S[1-8]$"}, "minItems": 4, "maxItems": 4},
             "report": {"type": ["string", "null"], "maxLength": 4096},
             "fault": {"type": ["string", "null"], "maxLength": 64}
+          }
+        },
+        {
+          "title": "ManifestPhasePromptPreparedPayload",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["eventType", "grantId", "nowEpoch", "attemptId", "taskText", "covered", "modelKey", "inputsDigest", "promptsDigest", "templatesBase64", "rolesBase64", "settingsBase64", "promptDigest", "requestDigest", "promptTokens", "used", "absent"],
+          "properties": {
+            "eventType": {"type": "string", "const": "ManifestPhasePromptPrepared"},
+            "grantId": {"type": "string", "minLength": 1, "maxLength": 255},
+            "nowEpoch": {"type": "integer", "minimum": 1, "maximum": 253402300799},
+            "attemptId": {"type": "string", "minLength": 1, "maxLength": 255},
+            "taskText": {"type": "string", "minLength": 1, "maxLength": 50000},
+            "covered": {"type": "array", "items": {"type": "string", "pattern": "^S[1-8]$"}, "minItems": 4, "maxItems": 4},
+            "modelKey": {"enum": ["DSV41F", "GLM53F", "QW35B"]},
+            "inputsDigest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "promptsDigest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "templatesBase64": {"type": "string", "maxLength": 200000},
+            "rolesBase64": {"type": "string", "maxLength": 200000},
+            "settingsBase64": {"type": "string", "maxLength": 200000},
+            "promptDigest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "requestDigest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "promptTokens": {"type": "integer", "minimum": 1},
+            "used": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 255}, "maxItems": 8},
+            "absent": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 8}, "maxItems": 8}
           }
         },
         {
@@ -506,7 +532,8 @@
               "minLength": 1,
               "maxLength": 255
             },
-            "fixtureRequestDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+            "fixtureRequestDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+            "preparedRequestDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
           }
         },
         {

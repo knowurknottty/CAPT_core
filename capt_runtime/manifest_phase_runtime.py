@@ -14,8 +14,9 @@ from .offline_probe_pipe import OfflinePipe,PipeDeadline
 from .manifest_validation_host import PinnedValidationHost, PinnedCheckerHost
 from .manifest_phase_sources import verify_task
 from .manifest_phase_settlement import canonical_artifact
+from .manifest_prompt_host import prepare_prompt as compile_prompt
 
-ACTIVE={"ManifestPhaseAttached","ManifestPhaseReserved","ManifestPhaseStarted","ManifestPhaseReservationReleased"}
+ACTIVE={"ManifestPhaseAttached","ManifestPhaseReserved","ManifestPhaseStarted","ManifestPhaseReservationReleased","ManifestPhasePromptPrepared"}
 
 def encode(raw):
     _require(type(raw) is bytes,"MEA_PHASE_BYTES")
@@ -84,16 +85,19 @@ class ManifestPhaseRuntime:
                 _require(not self._storage_fenced,"MEA_PHASE_STORAGE_FENCED")
                 if typ in ACTIVE:
                     _require(e["grantId"] in self._attached,"MEA_PHASE_RECOVERY_REQUIRED")
+            if typ=="ManifestPhaseStarted":
+                _require((e["grantId"],e["attemptId"]) not in self._validation_observations,"MEA_PHASE_WORKER_ACTIVE")
             if typ in {"ManifestPhaseWireChunk","ManifestPhaseWireClosed"} or (
-                    typ=="ManifestPhaseStarted" and "fixtureRequestDigest" in e):
+                    typ=="ManifestPhaseStarted" and ("fixtureRequestDigest" in e or "preparedRequestDigest" in e)):
                 owner=self._owners.get((e["grantId"],e["attemptId"]))
                 _require(type(owner) is OfflinePipe and (typ!="ManifestPhaseWireChunk" or owner.started),
                          "MEA_PHASE_WIRE_OWNER")
-            if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled"}:
+            if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled","ManifestPhasePromptPrepared"}:
                 _require(self._validation_observations.get((e["grantId"],e["attemptId"]))==event,
                          "MEA_VALIDATION_OWNER")
             if typ=="ManifestPhaseReservationReleased":
-                _require((e["grantId"],e["attemptId"]) not in self._owners,"MEA_PHASE_WORKER_ACTIVE")
+                _require((e["grantId"],e["attemptId"]) not in self._owners
+                         and (e["grantId"],e["attemptId"]) not in self._validation_observations,"MEA_PHASE_WORKER_ACTIVE")
             if typ in {"ManifestPhaseRecovered","ManifestPhaseClosed"}:
                 _require(not any(k[0]==e["grantId"] for k in self._owners)
                          and not any(k[0]==e["grantId"] for k in self._validation_observations),
@@ -138,7 +142,48 @@ class ManifestPhaseRuntime:
     def recover(self,grant_id,*,actor,command_id):
         return self._apply(dict(eventType="ManifestPhaseRecovered",grantId=grant_id,recoveryPolicy=3),actor,command_id)
 
+    def prepare_prompt(self,grant_id,attempt_id,*,task_text,covered,actor,command_id):
+        """Prepare exact provider-shaped bytes, but do not send them."""
+        require_authority("manifest_phase_observe",actor[0])
+        _require(type(self.validation_host) is PinnedValidationHost,"MEA_PROMPT_HOST_NOT_CONFIGURED")
+        key=(grant_id,attempt_id)
+        with self.store.authority_section():
+            s=self.store.require_state(stream_id(grant_id));m=project(s)
+            _require(actor[1]==s["actorId"] and not self._storage_fenced
+                     and s["runningCommit"]==self.commit and s["operatorKeyDigest"]==self.verifier.key_digest,
+                     "MEA_VALIDATION_SUBJECT")
+            _require(grant_id in self._attached and not s["paused"] and "closed" not in s,
+                     "MEA_PHASE_INACTIVE")
+            _require(key not in self._owners and key not in self._validation_observations,"MEA_VALIDATION_OWNER")
+            _require(attempt_id in attempts(s) and attempts(s)[attempt_id].state=="reserved"
+                     and attempt_id not in s.get("preparedRequests",{}),"MEA_INPUT_PREPARE_STATE")
+            now=self.clock()
+            guard(s,self.store.load_state,self.verifier,self.commit,now)
+            require_dispatch_row(s,m,attempts(s),attempt_id,now)
+            self._validation_observations[key]=None
+        try:
+            observation=compile_prompt(self.validation_host,m,s,attempt_id,task_text,covered)
+            event=dict(eventType="ManifestPhasePromptPrepared",grantId=grant_id,attemptId=attempt_id,**observation)
+            with self.store.authority_section():
+                self._validation_observations[key]=event
+                return self._apply(event,actor,command_id)
+        finally:
+            with self.store.authority_section():self._validation_observations.pop(key,None)
+
+    def execute_prepared_offline_fixture(self,grant_id,attempt_id,*,transport,actor,command_id,local_timeout=5):
+        """Send ledger-prepared request bytes only over the existing local fixture pipe.
+
+        No HTTPS transport, provider credential or actual study execution is
+        authorized here. Use only explicitly authorized synthetic tasks.
+        """
+        return self._execute_fixture(grant_id,attempt_id,transport=transport,actor=actor,
+                                     command_id=command_id,local_timeout=local_timeout,prepared=True)
+
     def execute_offline_fixture(self,grant_id,attempt_id,*,transport,actor,command_id,local_timeout=5):
+        return self._execute_fixture(grant_id,attempt_id,transport=transport,actor=actor,
+                                     command_id=command_id,local_timeout=local_timeout,prepared=False)
+
+    def _execute_fixture(self,grant_id,attempt_id,*,transport,actor,command_id,local_timeout,prepared):
         """One deterministic local pipe witness, never a study/model prompt.
 
         No arbitrary request body, callback, network or credential is accepted.
@@ -157,11 +202,18 @@ class ManifestPhaseRuntime:
                 c=m.calls[m.attempts[attempt_id]]
                 _require(type(local_timeout) in {float,int} and 0<local_timeout<=min(5,c.execution_seconds),
                          "MEA_PHASE_FIXTURE_TIMEOUT")
-                _require(key not in self._owners,"MEA_PHASE_WIRE_OWNER")
+                _require(key not in self._owners and key not in self._validation_observations,"MEA_PHASE_WIRE_OWNER")
                 self._owners[key]=transport; owned=True
-                body=fixture_body(s,attempt_id)
+                if prepared:
+                    receipt=s.get("preparedRequests",{}).get(attempt_id)
+                    _require(receipt is not None,"MEA_INPUT_NOT_PREPARED")
+                    body=decode(receipt["requestBase64"])
+                    _require(digest(body)==receipt["requestDigest"],"MEA_INPUT_START_BINDING")
+                    binding={"preparedRequestDigest":receipt["requestDigest"]}
+                else:
+                    body=fixture_body(s,attempt_id);binding={"fixtureRequestDigest":digest(body)}
                 self._apply(dict(eventType="ManifestPhaseStarted",grantId=grant_id,attemptId=attempt_id,
-                                 fixtureRequestDigest=digest(body)),actor,command_id+"-start")
+                                 **binding),actor,command_id+"-start")
                 started=True
             deadline=time.monotonic()+local_timeout
             fault=None
@@ -174,6 +226,7 @@ class ManifestPhaseRuntime:
                     now=self.clock()
                     guard(s,self.store.load_state,self.verifier,self.commit,now)
                     require_dispatch_row(s,project(s),attempts(s),attempt_id,now)
+                    _require(s["fixtureRequests"][attempt_id]==digest(body),"MEA_INPUT_SEND_BINDING")
                     transport.send(body,deadline)
             except ManifestDenied:
                 fault="dispatch_fenced"
