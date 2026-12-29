@@ -75,6 +75,7 @@ def account_guard(s,event,states,load):
                 amount.tokens>pm.token_ceiling or amount.cost_units>pm.cost_ceiling_units
                 or any(v.get("stop_phase") for v in prior.get("wireCandidates",{}).values())
                 or any(w.get("recordConflict") for w in prior.get("recordWaits",{}).values())
+                or any(w.get("terminalContext",{}).get("recordConflict") for w in prior.get("lateRecordLookups",{}).values())
                 or any((a.reported_cost_units or 0)>pm.calls[pm.attempts[i]].max_cost_units
                        for i,a in attempts(prior).items()))
         exposures.append(PhaseExposure(prior["grantId"],prior["accountId"],pm.credential_identity,
@@ -407,13 +408,13 @@ class ManifestPhaseRuntime:
             return self._apply(dict(eventType="ManifestPhaseRecordWaitExpired",grantId=grant_id,
                 attemptId=attempt_id),actor,command_id)
 
-    def lookup_record_offline_fixture(self,grant_id,attempt_id,*,transport,actor,command_id,local_timeout=5,late=False):
+    def lookup_record_offline_fixture(self,grant_id,attempt_id,*,transport,actor,command_id,local_timeout=5,late=False,terminal=False):
         """Synthetic generation-record witness: local TLS GET or anonymous pipe.
         Local TLS validates a fixture certificate and exact GET framing. No
         external endpoint, credentials, caller verdict or real provider proof.
         """
         require_authority("manifest_phase_observe",actor[0])
-        _require(type(late) is bool,"MEA_LATE_RECORD_MODE")
+        _require(type(late) is bool and type(terminal) is bool and (not terminal or late),"MEA_LATE_RECORD_MODE")
         _require(type(transport) in {OfflinePipe,OfflineGenerationLookup} and not transport.started and not transport.closed,
                  "MEA_PHASE_PIPE_ONLY")
         _require(type(local_timeout) in {int,float} and 0<local_timeout<=5,"MEA_PHASE_FIXTURE_TIMEOUT")
@@ -426,9 +427,9 @@ class ManifestPhaseRuntime:
                 _require(actor[1]==s["actorId"] and not self._storage_fenced,"MEA_VALIDATION_SUBJECT")
                 _require(key not in self._owners and key not in self._validation_observations,
                          "MEA_RECORD_LOOKUP_ACTIVE")
-                body=record_request(s,attempt_id,transport_kind=kind.get("transportKind"))
+                body=record_request(s,attempt_id,transport_kind=kind.get("transportKind"),terminal=terminal)
                 event=dict(eventType="ManifestPhaseLateRecordLookupStarted" if late else "ManifestPhaseRecordLookupStarted",grantId=grant_id,
-                    attemptId=attempt_id,requestDigest=digest(body),**kind)
+                    attemptId=attempt_id,requestDigest=digest(body),**kind,**({"terminalPolicy":2} if terminal else {}))
                 self._validation_observations[key]=event; owned=True
                 self._apply(event,actor,command_id+"-start"); started=True
                 latest=self.store.require_state(stream_id(grant_id))
@@ -440,7 +441,7 @@ class ManifestPhaseRuntime:
                 try:
                     transport.qualify_tls(deadline=deadline)
                     peer_digest=transport._tls_proof["tlsPeerDigest"]
-                    wait=latest["recordWaits"][attempt_id]
+                    wait=(latest["lateRecordLookups"][attempt_id]["terminalContext"] if terminal else latest["recordWaits"][attempt_id])
                     _require("originPeerDigest" not in wait or wait["originPeerDigest"]==peer_digest,
                              "MEA_RECORD_TLS_PEER_MISMATCH")
                     generation=wait["generationId"]

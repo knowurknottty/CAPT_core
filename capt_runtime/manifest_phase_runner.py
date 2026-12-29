@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from .aggregates.manifest_phase import (
     attempts, chain, closure, finalizer_not_required, liability, project,
-    require_dispatch_row, require_no_validation_fault, row_stop_reason, stream_id,
+    require_dispatch_row, require_no_validation_fault, row_stop_reason, stream_id, terminal_cost_context,
 )
 from .manifest_execution_admission import OPEN, REISSUABLE, evaluate_admission
 from .manifest_execution_contract import ManifestDenied, _integer, _require
@@ -20,8 +20,8 @@ from .manifest_phase_sources import verify_task
 from .offline_probe_pipe import OfflinePipe
 from .offline_probe_http import OfflineGenerationLookup,OfflineHTTPRequest
 
-GOVERNANCE_STEPS=frozenset({"stop_row","omit_finalizer","close","recover","pause"})
-TRANSPORT_STEPS=frozenset({"dispatch","lookup_record"})
+GOVERNANCE_STEPS=frozenset({"stop_row","omit_finalizer","close","recover","pause","abandon_cost"})
+TRANSPORT_STEPS=frozenset({"dispatch","lookup_record","reconcile_cost","reconcile_expired"})
 
 
 @dataclass(frozen=True,slots=True)
@@ -80,6 +80,15 @@ def choose(s,version,now,*,wire_only=False,owner_active=False,dispatch_ready=Tru
     for row in rows:
         if row.row_id not in s.get("stoppedRows",{}) and row_stop_reason(m,records,row.row_id,now):
             return step("stop_row",row.row_id)
+    for i in aid_order:
+        prior=s.get("lateRecordLookups",{}).get(i)
+        if prior is not None:
+            if prior["status"]=="started":return step("abandon_cost",i)
+            continue
+        if terminal_cost_context(s,i) is not None:return step("reconcile_cost",i)
+        w=s.get("recordWaits",{}).get(i,{})
+        if w.get("ending")=="indeterminate" and "originPeerDigest" in w and now>=w["cutoffEpoch"]:
+            return step("reconcile_expired",i)
     if s["paused"] or not dispatch_ready:
         if any(a.state=="reserved" for a in records.values()):
             return step("recover",reason="paused_reservations")
@@ -148,7 +157,8 @@ class ManifestPhaseRunner:
         role="governance_kernel" if action in GOVERNANCE_STEPS else "execution_plane"
         _require(type(actor) is tuple and len(actor)==2 and actor[0]==role,"MEA_RUNNER_ACTOR")
         _require((type(transport) in {OfflinePipe,OfflineGenerationLookup}) if action=="lookup_record" else
-                 ((type(transport) in {OfflinePipe,OfflineHTTPRequest}) if action=="dispatch" else transport is None),
+                 ((type(transport) in {OfflinePipe,OfflineHTTPRequest}) if action=="dispatch" else
+                  (type(transport) is OfflineGenerationLookup if action in {"reconcile_cost","reconcile_expired"} else transport is None)),
                  "MEA_RUNNER_TRANSPORT")
         s=rt.store.require_state(self.sid);m=project(s)
         need_task=action=="prepare" or (action=="settle" and m.calls[m.attempts[i]].call_role=="work")
@@ -161,6 +171,9 @@ class ManifestPhaseRunner:
             fn=rt.execute_offline_fixture if self.wire_only else rt.execute_prepared_offline_fixture
             return fn(g,i,transport=transport,**kw)
         if action=="lookup_record":return rt.lookup_record_offline_fixture(g,i,transport=transport,**kw)
+        if action in {"reconcile_cost","reconcile_expired"}:
+            return rt.lookup_record_offline_fixture(g,i,transport=transport,late=True,terminal=action=="reconcile_cost",**kw)
+        if action=="abandon_cost":return rt.abandon_late_record(g,i,**kw)
         if action=="expire_record":return rt.expire_record_wait(g,i,**kw)
         if action=="shape":return rt.inspect_artifact_shape(g,i,**kw)
         if action=="validate":return rt.validate_artifact(g,i,**kw)

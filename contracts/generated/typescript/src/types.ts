@@ -4,7 +4,7 @@
 // regenerate:     python3 contracts/tools/generate.py
 // drift check:    python3 contracts/tools/check_drift.py
 // schema version: 1.0.0
-// source digest:  sha256:f5f08df9e98ac389b9b3c274f325aaf46f5f5a72143f6e93d0ec32c7c8e76000
+// source digest:  sha256:72c0fa4aaa2f190a6760a2fcd3c694156ae65b41bdf35b71119d62b3085afe77
 //
 // The JSON Schema source is normative (ADR-0101). Edits made here are
 // erased on the next generation and will fail the CI drift check.
@@ -2095,6 +2095,7 @@ export interface ManifestPhaseLateRecordLookupStartedPayload {
   readonly grantId: string;
   readonly nowEpoch: number;
   readonly requestDigest: string;
+  readonly terminalPolicy?: number;
   readonly transportKind?: "local_tls";
 }
 

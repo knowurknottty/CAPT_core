@@ -11,7 +11,7 @@ import json
 from ..manifest_execution_contract import ManifestDenied, _require, _integer, _string, digest, load_manifest, Liability
 from ..contracts import canonical_json
 from .. import manifest_phase_wire as wire
-from ..provider_http_evidence import GENERATION_ID, WAIT_SECONDS, RECORD_BODY_LIMIT, parse_record
+from ..provider_http_evidence import GENERATION_ID, WAIT_SECONDS, RECORD_BODY_LIMIT, parse_record, successful_record
 from ..manifest_native_record_wait import CADENCE_SECONDS
 from ..offline_probe_http import lookup_frame, request_header
 from ..provider_http_evidence import capture_head, ERROR_BODY_LIMIT, HTTPHead, observe_error
@@ -88,7 +88,7 @@ def liability(m, records, wires=None):
             # This is an exact local-peer record, never a provider credential
             # or authority to release a live account's liability.
             u=observed["fixtureCostSettlement"]["costUnits"]
-            _require(a.state in {"failed","indeterminate"} and a.reported_cost_units==u,"MEA_FIXTURE_COST_SETTLEMENT")
+            _require(a.state in {"failed","indeterminate","succeeded"} and a.reported_cost_units==u,"MEA_FIXTURE_COST_SETTLEMENT")
         tokens+=max(t,observed.get("observedTokens") or 0)
         cost+=max(u,observed.get("observedCostUnits") or 0)
     return Liability(tokens,cost)
@@ -194,8 +194,35 @@ def resolve_record(s,records,i,now,ending,proof,*,cost=None,tokens=None):
     records[i]=Attempt(ending,a.reserved_at_epoch,now,proof,tokens,cost)
 
 
-def record_request(s,i,*,transport_kind=None):
-    w=s["recordWaits"][i]
+def terminal_cost_context(s,i):
+    """An exact terminal local TLS origin, never a new inference/reissue.
+
+    No inference deadline or scientific state can be changed by this lookup.
+    Existing error waits use their original bounded protocol instead.
+    """
+    a=s["attempts"].get(i,{})
+    if a.get("state") not in {"succeeded","failed","indeterminate"}:return None
+    if i in s.get("recordWaits",{}):return None
+    if i in s.get("wires",{}) and "fixtureCostSettlement" in s["wires"][i]:return None
+    h=s.get("httpHeads",{}).get(i);candidate=s.get("wireCandidates",{}).get(i)
+    if not h or not candidate or candidate["stop_phase"]:return None
+    generation=candidate["generation_id"] or h["head"]["generation_id"]
+    if not generation or not GENERATION_ID.fullmatch(generation):return None
+    if h["head"]["generation_id"] not in {None,generation}:return None
+    if (any(j!=i and w.get("generationId")==generation for j,w in s["wires"].items())
+        or any(j!=i and x["head"]["generation_id"]==generation for j,x in s.get("httpHeads",{}).items())):
+        return None
+    return {"generationId":generation,"originPeerDigest":h["requestProof"]["tlsPeerDigest"],
+            "scientificEnding":a["state"],"scientificReceipt":a["evidence_hash"]}
+
+
+def record_request(s,i,*,transport_kind=None,terminal=False):
+    if terminal:
+        w=terminal_cost_context(s,i)
+        _require(w is not None and transport_kind=="local_tls","MEA_TERMINAL_COST_SCOPE")
+    else:
+        w=s.get("recordWaits",{}).get(i)
+        _require(w is not None,"MEA_RECORD_WAIT_STATE")
     if transport_kind=="local_tls":return lookup_frame(w["generationId"])
     _require("originPeerDigest" not in w,"MEA_RECORD_TLS_REQUIRED")
     _require(transport_kind is None,"MEA_RECORD_TRANSPORT_KIND")
@@ -227,6 +254,15 @@ def bound_record(s,i,w,receipt,r):
     conflict=conflict or (r.zero_proven and bool(observed["contentBytes"] or observed["reasoningBytes"]
         or observed["observedTokens"] or observed["observedCostUnits"] or prior.get("outputPositive")))
     conflict=conflict or (r.cost_units is not None and (observed["observedCostUnits"] or 0)>r.cost_units)
+    if "scientificEnding" in w:
+        candidate=s["wireCandidates"][i]
+        # Complete stream usage is an independent exact observation; partial
+        # usage is only a floor. Never silently replace a contradictory cost.
+        if candidate["tokens"] is not None and candidate["cost_units"] is not None and r.cost_units is not None:
+            conflict=conflict or candidate["cost_units"]!=r.cost_units
+        usage=observed.get("usage") or {}
+        if r.normalized_completion is not None and candidate["tokens"] is not None and usage.get("completion") is not None:
+            conflict=conflict or r.normalized_completion!=usage["completion"]
     for k in fields:
         v=getattr(r,k)
         if v is not None:prior[k]=max(prior.get(k,v),v)
@@ -442,14 +478,21 @@ def reduce_event(current,event):
                     resolve_record(s,records,i,now,"refused_zero_proven",r.evidence_digest,cost=0,tokens=0)
     elif late:
         i=event["attemptId"];w=s.get("recordWaits",{}).get(i)
-        a=records.get(i)
-        _require(w is not None and w["ending"]=="indeterminate" and a is not None and
-                 a.state=="indeterminate" and now>=w["cutoffEpoch"],"MEA_LATE_RECORD_STATE")
-        history=s.setdefault("lateRecordLookups",{})
+        a=records.get(i);history=s.setdefault("lateRecordLookups",{})
+        terminal=(event.get("terminalPolicy")==2 if typ=="ManifestPhaseLateRecordLookupStarted"
+                  else "terminalContext" in history.get(i,{}))
+        if terminal:
+            w=terminal_cost_context(s,i) if typ=="ManifestPhaseLateRecordLookupStarted" else history[i]["terminalContext"]
+            _require(w is not None and a is not None and a.state==w["scientificEnding"]
+                     and a.evidence_hash==w["scientificReceipt"],"MEA_TERMINAL_COST_SCOPE")
+        else:
+            _require(w is not None and w["ending"]=="indeterminate" and a is not None and
+                     a.state=="indeterminate" and now>=w["cutoffEpoch"],"MEA_LATE_RECORD_STATE")
         if typ=="ManifestPhaseLateRecordLookupStarted":
-            _require(i not in history and event["requestDigest"]==digest(record_request(s,i,transport_kind=event.get("transportKind"))),
+            _require(i not in history and event["requestDigest"]==digest(record_request(s,i,transport_kind=event.get("transportKind"),terminal=terminal)),
                      "MEA_LATE_RECORD_ONCE")
             history[i]={"startEpoch":now,"status":"started"}
+            if terminal:history[i]["terminalContext"]=w
             if event.get("transportKind")=="local_tls":history[i]["transportKind"]="local_tls"
         else:
             prior=history.get(i,{})
@@ -468,7 +511,20 @@ def reduce_event(current,event):
                 if event["complete"] and len(raw)>=3 and raw[:3].isdigit():
                     try:r=parse_record(int(raw[:3]),raw[3:],w["generationId"],policy_v2=True)
                     except ManifestDenied:pass
-                if r is not None:prior.update(status="parsed",record=asdict(r))
+                if r is not None:
+                    prior.update(status="parsed",record=asdict(r))
+                    if terminal:
+                        candidate=s["wireCandidates"][i]
+                        exact_usage=candidate["tokens"] is not None and candidate["cost_units"] is not None
+                        try:
+                            comparison=successful_record(int(raw[:3]),raw[3:],w["generationId"],
+                                stream_usage=(s["wires"][i].get("usage") or {}) if exact_usage else {},
+                                stream_cost=candidate["cost_units"] if exact_usage else None)
+                        except ManifestDenied:
+                            prior["status"]="invalid_record";r=None
+                        else:
+                            prior["comparisons"]=comparison["comparisons"]
+                            if "mismatch" in comparison["comparisons"].values():w["recordConflict"]=True
                 r=bound_record(s,i,w,prior,r)
                 if r is not None:
                     if r.cost_units is not None:

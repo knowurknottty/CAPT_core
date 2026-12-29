@@ -16,7 +16,7 @@ from test_manifest_phase_records import response
 from test_manifest_https_fixture import contexts
 from test_manifest_probe_stream import Peer
 
-def lookup(rt,gid,client,server,record,cmd,*,late=False,no_send=False):
+def lookup(rt,gid,client,server,record,cmd,*,late=False,no_send=False,terminal=False,runner=None,generation="gen-record-fixture"):
     transport,raw=OfflineGenerationLookup.pair_tls(client)
     got=[];errors=[];lines=[]
     def peer():
@@ -38,13 +38,17 @@ def lookup(rt,gid,client,server,record,cmd,*,late=False,no_send=False):
         except BaseException as exc:errors.append(exc)
         finally:raw.close()
     t=threading.Thread(target=peer,daemon=True);t.start()
-    try:rt.lookup_record_offline_fixture(gid,"c1",transport=transport,actor=ACTOR,command_id=cmd,late=late)
+    try:
+        if runner is not None:
+            assert runner.plan().action in {"reconcile_cost","reconcile_expired"}
+            runner.advance(runner.plan(),transport=transport,actor=ACTOR,command_id=cmd)
+        else:rt.lookup_record_offline_fixture(gid,"c1",transport=transport,actor=ACTOR,command_id=cmd,late=late,terminal=terminal)
     finally:t.join(7)
-    assert not t.is_alive() and not errors and got==([] if no_send else [lookup_frame("gen-record-fixture")])
+    assert not t.is_alive() and not errors and got==([] if no_send else [lookup_frame(generation)])
     if no_send:assert lines==[]
 
 
-@pytest.mark.parametrize("case",["success","truncated","error","denied","mismatched_id","record_wait","trailing","framing","interrupted","record_positive","record_late","record_conflict","wrong_peer"])
+@pytest.mark.parametrize("case",["success","truncated","error","denied","mismatched_id","record_wait","trailing","framing","interrupted","record_positive","record_late","record_conflict","wrong_peer","terminal_positive","terminal_mismatch","terminal_prompt_mismatch","terminal_unknown","terminal_after_close","terminal_abandon","terminal_header_only","record_late_runner"])
 def test_https_dispatch(tmp_path,case,monkeypatch):
     client,server,_=contexts(tmp_path)
     with closing(EventStore(":memory:")) as store:
@@ -72,9 +76,13 @@ def test_https_dispatch(tmp_path,case,monkeypatch):
                         assert hs[b"host"]==b"fixture.invalid"
                         seen.append(rd.read(int(hs[b"content-length"])))
                         payload=chunks(m) if case not in {"error","denied"} and not record_case else b'{"error":{"message":"fixture"}}'
+                        if case.startswith("terminal_"):
+                            payload=(chunks(m,finish="length") if case!="terminal_after_close" else chunks(m,finish=None,usage=False,done=False)).replace(b"synthetic-generation",b"gen-terminal-fixture")
+                        if case=="terminal_header_only":payload=b""
                         if case=="trailing":payload+=b"data: unexpected\n\n"
                         status=502 if case=="error" or record_case else 401 if case=="denied" else 200
                         extra=b"X-Generation-Id: gen-mismatch\r\n" if case=="mismatched_id" else b"X-Generation-Id: gen-record-fixture\r\n" if record_case else b""
+                        if case=="terminal_header_only":extra=b"X-Generation-Id: gen-terminal-fixture\r\n"
                         if case=="framing":extra+=b"Transfer-Encoding: chunked\r\n"
                         sock.sendall(f"HTTP/1.1 {status} Test\r\nContent-Length: {len(payload)+(3 if case=='truncated' else 0)}\r\n".encode()+extra+b"\r\n"+payload)
             except BaseException as exc:errors.append(exc)
@@ -110,10 +118,56 @@ def test_https_dispatch(tmp_path,case,monkeypatch):
         assert s["httpClosures"][i]["complete"]==(case not in {"truncated","trailing","framing"})
         if case=="success":assert result["ending"]=="wire_complete"
         else:
-            assert result["ending"]=="indeterminate"
+            assert result["ending"]==("failed" if case.startswith("terminal_") and case not in {"terminal_after_close","terminal_header_only"} else "indeterminate")
             assert s["liability"]=={"tokens":10,"cost_units":100}
         if case in {"denied","mismatched_id"}:assert s["paused"]
         assert full_replay(store).aggregates[sid]==s
+        if case.startswith("terminal_"):
+            before=s["attempts"][i].copy();gid=r.grant_id
+            record=response(id="gen-terminal-fixture",native_tokens_completion=2,native_tokens_reasoning=1,total_cost=0.000000001)
+            if case=="terminal_after_close":
+                rt.pause(gid,actor=GOV,command_id="pause-terminal")
+                rt.close_phase(gid,actor=GOV,command_id="close-terminal")
+                s=store.require_state(sid);closed=s["closed"]
+                lookup(rt,gid,client,server,record,"terminal-after-close",late=True,terminal=True,generation="gen-terminal-fixture")
+                s=store.require_state(sid);assert s["closed"]==closed
+            elif case=="terminal_abandon":
+                t,raw=OfflineGenerationLookup.pair_tls(client)
+                # Inject death at handshake after the durable lookup start.
+                def fail(*args,**kw):raise RuntimeError("terminal lookup interrupted")
+                monkeypatch.setattr(OfflineGenerationLookup,"qualify_tls",fail)
+                try:
+                    with pytest.raises(RuntimeError,match="terminal lookup interrupted"):
+                        r.advance(r.plan(),actor=ACTOR,command_id="interrupted-cost",transport=t)
+                finally:raw.close()
+                s=store.require_state(sid)
+                assert s["lateRecordLookups"][i]["status"]=="started"
+                rt.abandon_late_record(gid,i,actor=GOV,command_id="abandon-terminal")
+                s=store.require_state(sid)
+                assert s["lateRecordLookups"][i]["status"]=="abandoned"
+            else:
+                if case=="terminal_header_only":
+                    assert r.plan().action=="stop_row"
+                    advance(r)
+                if case=="terminal_mismatch":
+                    record=response(id="gen-terminal-fixture",native_tokens_completion=2,native_tokens_reasoning=1,total_cost=0.000000002)
+                if case=="terminal_prompt_mismatch":
+                    record=response(id="gen-terminal-fixture",native_tokens_completion=2,native_tokens_reasoning=1,total_cost=0.000000001,tokens_prompt=3)
+                if case=="terminal_unknown":record=response(id="gen-unrelated",total_cost=0)
+                lookup(rt,gid,client,server,record,"terminal",runner=r,generation="gen-terminal-fixture")
+                s=store.require_state(sid)
+                assert r.plan().action!="reconcile_cost"
+            if case in {"terminal_positive","terminal_after_close","terminal_header_only"}:
+                assert s["liability"]=={"tokens":10,"cost_units":10}
+                assert s["lateRecordLookups"][i]["status"]=="parsed"
+            else:
+                assert s["liability"]=={"tokens":10,"cost_units":100}
+            if case in {"terminal_mismatch","terminal_prompt_mismatch"}:assert s["pauseReason"]=="record_conflict"
+            if case=="terminal_abandon":
+                assert s["lateRecordLookups"][i]["status"]=="abandoned"
+            for k in ("state","settled_at_epoch","evidence_hash","reported_tokens"):
+                assert s["attempts"][i][k]==before[k]
+            assert full_replay(store).aggregates[sid]==s
         if record_case:
             assert r.plan().action=="lookup_record"
             peer=Peer([response()])
@@ -134,6 +188,16 @@ def test_https_dispatch(tmp_path,case,monkeypatch):
                 for k in ("state","settled_at_epoch","evidence_hash","reported_tokens"):
                     assert s["attempts"][i][k]==before["attempts"][i][k]
                 assert s["liability"]=={"tokens":10,"cost_units":10}
+            elif case=="record_late_runner":
+                clock[0]+=600
+                assert r.plan().action=="expire_record"
+                advance(r)
+                assert r.plan().action=="stop_row"
+                advance(r)
+                assert r.plan().action=="reconcile_expired"
+                lookup(rt,r.grant_id,client,server,response(total_cost=0.000000001),"late-runner",runner=r)
+                s=store.require_state(sid)
+                assert s["attempts"][i]["state"]=="indeterminate" and s["liability"]=={"tokens":10,"cost_units":10}
             elif case=="record_positive":
                 lookup(rt,r.grant_id,client,server,response(total_cost=0.000000001),"positive")
                 s=store.require_state(sid)
