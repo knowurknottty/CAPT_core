@@ -10,6 +10,8 @@ import base64
 from ..manifest_execution_contract import ManifestDenied, _require, _integer, _string, digest, load_manifest, Liability
 from ..contracts import canonical_json
 from .. import manifest_phase_wire as wire
+from ..provider_http_evidence import GENERATION_ID, WAIT_SECONDS, RECORD_BODY_LIMIT, parse_record
+from ..manifest_native_record_wait import CADENCE_SECONDS
 from ..manifest_phase_settlement import canonical_artifact, artifact_receipt, ARTIFACT_TOKEN_CEILING, check_receipt, ArtifactReceipt
 from ..manifest_phase_sources import verify_task
 from ..manifest_phase_inputs import derive_prepared
@@ -25,6 +27,9 @@ EVENTS={
     "ManifestPhaseReservationReleased":"manifest_phase_release_unstarted",
     "ManifestPhaseWireChunk":"manifest_phase_observe",
     "ManifestPhaseWireClosed":"manifest_phase_observe",
+    "ManifestPhaseRecordLookupStarted":"manifest_phase_observe",
+    "ManifestPhaseRecordLookupObserved":"manifest_phase_observe",
+    "ManifestPhaseRecordWaitExpired":"manifest_phase_observe",
     "ManifestPhaseArtifactShapeObserved":"manifest_phase_observe",
     "ManifestPhaseValidationObserved":"manifest_phase_observe",
     "ManifestPhaseArtifactSettled":"manifest_phase_observe",
@@ -90,6 +95,9 @@ def row_stop_reason(m,records,row_id,now):
     return None
 
 def require_no_validation_fault(s,m,records,row_id):
+    _require(not any(records[i].state=="started" and w["ending"] is None
+                     and m.calls[m.attempts[i]].row_id==row_id
+                     for i,w in s.get("recordWaits",{}).items()),"MEA_PHASE_ROW_RECORD_PENDING")
     _require(not any(records[i].state=="started" and v["status"]=="tokenizer_fault"
                      and m.calls[m.attempts[i]].row_id==row_id
                      for i,v in s.get("validations",{}).items()),"MEA_PHASE_ROW_VALIDATION_PENDING")
@@ -139,6 +147,39 @@ def closure(m,records,s,now,*,logical_policy=1):
     complete=not s["paused"] and not stopped and all(
         v in {"succeeded","failed","not_required"} for v in logical.values())
     return {"ending":"complete" if complete else "halted","closedEpoch":now,"logicalDispositions":logical}
+
+
+def record_wait(s,i,candidate,now):
+    """Only a durable, ID-correlated provider error opens an offline wait."""
+    if (candidate.ending!="indeterminate" or candidate.reason!="provider_error"
+            or candidate.stop_phase or not candidate.generation_id
+            or not GENERATION_ID.fullmatch(candidate.generation_id)):
+        return False
+    w=s["wires"][i]
+    if any(other!=i and prior.get("generationId")==candidate.generation_id
+           for other,prior in s["wires"].items()):
+        s.update(paused=True,pauseReason=s["pauseReason"] or "duplicate_generation_id")
+        return False
+    if w["refusal"] or w["unboundedUsage"]:return False
+    ended=s.get("errorEpochs",{}).get(i)
+    if ended is None:return False
+    s.setdefault("recordWaits",{})[i]={"generationId":candidate.generation_id,
+        "errorEpoch":ended,"cutoffEpoch":ended+WAIT_SECONDS,"lastStart":None,
+        "inFlight":False,"observations":[],"ending":None}
+    return True
+
+
+def resolve_record(s,records,i,now,ending,proof,*,cost=None,tokens=None):
+    wait=s["recordWaits"][i]
+    wait.update(ending=ending,inFlight=False,settledEpoch=now)
+    a=records[i]
+    records[i]=Attempt(ending,a.reserved_at_epoch,now,proof,tokens,cost)
+
+
+def record_request(s,i):
+    w=s["recordWaits"][i]
+    return canonical_json({"kind":"manhattan-offline-generation-record-v1",
+        "grantId":s["grantId"],"attemptId":i,"generationId":w["generationId"]}).encode()
 
 
 def reduce_event(current,event):
@@ -216,13 +257,15 @@ def reduce_event(current,event):
         if typ=="ManifestPhaseWireChunk":
             wires[i]=wire.ingest(wires[i],decode(event["dataBase64"]),event["sequence"])
             observed=wires[i]
+            if event.get("recordPolicy")==2 and observed["terminal"]=="error":
+                s.setdefault("errorEpochs",{}).setdefault(i,now)
             if (observed["unboundedUsage"] or (observed["observedTokens"] or 0)>c.token_limit
                     or (observed["observedCostUnits"] or 0)>c.max_cost_units):
                 s.update(paused=True,pauseReason=s["pauseReason"] or "wire_overrun")
         else:
             candidate=wire.conclude(wires[i],m,c,fault=event["fault"],ending_policy=event.get("endingPolicy",1))
             s.setdefault("wireCandidates",{})[i]=asdict(candidate)
-            if candidate.ending!="wire_complete":
+            if candidate.ending!="wire_complete" and not (event.get("recordPolicy")==2 and record_wait(s,i,candidate,now)):
                 proof=candidate.evidence_digest or digest(("offline-wire-close:"+s["grantId"]+":"+i+":"+str(now)).encode())
                 accounting=event.get("accountingPolicy",1)
                 _require(type(accounting) is int and accounting in {1,2},"MEA_PHASE_ACCOUNTING_POLICY")
@@ -232,6 +275,45 @@ def reduce_event(current,event):
                                    candidate.tokens if accounting==1 else None,
                                    candidate.cost_units if accounting==1 else None)
             if candidate.stop_phase:s.update(paused=True,pauseReason=s["pauseReason"] or candidate.reason)
+    elif typ in {"ManifestPhaseRecordLookupStarted","ManifestPhaseRecordLookupObserved","ManifestPhaseRecordWaitExpired"}:
+        i=event["attemptId"]; w=s.get("recordWaits",{}).get(i)
+        _require(w is not None and w["ending"] is None and records[i].state=="started","MEA_RECORD_WAIT_STATE")
+        if typ=="ManifestPhaseRecordWaitExpired":
+            _require(now>=w["cutoffEpoch"],"MEA_RECORD_WAIT_EARLY")
+            proof=digest(canonical_json({"kind":"offline-record-timeout-v1","wait":w,"epoch":now}).encode())
+            resolve_record(s,records,i,now,"indeterminate",proof)
+        elif typ=="ManifestPhaseRecordLookupStarted":
+            _require(not w["inFlight"] and now<w["cutoffEpoch"] and
+                (w["lastStart"] is None or now>=w["lastStart"]+CADENCE_SECONDS),"MEA_RECORD_LOOKUP_CADENCE")
+            _require(event["requestDigest"]==digest(record_request(s,i)),"MEA_RECORD_REQUEST_BINDING")
+            w.update(lastStart=now,inFlight=True)
+        else:
+            _require(w["inFlight"] and event["lastStart"]==w["lastStart"],"MEA_RECORD_LOOKUP_OWNER")
+            raw=decode(event["responseBase64"])
+            _require(len(raw)<=RECORD_BODY_LIMIT+3 and type(event["complete"]) is bool,"MEA_RECORD_LOOKUP_BOUND")
+            w["inFlight"]=False
+            receipt={"epoch":now,"digest":digest(raw),"complete":event["complete"],"status":"unknown"}
+            w["observations"].append(receipt)
+            r=None
+            if event["complete"] and len(raw)>=3 and raw[:3].isdigit():
+                try:r=parse_record(int(raw[:3]),raw[3:],w["generationId"],policy_v2=True)
+                except ManifestDenied:pass
+            if r is not None:receipt.update(status="parsed",record=asdict(r))
+            c=m.calls[m.attempts[i]]
+            cost=max(c.max_cost_units,r.cost_units or 0) if r is not None else None
+            if cost is not None and cost>c.max_cost_units:
+                s.update(paused=True,pauseReason=s["pauseReason"] or "record_overrun")
+            if now>=w["cutoffEpoch"]:
+                receipt["status"]="late"
+                resolve_record(s,records,i,now,"indeterminate",receipt["digest"],cost=cost)
+            elif r is not None:
+                if r.output_positive or (r.cost_units or 0)>0:
+                    # Native counts are not charter counts. Retain token hold.
+                    resolve_record(s,records,i,now,"failed",r.evidence_digest,cost=cost)
+                elif r.zero_proven and r.native_prompt==0 and not (s["wires"][i]["observedTokens"] or 0):
+                    # Explicitly synthetic lane: zero prompt is additionally
+                    # required before releasing the charter-token reservation.
+                    resolve_record(s,records,i,now,"refused_zero_proven",r.evidence_digest,cost=0,tokens=0)
     elif typ=="ManifestPhaseArtifactShapeObserved":
         i=event["attemptId"]
         candidate=s.get("wireCandidates",{}).get(i)
@@ -357,23 +439,35 @@ def reduce_event(current,event):
         # No external observation is accepted. Evidence is mechanically
         # derived from the prior durable attempt state, not caller testimony.
         policy=event.get("recoveryPolicy",1)
-        _require(type(policy) is int and policy in {1,2,3,4},"MEA_PHASE_RECOVERY_POLICY")
+        _require(type(policy) is int and policy in {1,2,3,4,5},"MEA_PHASE_RECOVERY_POLICY")
         # Policy 2 preserves a durably closed complete wire for the local
         # validator/checker. It is NOT success and does not release liability.
         # Policy 1 remains available only for historical replay.
-        pending={i for i,a in records.items() if policy in {2,3,4} and a.state=="started"
+        pending={i for i,a in records.items() if policy in {2,3,4,5} and a.state=="started"
                  and s.get("wireCandidates",{}).get(i,{}).get("ending")=="wire_complete"}
         _require(not s["paused"] or any(a.state in OPEN and i not in pending
-                     for i,a in records.items()),"MEA_PHASE_RECOVERED")
-        if policy in {3,4}:
+                     for i,a in records.items()) or (policy==5 and any(w["inFlight"] for w in s.get("recordWaits",{}).values())),"MEA_PHASE_RECOVERED")
+        if policy==5:
+            for i,w in s.get("recordWaits",{}).items():
+                if records[i].state!="started" or w["ending"] is not None:continue
+                if now>=w["cutoffEpoch"]:
+                    resolve_record(s,records,i,now,"indeterminate",digest(canonical_json(w).encode()))
+                else:
+                    if w["inFlight"]:
+                        w["observations"].append({"epoch":now,"status":"abandoned"})
+                        w["inFlight"]=False
+                    pending.add(i)
+        if policy in {3,4,5}:
             # Reconstruct a missing close from already durable wire only. A
             # complete answer remains pending, even if the transport died.
             for i,a in records.items():
                 if a.state!="started" or i not in wires or i in s.get("wireCandidates",{}): continue
                 candidate=wire.conclude(wires[i],m,m.calls[m.attempts[i]],fault="worker_lost")
                 s.setdefault("wireCandidates",{})[i]=asdict(candidate)
-                if candidate.ending=="wire_complete":
-                    pending.add(i)
+                if candidate.ending=="wire_complete" or (policy==5 and record_wait(s,i,candidate,now)):
+                    if i in s.get("recordWaits",{}) and now>=s["recordWaits"][i]["cutoffEpoch"]:
+                        resolve_record(s,records,i,now,"indeterminate",digest(canonical_json(s["recordWaits"][i]).encode()))
+                    else:pending.add(i)
                 else:
                     proof=candidate.evidence_digest or digest(("offline-recovery-wire-v3:"+s["grantId"]+":"+i+":"+str(now)).encode())
                     records[i]=Attempt(candidate.ending,a.reserved_at_epoch,now,proof,

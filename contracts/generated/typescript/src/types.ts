@@ -4,7 +4,7 @@
 // regenerate:     python3 contracts/tools/generate.py
 // drift check:    python3 contracts/tools/check_drift.py
 // schema version: 1.0.0
-// source digest:  sha256:b8d552bc8ae6434963d4c4edc6346a1f62ff6e90ad594c166a9a21960f54df1f
+// source digest:  sha256:5dbea6aad6618bc72de75c8b4f15251947dc8c180b8e8e19f6802e47894e4ee3
 //
 // The JSON Schema source is normative (ADR-0101). Edits made here are
 // erased on the next generation and will fail the CI drift check.
@@ -1769,6 +1769,9 @@ export type EventPayload =
   | ManifestPhaseClosedPayload
   | ManifestPhaseWireChunkPayload
   | ManifestPhaseWireClosedPayload
+  | ManifestPhaseRecordLookupStartedPayload
+  | ManifestPhaseRecordLookupObservedPayload
+  | ManifestPhaseRecordWaitExpiredPayload
   | ManifestPhaseAttachedPayload
   | ManifestPhaseReservedPayload
   | ManifestPhaseStartedPayload
@@ -1849,7 +1852,7 @@ export type EventPayload =
   | MeetingEndedPayload;
 
 /** Closed set of authoritative event types. A driver-supplied name is not a member and is rejected by the store (ADR-0110). */
-export type EventType = "MissionCreated" | "PolicyEvaluated" | "MissionStateChanged" | "CheckpointCreated" | "MissionResumed" | "TaskCreated" | "TaskTransitioned" | "TaskResultSubmitted" | "CapabilityGranted" | "CapabilityLeaseActivated" | "CapabilityUseReserved" | "CapabilityUseFinalized" | "CapabilityReservationReconciled" | "CapabilityGrantRevoked" | "CapabilityLeaseRevoked" | "DriverRunCreated" | "DriverRunStateChanged" | "DriverRunDispatchBoundaryRecorded" | "ClaimCreated" | "EvidenceRecorded" | "ClaimVerified" | "ClaimGuardDecided" | "HumanApprovalRequested" | "HumanApprovalDecided" | "HumanApprovalRevoked" | "HumanApprovalConsumed" | "HumanApprovalConsumedForCapability" | "PromptProposalCreated" | "PromptProposalRevised" | "PromptProposalCancelled" | "ArtifactPromotionPrepared" | "ArtifactPromotionAuthorized" | "ArtifactPromotionAdopted" | "ArtifactPromotionDiscarded" | "CohortCreated" | "CohortSnapshotPersisted" | "CohortSteered" | "CouncilAdmitted" | "CouncilAnalysisRecorded" | "ReplayForkCreated" | "ToolExecutionPrepared" | "ToolExecutionAdmitted" | "ToolExecutionDispatching" | "ToolExecutionEffectObserved" | "ToolExecutionSettling" | "ToolExecutionTerminated" | "BotRegistered" | "CognitiveCandidateProposed" | "CognitiveCandidateDecided" | "SkillCandidateCreated" | "SkillCandidateTransitioned" | "LabBoardItemCreated" | "LabBoardItemTransitioned" | "DelegateAssigned" | "DelegateAssignmentTransitioned" | "CloudflareResourceAdoptionApprovalConsumed" | "CloudflareResourceBindingCreated" | "SandboxLeaseReserved" | "SandboxLeaseTransitioned" | "MeetingLedgerBound" | "MeetingConvened" | "MeetingJoined" | "MeetingContributionRecorded" | "MeetingEnded" | "OfflineProbeAccountOpened" | "OfflineProbeAccountReopened" | "OfflineProbePhaseAttached" | "OfflineProbeReserved" | "OfflineProbeStarted" | "OfflineProbeWireChunk" | "OfflineProbeHTTPObservation" | "OfflineProbeSettled" | "OfflineProbePaused" | "ManifestPhaseAttached" | "ManifestPhaseReserved" | "ManifestPhaseStarted" | "ManifestPhaseRecovered" | "ManifestPhasePaused" | "ManifestPhaseWireChunk" | "ManifestPhaseWireClosed" | "ManifestPhaseArtifactShapeObserved" | "ManifestPhaseValidationObserved" | "ManifestPhasePromptPrepared" | "ManifestPhaseArtifactSettled" | "ManifestPhaseRowStopped" | "ManifestPhaseOmitted" | "ManifestPhaseClosed" | "ManifestPhaseReservationReleased";
+export type EventType = "MissionCreated" | "PolicyEvaluated" | "MissionStateChanged" | "CheckpointCreated" | "MissionResumed" | "TaskCreated" | "TaskTransitioned" | "TaskResultSubmitted" | "CapabilityGranted" | "CapabilityLeaseActivated" | "CapabilityUseReserved" | "CapabilityUseFinalized" | "CapabilityReservationReconciled" | "CapabilityGrantRevoked" | "CapabilityLeaseRevoked" | "DriverRunCreated" | "DriverRunStateChanged" | "DriverRunDispatchBoundaryRecorded" | "ClaimCreated" | "EvidenceRecorded" | "ClaimVerified" | "ClaimGuardDecided" | "HumanApprovalRequested" | "HumanApprovalDecided" | "HumanApprovalRevoked" | "HumanApprovalConsumed" | "HumanApprovalConsumedForCapability" | "PromptProposalCreated" | "PromptProposalRevised" | "PromptProposalCancelled" | "ArtifactPromotionPrepared" | "ArtifactPromotionAuthorized" | "ArtifactPromotionAdopted" | "ArtifactPromotionDiscarded" | "CohortCreated" | "CohortSnapshotPersisted" | "CohortSteered" | "CouncilAdmitted" | "CouncilAnalysisRecorded" | "ReplayForkCreated" | "ToolExecutionPrepared" | "ToolExecutionAdmitted" | "ToolExecutionDispatching" | "ToolExecutionEffectObserved" | "ToolExecutionSettling" | "ToolExecutionTerminated" | "BotRegistered" | "CognitiveCandidateProposed" | "CognitiveCandidateDecided" | "SkillCandidateCreated" | "SkillCandidateTransitioned" | "LabBoardItemCreated" | "LabBoardItemTransitioned" | "DelegateAssigned" | "DelegateAssignmentTransitioned" | "CloudflareResourceAdoptionApprovalConsumed" | "CloudflareResourceBindingCreated" | "SandboxLeaseReserved" | "SandboxLeaseTransitioned" | "MeetingLedgerBound" | "MeetingConvened" | "MeetingJoined" | "MeetingContributionRecorded" | "MeetingEnded" | "OfflineProbeAccountOpened" | "OfflineProbeAccountReopened" | "OfflineProbePhaseAttached" | "OfflineProbeReserved" | "OfflineProbeStarted" | "OfflineProbeWireChunk" | "OfflineProbeHTTPObservation" | "OfflineProbeSettled" | "OfflineProbePaused" | "ManifestPhaseAttached" | "ManifestPhaseReserved" | "ManifestPhaseStarted" | "ManifestPhaseRecovered" | "ManifestPhasePaused" | "ManifestPhaseWireChunk" | "ManifestPhaseWireClosed" | "ManifestPhaseRecordLookupStarted" | "ManifestPhaseRecordLookupObserved" | "ManifestPhaseRecordWaitExpired" | "ManifestPhaseArtifactShapeObserved" | "ManifestPhaseValidationObserved" | "ManifestPhasePromptPrepared" | "ManifestPhaseArtifactSettled" | "ManifestPhaseRowStopped" | "ManifestPhaseOmitted" | "ManifestPhaseClosed" | "ManifestPhaseReservationReleased";
 export const EventTypeValues = [
   "MissionCreated",
   "PolicyEvaluated",
@@ -1931,6 +1934,9 @@ export const EventTypeValues = [
   "ManifestPhasePaused",
   "ManifestPhaseWireChunk",
   "ManifestPhaseWireClosed",
+  "ManifestPhaseRecordLookupStarted",
+  "ManifestPhaseRecordLookupObserved",
+  "ManifestPhaseRecordWaitExpired",
   "ManifestPhaseArtifactShapeObserved",
   "ManifestPhaseValidationObserved",
   "ManifestPhasePromptPrepared",
@@ -2075,6 +2081,34 @@ export interface ManifestPhasePromptPreparedPayload {
   readonly used: readonly string[];
 }
 
+/** ManifestPhaseRecordLookupObservedPayload */
+export interface ManifestPhaseRecordLookupObservedPayload {
+  readonly attemptId: string;
+  readonly complete: boolean;
+  readonly eventType: "ManifestPhaseRecordLookupObserved";
+  readonly grantId: string;
+  readonly lastStart: number;
+  readonly nowEpoch: number;
+  readonly responseBase64: string;
+}
+
+/** ManifestPhaseRecordLookupStartedPayload */
+export interface ManifestPhaseRecordLookupStartedPayload {
+  readonly attemptId: string;
+  readonly eventType: "ManifestPhaseRecordLookupStarted";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+  readonly requestDigest: string;
+}
+
+/** ManifestPhaseRecordWaitExpiredPayload */
+export interface ManifestPhaseRecordWaitExpiredPayload {
+  readonly attemptId: string;
+  readonly eventType: "ManifestPhaseRecordWaitExpired";
+  readonly grantId: string;
+  readonly nowEpoch: number;
+}
+
 /** ManifestPhaseRecoveredPayload */
 export interface ManifestPhaseRecoveredPayload {
   readonly eventType: "ManifestPhaseRecovered";
@@ -2139,6 +2173,7 @@ export interface ManifestPhaseWireChunkPayload {
   readonly grantId: string;
   readonly nowEpoch: number;
   readonly sequence: number;
+  readonly recordPolicy?: number;
 }
 
 /** ManifestPhaseWireClosedPayload */
@@ -2150,6 +2185,7 @@ export interface ManifestPhaseWireClosedPayload {
   readonly nowEpoch: number;
   readonly accountingPolicy?: number;
   readonly endingPolicy?: number;
+  readonly recordPolicy?: number;
 }
 
 /** MeetingArenaSubject */

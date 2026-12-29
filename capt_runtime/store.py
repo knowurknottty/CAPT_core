@@ -619,16 +619,19 @@ class EventStore(object):
             if typ in {"ManifestPhaseStarted","ManifestPhaseReservationReleased"} and (
                     payload["grantId"],payload["attemptId"]) in observations:
                 raise IntegrityViolation("manifest phase has an active prompt owner")
-            if typ=="ManifestPhaseStarted" and "preparedRequestDigest" in payload:
+            if ((typ=="ManifestPhaseStarted" and "preparedRequestDigest" in payload) or
+                    (typ in {"ManifestPhaseWireChunk","ManifestPhaseWireClosed"} and payload.get("recordPolicy")==2)):
                 from .offline_probe_pipe import OfflinePipe
                 if type(owners.get((payload["grantId"],payload["attemptId"]))) is not OfflinePipe:
                     raise IntegrityViolation("prepared request requires transport owner")
-            if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled","ManifestPhasePromptPrepared"}:
+            if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled","ManifestPhasePromptPrepared","ManifestPhaseRecordLookupStarted","ManifestPhaseRecordLookupObserved"}:
                 payload=envelope["payload"]
                 key=(payload["grantId"],payload["attemptId"])
                 observation={k:v for k,v in payload.items() if k!="nowEpoch"}
                 if getattr(self,"_manifest_validation_observations",{}).get(key)!=observation:
                     raise IntegrityViolation("manifest validation observation requires trusted host owner")
+            if typ=="ManifestPhaseRecordWaitExpired" and (payload["grantId"],payload["attemptId"]) in observations:
+                raise IntegrityViolation("manifest record lookup is active")
             current = self.load_state(append.stream_id)
             phase_context(current, envelope, self.load_state)
             if phase_reduce(current, envelope["payload"]) != append.state:

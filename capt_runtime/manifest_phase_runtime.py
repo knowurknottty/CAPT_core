@@ -3,7 +3,7 @@ import base64
 import time
 from . import commands
 from .aggregates import CapabilityAggregate, HumanApprovalAggregate
-from .aggregates.manifest_phase import EVENTS,KIND_STREAM,stream_id,source_bytes,decode,reduce_event,fixture_body,project,attempts,require_dispatch_row
+from .aggregates.manifest_phase import EVENTS,KIND_STREAM,stream_id,source_bytes,decode,reduce_event,fixture_body,project,attempts,require_dispatch_row,record_request
 from .authority import require_authority
 from .manifest_execution_contract import ManifestDenied,_require,digest,_integer
 from .manifest_external_approval import ApprovalVerifier
@@ -15,6 +15,7 @@ from .manifest_validation_host import PinnedValidationHost, PinnedCheckerHost
 from .manifest_phase_sources import verify_task
 from .manifest_phase_settlement import canonical_artifact
 from .manifest_prompt_host import prepare_prompt as compile_prompt
+from .provider_http_evidence import RECORD_BODY_LIMIT
 
 ACTIVE={"ManifestPhaseAttached","ManifestPhaseReserved","ManifestPhaseStarted","ManifestPhaseReservationReleased","ManifestPhasePromptPrepared"}
 
@@ -92,7 +93,7 @@ class ManifestPhaseRuntime:
                 owner=self._owners.get((e["grantId"],e["attemptId"]))
                 _require(type(owner) is OfflinePipe and (typ!="ManifestPhaseWireChunk" or owner.started),
                          "MEA_PHASE_WIRE_OWNER")
-            if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled","ManifestPhasePromptPrepared"}:
+            if typ in {"ManifestPhaseValidationObserved","ManifestPhaseArtifactSettled","ManifestPhasePromptPrepared","ManifestPhaseRecordLookupStarted","ManifestPhaseRecordLookupObserved"}:
                 _require(self._validation_observations.get((e["grantId"],e["attemptId"]))==event,
                          "MEA_VALIDATION_OWNER")
             if typ=="ManifestPhaseReservationReleased":
@@ -140,7 +141,7 @@ class ManifestPhaseRuntime:
         return self._apply(dict(eventType="ManifestPhasePaused",grantId=grant_id),actor,command_id)
 
     def recover(self,grant_id,*,actor,command_id):
-        return self._apply(dict(eventType="ManifestPhaseRecovered",grantId=grant_id,recoveryPolicy=4),actor,command_id)
+        return self._apply(dict(eventType="ManifestPhaseRecovered",grantId=grant_id,recoveryPolicy=5),actor,command_id)
 
     def prepare_prompt(self,grant_id,attempt_id,*,task_text,covered,actor,command_id):
         """Prepare exact provider-shaped bytes, but do not send them."""
@@ -240,11 +241,11 @@ class ManifestPhaseRuntime:
                 if raw:
                     sequence+=1
                     self._apply(dict(eventType="ManifestPhaseWireChunk",grantId=grant_id,attemptId=attempt_id,
-                                     sequence=sequence,dataBase64=encode(raw)),actor,command_id+"-chunk-"+str(sequence))
+                                     sequence=sequence,dataBase64=encode(raw),recordPolicy=2),actor,command_id+"-chunk-"+str(sequence))
                     state=self.store.require_state(stream_id(grant_id))["wires"][attempt_id]
                     if state["terminal"] is not None: break
             self._apply(dict(eventType="ManifestPhaseWireClosed",grantId=grant_id,attemptId=attempt_id,
-                             fault=fault,endingPolicy=2,accountingPolicy=2),actor,command_id+"-close")
+                             fault=fault,endingPolicy=2,accountingPolicy=2,recordPolicy=2),actor,command_id+"-close")
             candidate=self.store.require_state(stream_id(grant_id))["wireCandidates"][attempt_id]
             if candidate["ending"]=="wire_complete":
                 self.inspect_artifact_shape(grant_id,attempt_id,actor=actor,command_id=command_id+"-shape")
@@ -260,6 +261,60 @@ class ManifestPhaseRuntime:
             finally:
                 if owned:
                     with self.store.authority_section():self._owners.pop(key,None)
+
+    def expire_record_wait(self,grant_id,attempt_id,*,actor,command_id):
+        with self.store.authority_section():
+            _require((grant_id,attempt_id) not in self._validation_observations,"MEA_RECORD_LOOKUP_ACTIVE")
+            return self._apply(dict(eventType="ManifestPhaseRecordWaitExpired",grantId=grant_id,
+                attemptId=attempt_id),actor,command_id)
+
+    def lookup_record_offline_fixture(self,grant_id,attempt_id,*,transport,actor,command_id,local_timeout=5):
+        """Synthetic generation-record witness: 3 ASCII status bytes + JSON + EOF.
+        No HTTP, credentials, API endpoint, caller verdict or real provider proof.
+        """
+        require_authority("manifest_phase_observe",actor[0])
+        _require(type(transport) is OfflinePipe and not transport.started and not transport.closed,
+                 "MEA_PHASE_PIPE_ONLY")
+        _require(type(local_timeout) in {int,float} and 0<local_timeout<=5,"MEA_PHASE_FIXTURE_TIMEOUT")
+        key=(grant_id,attempt_id); owned=False; started=False
+        try:
+            with self.store.authority_section():
+                s=self.store.require_state(stream_id(grant_id))
+                _require(actor[1]==s["actorId"] and not self._storage_fenced,"MEA_VALIDATION_SUBJECT")
+                _require(key not in self._owners and key not in self._validation_observations,
+                         "MEA_RECORD_LOOKUP_ACTIVE")
+                body=record_request(s,attempt_id)
+                event=dict(eventType="ManifestPhaseRecordLookupStarted",grantId=grant_id,
+                    attemptId=attempt_id,requestDigest=digest(body))
+                self._validation_observations[key]=event; owned=True
+                self._apply(event,actor,command_id+"-start"); started=True
+                last=self.store.require_state(stream_id(grant_id))["recordWaits"][attempt_id]["lastStart"]
+            deadline=time.monotonic()+local_timeout
+            raw=bytearray(); complete=False
+            try:
+                transport.send(body,deadline)
+                while len(raw)<=RECORD_BODY_LIMIT+3:
+                    block=transport.read(deadline, min(65536, RECORD_BODY_LIMIT+4-len(raw)))
+                    if not block:
+                        complete=True; break
+                    raw.extend(block)
+            except (OSError,PipeDeadline):
+                pass
+            if len(raw)>RECORD_BODY_LIMIT+3:
+                complete=False; del raw[RECORD_BODY_LIMIT+3:]
+            event=dict(eventType="ManifestPhaseRecordLookupObserved",grantId=grant_id,
+                attemptId=attempt_id,lastStart=last,responseBase64=encode(bytes(raw)),complete=complete)
+            with self.store.authority_section():
+                self._validation_observations[key]=event
+                return self._apply(event,actor,command_id+"-observe")
+        except BaseException:
+            if started:self._storage_fenced=True
+            raise
+        finally:
+            try:transport.close()
+            finally:
+                if owned:
+                    with self.store.authority_section(): self._validation_observations.pop(key,None)
 
     def inspect_artifact_shape(self,grant_id,attempt_id,*,actor,command_id):
         """Re-derive deterministic shape from durable wire; no caller verdict."""
