@@ -2,14 +2,15 @@
 
 This incremental offline lifecycle contains no transport, scientific
 settlement or externally authored zero proof. Recovery is deliberately
-conservative: a started attempt is indeterminate, reserved-only is zero.
+conservative: an unresolved start is indeterminate, reserved-only is zero.
 """
 from copy import deepcopy
 from dataclasses import asdict
 import base64
-from ..manifest_execution_contract import _require, _integer, _string, digest, load_manifest, Liability
+from ..manifest_execution_contract import ManifestDenied, _require, _integer, _string, digest, load_manifest, Liability
 from ..contracts import canonical_json
 from .. import manifest_phase_wire as wire
+from ..manifest_phase_settlement import canonical_artifact
 from ..manifest_execution_admission import Attempt, evaluate_admission, OPEN, REISSUABLE, REISSUE_WINDOW_SECONDS
 
 KIND_STREAM="manhattan_offline_phase"
@@ -20,6 +21,7 @@ EVENTS={
     "ManifestPhaseReservationReleased":"manifest_phase_release_unstarted",
     "ManifestPhaseWireChunk":"manifest_phase_observe",
     "ManifestPhaseWireClosed":"manifest_phase_observe",
+    "ManifestPhaseArtifactShapeObserved":"manifest_phase_observe",
     "ManifestPhaseRecovered":"manifest_phase_recover",
     "ManifestPhasePaused":"manifest_phase_pause",
     "ManifestPhaseRowStopped":"manifest_phase_row_stop",
@@ -190,6 +192,26 @@ def reduce_event(current,event):
                 proof=candidate.evidence_digest or digest(("offline-wire-close:"+s["grantId"]+":"+i+":"+str(now)).encode())
                 records[i]=Attempt(candidate.ending,records[i].reserved_at_epoch,now,proof,candidate.tokens,candidate.cost_units)
             if candidate.stop_phase:s.update(paused=True,pauseReason=s["pauseReason"] or candidate.reason)
+    elif typ=="ManifestPhaseArtifactShapeObserved":
+        i=event["attemptId"]
+        candidate=s.get("wireCandidates",{}).get(i)
+        _require(i in records and records[i].state=="started" and candidate is not None
+                 and candidate["ending"]=="wire_complete"
+                 and i not in s.get("artifactShapes",{}),"MEA_PHASE_SHAPE_STATE")
+        visible=candidate["visible"]
+        _require(type(visible) is str and digest(visible.encode())==candidate["visible_digest"],
+                 "MEA_PHASE_SHAPE_VISIBLE")
+        # Only a mechanical shape observation. No tokenizer result or
+        # checker receipt yet: even malformed shape remains pending until
+        # the pinned validator settles it. Never reduce liability.
+        try:
+            artifact=canonical_artifact(visible)
+        except ManifestDenied as exc:
+            shape={"status":"structural_invalid","reason":str(exc),"artifactDigest":None}
+        else:
+            shape={"status":"structural_valid","reason":None,"artifactDigest":digest(artifact.encode())}
+        shape.update(visibleDigest=candidate["visible_digest"],epoch=now)
+        s.setdefault("artifactShapes",{})[i]=shape
     elif typ=="ManifestPhaseRowStopped":
         row=event["rowId"]
         _require(row in m.rows and row not in s.get("stoppedRows",{}),"MEA_PHASE_ROW_STOP_STATE")

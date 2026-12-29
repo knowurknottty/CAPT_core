@@ -178,7 +178,10 @@ class ManifestPhaseRuntime:
                     if state["terminal"] is not None: break
             self._apply(dict(eventType="ManifestPhaseWireClosed",grantId=grant_id,attemptId=attempt_id,
                              fault=fault),actor,command_id+"-close")
-            return self.store.require_state(stream_id(grant_id))["wireCandidates"][attempt_id]
+            candidate=self.store.require_state(stream_id(grant_id))["wireCandidates"][attempt_id]
+            if candidate["ending"]=="wire_complete":
+                self.inspect_artifact_shape(grant_id,attempt_id,actor=actor,command_id=command_id+"-shape")
+            return candidate
         except BaseException:
             if started:self._storage_fenced=True
             raise
@@ -190,6 +193,11 @@ class ManifestPhaseRuntime:
             finally:
                 if owned:
                     with self.store.authority_section():self._owners.pop(key,None)
+
+    def inspect_artifact_shape(self,grant_id,attempt_id,*,actor,command_id):
+        """Re-derive deterministic shape from durable wire; no caller verdict."""
+        return self._apply(dict(eventType="ManifestPhaseArtifactShapeObserved",grantId=grant_id,
+                                attemptId=attempt_id),actor,command_id)
 
     def stop_row(self,grant_id,row_id,*,actor,command_id):
         return self._apply(dict(eventType="ManifestPhaseRowStopped",grantId=grant_id,rowId=row_id),actor,command_id)

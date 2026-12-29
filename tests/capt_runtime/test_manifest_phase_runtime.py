@@ -496,3 +496,72 @@ def test_recovery_preserves_durable_complete_candidate_for_local_validation(tmp_
         with pytest.raises(ManifestDenied):
             rt.reserve(gid,"c1-R1",actor=ACTOR,command_id="cannot-retry-pending")
         assert store.head_sequence()==head
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_durable_artifact_shape_is_rederived_not_a_settlement(valid,tmp_path):
+    from capt_runtime.aggregates.manifest_phase import project, fixture_body
+    from capt_runtime.manifest_phase_settlement import canonical_artifact
+    from test_manifest_phase_wire import chunks
+    from test_manifest_probe_stream import Peer
+    path=str(tmp_path/"shape.sqlite");key=os.urandom(32)
+    visible=json.dumps({"answers":{f"S{i}":i for i in range(1,9)},"notes":"synthetic"}) if valid else "not a JSON reply"
+    with closing(EventStore(path,explicit_state_key=key)) as store:
+        svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts)
+        gid=g["grantId"];sid=stream_id(gid)
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve-shape")
+        before=store.require_state(sid)
+        peer=Peer([chunks(project(before),content=visible)])
+        try:
+            result=rt.execute_offline_fixture(gid,"c1",transport=peer.transport,actor=ACTOR,command_id="shape-wire")
+            assert peer.received==[fixture_body(before,"c1")]
+        finally:peer.close()
+        assert result["ending"]=="wire_complete"
+        s=store.require_state(sid);shape=s["artifactShapes"]["c1"]
+        assert shape["status"]==("structural_valid" if valid else "structural_invalid")
+        assert shape["artifactDigest"]==(digest(canonical_artifact(visible).encode()) if valid else None)
+        assert shape["visibleDigest"]==result["visible_digest"]
+        assert s["attempts"]["c1"]["state"]=="started"
+        assert s["liability"]=={"tokens":10,"cost_units":100}
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied,match="SHAPE_STATE"):
+            rt.inspect_artifact_shape(gid,"c1",actor=ACTOR,command_id="duplicate-shape")
+        with pytest.raises(ManifestDenied,match="WAVE_ORDER"):
+            rt.reserve(gid,"c2",actor=ACTOR,command_id="parent-not-settled")
+        assert store.head_sequence()==head
+        verifier=svc._manifest_phase_verifier
+    with closing(EventStore(path,explicit_state_key=key)) as store:
+        svc=RuntimeService(store,manifest_phase_verifier=verifier,manifest_phase_commit=COMMIT,
+                           manifest_phase_clock=lambda:ISSUED+1)
+        rt=svc.manifest_phase_runtime()
+        rt.recover(gid,actor=GOV,command_id="recover-shape")
+        recovered=store.require_state(sid)
+        assert recovered["artifactShapes"]["c1"]==shape
+        assert recovered["attempts"]["c1"]["state"]=="started"
+        assert recovered["liability"]=={"tokens":10,"cost_units":100}
+        assert full_replay(store).aggregates[sid]==recovered
+
+
+def test_storage_rejects_forged_phase_projection_atomically():
+    from capt_runtime import commands
+    from capt_runtime.aggregates.manifest_phase import KIND_STREAM,reduce_event
+    from capt_runtime.errors import IntegrityViolation
+    from capt_runtime.store import AppendRequest
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts)
+        gid=g["grantId"];sid=stream_id(gid);before=store.require_state(sid)
+        event=dict(eventType="ManifestPhaseReserved",grantId=gid,attemptId="c1",nowEpoch=clock[0])
+        stamp=utc_timestamp(clock[0])
+        meta=commands.command("forged-phase","forged-phase",commands.fingerprint("manifest_phase_reserve",event),
+                              "manhattan-offline-phase",ACTOR[1],ACTOR[0],stamp)
+        env=commands.envelope("forged-phase-ev1",sid,event["eventType"],event,meta,stamp)
+        nxt=reduce_event(before,event);nxt["liability"]={"tokens":0,"cost_units":0}
+        seq=store.head_sequence();ver=store.aggregate_version(sid)
+        with pytest.raises(IntegrityViolation,match="state does not follow event"):
+            store.commit_command([AppendRequest(sid,KIND_STREAM,ver,env,nxt)],
+                                 "forged-phase","fingerprint-forged-phase","forged-phase")
+        assert store.head_sequence()==seq and store.aggregate_version(sid)==ver
+        assert store.require_state(sid)==before
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="legitimate-phase")
+        assert store.require_state(sid)["liability"]=={"tokens":10,"cost_units":100}
+        assert full_replay(store).aggregates[sid]==store.require_state(sid)

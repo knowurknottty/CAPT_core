@@ -593,6 +593,26 @@ class EventStore(object):
             if expected != append.state:
                 raise IntegrityViolation("offline probe state does not follow event")
 
+        # P1a/P1b/P2 share the same pure reducer in replay and insertion.
+        # Never accept a caller-computed projection at the storage boundary.
+        from .manifest_phase_runtime import validate_context as phase_context
+        from .aggregates.manifest_phase import (EVENTS as PHASE_EVENTS,
+            KIND_STREAM as PHASE_KIND, stream_id as phase_stream, reduce_event as phase_reduce)
+        phase_relevant = (append.stream_id.startswith("manifest_phase-")
+                          or envelope["streamId"].startswith("manifest_phase-")
+                          or append.kind == PHASE_KIND or envelope["eventType"] in PHASE_EVENTS
+                          or envelope["payload"]["eventType"] in PHASE_EVENTS)
+        if phase_relevant:
+            if not (append.kind == PHASE_KIND and envelope["eventType"] in PHASE_EVENTS
+                    and envelope["payload"]["eventType"] == envelope["eventType"]
+                    and append.stream_id == envelope["streamId"]
+                    == phase_stream(envelope["payload"]["grantId"])):
+                raise IntegrityViolation("manifest phase event/stream mismatch")
+            current = self.load_state(append.stream_id)
+            phase_context(current, envelope, self.load_state)
+            if phase_reduce(current, envelope["payload"]) != append.state:
+                raise IntegrityViolation("manifest phase state does not follow event")
+
     def commit_command(
         self,
         appends: List[AppendRequest],
