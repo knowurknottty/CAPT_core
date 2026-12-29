@@ -42,7 +42,7 @@ def guard(s,load,verifier,commit,now):
     return (CapabilityAggregate.stream_id(s["grantId"]),HumanApprovalAggregate.stream_id(g["approvalRequestId"]))
 
 ACCOUNT_ACTIVE={"ManifestPhaseAttached","ManifestPhaseReserved","ManifestPhaseStarted"}
-ACCOUNT_FENCE={"wire_overrun","record_overrun","usage_overrun","route_mismatch","duplicate_generation_id","key_refusal","balance_refusal","request_refusal"}
+ACCOUNT_FENCE={"wire_overrun","record_overrun","record_conflict","usage_overrun","route_mismatch","duplicate_generation_id","key_refusal","balance_refusal","request_refusal"}
 
 def account_states(store):
     return [store.require_state(sid) for sid,kind,_ in store.all_aggregates() if kind==KIND_STREAM]
@@ -74,6 +74,7 @@ def account_guard(s,event,states,load):
         fenced=(prior.get("pauseReason") in ACCOUNT_FENCE or
                 amount.tokens>pm.token_ceiling or amount.cost_units>pm.cost_ceiling_units
                 or any(v.get("stop_phase") for v in prior.get("wireCandidates",{}).values())
+                or any(w.get("recordConflict") for w in prior.get("recordWaits",{}).values())
                 or any((a.reported_cost_units or 0)>pm.calls[pm.attempts[i]].max_cost_units
                        for i,a in attempts(prior).items()))
         exposures.append(PhaseExposure(prior["grantId"],prior["accountId"],pm.credential_identity,
@@ -216,7 +217,7 @@ class ManifestPhaseRuntime:
         return self._apply(dict(eventType="ManifestPhasePaused",grantId=grant_id),actor,command_id)
 
     def recover(self,grant_id,*,actor,command_id):
-        return self._apply(dict(eventType="ManifestPhaseRecovered",grantId=grant_id,recoveryPolicy=5),actor,command_id)
+        return self._apply(dict(eventType="ManifestPhaseRecovered",grantId=grant_id,recoveryPolicy=6),actor,command_id)
 
     def prepare_prompt(self,grant_id,attempt_id,*,task_text,covered,actor,command_id):
         """Prepare exact provider-shaped bytes, but do not send them."""
@@ -393,7 +394,7 @@ class ManifestPhaseRuntime:
         finally:
             if response is not None:response.close()
         observe(dict(eventType="ManifestPhaseWireClosed",grantId=g,attemptId=i,fault=fault,
-                     endingPolicy=2,accountingPolicy=2,recordPolicy=2,httpComplete=complete,
+                     endingPolicy=2,accountingPolicy=2,recordPolicy=2,httpComplete=complete,recordBindingPolicy=2,
                      **({"httpErrorBase64":encode(error)} if error is not None else {})),"-close")
         candidate=self.store.require_state(stream_id(g))["wireCandidates"][i]
         if candidate["ending"]=="wire_complete":
@@ -439,7 +440,10 @@ class ManifestPhaseRuntime:
                 try:
                     transport.qualify_tls(deadline=deadline)
                     peer_digest=transport._tls_proof["tlsPeerDigest"]
-                    generation=latest["recordWaits"][attempt_id]["generationId"]
+                    wait=latest["recordWaits"][attempt_id]
+                    _require("originPeerDigest" not in wait or wait["originPeerDigest"]==peer_digest,
+                             "MEA_RECORD_TLS_PEER_MISMATCH")
+                    generation=wait["generationId"]
                     transport.begin_lookup(generation,deadline=deadline)
                     transport.finish()
                     receiver=transport.response()

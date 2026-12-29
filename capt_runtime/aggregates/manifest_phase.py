@@ -83,6 +83,12 @@ def liability(m, records, wires=None):
         u=max(c.max_cost_units,a.reported_cost_units or 0) if a.state in OPEN or a.state=="indeterminate" else (
             c.max_cost_units if a.reported_cost_units is None else a.reported_cost_units)
         observed=wires.get(i,{})
+        if "fixtureCostSettlement" in observed:
+            # Simulation only: this ledger is cap.manhattan.phase.offline.
+            # This is an exact local-peer record, never a provider credential
+            # or authority to release a live account's liability.
+            u=observed["fixtureCostSettlement"]["costUnits"]
+            _require(a.state in {"failed","indeterminate"} and a.reported_cost_units==u,"MEA_FIXTURE_COST_SETTLEMENT")
         tokens+=max(t,observed.get("observedTokens") or 0)
         cost+=max(u,observed.get("observedCostUnits") or 0)
     return Liability(tokens,cost)
@@ -156,7 +162,7 @@ def closure(m,records,s,now,*,logical_policy=1):
     return {"ending":"complete" if complete else "halted","closedEpoch":now,"logicalDispositions":logical}
 
 
-def record_wait(s,i,candidate,now):
+def record_wait(s,i,candidate,now,*,bind_tls=False):
     """Only a durable, ID-correlated provider error opens an offline wait."""
     if (candidate.ending!="indeterminate" or candidate.reason!="provider_error"
             or candidate.stop_phase or not candidate.generation_id
@@ -175,6 +181,9 @@ def record_wait(s,i,candidate,now):
     s.setdefault("recordWaits",{})[i]={"generationId":candidate.generation_id,
         "errorEpoch":ended,"cutoffEpoch":ended+WAIT_SECONDS,"lastStart":None,
         "inFlight":False,"observations":[],"ending":None}
+    if bind_tls and i in s.get("httpRequests",{}):
+        _require(i in s.get("httpHeads",{}),"MEA_RECORD_TLS_ORIGIN")
+        s["recordWaits"][i]["originPeerDigest"]=s["httpHeads"][i]["requestProof"]["tlsPeerDigest"]
     return True
 
 
@@ -188,6 +197,7 @@ def resolve_record(s,records,i,now,ending,proof,*,cost=None,tokens=None):
 def record_request(s,i,*,transport_kind=None):
     w=s["recordWaits"][i]
     if transport_kind=="local_tls":return lookup_frame(w["generationId"])
+    _require("originPeerDigest" not in w,"MEA_RECORD_TLS_REQUIRED")
     _require(transport_kind is None,"MEA_RECORD_TRANSPORT_KIND")
     return canonical_json({"kind":"manhattan-offline-generation-record-v1",
         "grantId":s["grantId"],"attemptId":i,"generationId":w["generationId"]}).encode()
@@ -201,6 +211,40 @@ def apply_tls_receipt(event,receipt):
         _require(not event["complete"] or peer is not None,"MEA_RECORD_TLS_PEER")
         receipt.update(transportKind="local_tls",tlsPeerDigest=peer)
     else:_require("tlsPeerDigest" not in event,"MEA_RECORD_TRANSPORT_KIND")
+
+
+def bound_record(s,i,w,receipt,r):
+    """Merge same-peer fixture facts; conflicting known fields never refund."""
+    if "originPeerDigest" not in w:return r
+    if receipt.get("tlsPeerDigest")!=w["originPeerDigest"]:
+        receipt["status"]="wrong_peer"
+        return None
+    if r is None:return None
+    prior=w.setdefault("recordFacts",{})
+    fields=("native_prompt","native_completion","native_reasoning","normalized_completion","cost_units")
+    conflict=any(getattr(r,k) is not None and k in prior and prior[k]!=getattr(r,k) for k in fields)
+    observed=s["wires"][i]
+    conflict=conflict or (r.zero_proven and bool(observed["contentBytes"] or observed["reasoningBytes"]
+        or observed["observedTokens"] or observed["observedCostUnits"] or prior.get("outputPositive")))
+    conflict=conflict or (r.cost_units is not None and (observed["observedCostUnits"] or 0)>r.cost_units)
+    for k in fields:
+        v=getattr(r,k)
+        if v is not None:prior[k]=max(prior.get(k,v),v)
+    prior["outputPositive"]=prior.get("outputPositive",False) or r.output_positive
+    if conflict or w.get("recordConflict"):
+        w["recordConflict"]=True
+        observed.pop("fixtureCostSettlement",None)
+        receipt["status"]="conflict"
+        s.update(paused=True,pauseReason=s["pauseReason"] or "record_conflict")
+    return r
+
+
+def fixture_cost(s,i,w,r):
+    if ("originPeerDigest" not in w or w.get("recordConflict") or r is None or r.cost_units is None):
+        return None
+    s["wires"][i]["fixtureCostSettlement"]={"costUnits":r.cost_units,
+        "recordDigest":r.evidence_digest,"tlsPeerDigest":w["originPeerDigest"]}
+    return r.cost_units
 
 
 def reduce_event(current,event):
@@ -338,7 +382,7 @@ def reduce_event(current,event):
                         candidate.evidence_digest,None,None,True)
             else:_require("httpComplete" not in event and "httpErrorBase64" not in event,"MEA_HTTP_TRANSPORT")
             s.setdefault("wireCandidates",{})[i]=asdict(candidate)
-            if candidate.ending!="wire_complete" and not (event.get("recordPolicy")==2 and record_wait(s,i,candidate,now)):
+            if candidate.ending!="wire_complete" and not (event.get("recordPolicy")==2 and record_wait(s,i,candidate,now,bind_tls=event.get("recordBindingPolicy")==2)):
                 proof=candidate.evidence_digest or digest(("offline-wire-close:"+s["grantId"]+":"+i+":"+str(now)).encode())
                 accounting=event.get("accountingPolicy",1)
                 _require(type(accounting) is int and accounting in {1,2},"MEA_PHASE_ACCOUNTING_POLICY")
@@ -376,17 +420,22 @@ def reduce_event(current,event):
                 try:r=parse_record(int(raw[:3]),raw[3:],w["generationId"],policy_v2=True)
                 except ManifestDenied:pass
             if r is not None:receipt.update(status="parsed",record=asdict(r))
+            r=bound_record(s,i,w,receipt,r)
             c=m.calls[m.attempts[i]]
             cost=max(c.max_cost_units,r.cost_units or 0) if r is not None else None
             if cost is not None and cost>c.max_cost_units:
                 s.update(paused=True,pauseReason=s["pauseReason"] or "record_overrun")
             if now>=w["cutoffEpoch"]:
                 receipt["status"]="late"
+                exact=fixture_cost(s,i,w,r)
+                resolve_record(s,records,i,now,"indeterminate",receipt["digest"],cost=cost if exact is None else exact)
+            elif w.get("recordConflict"):
                 resolve_record(s,records,i,now,"indeterminate",receipt["digest"],cost=cost)
             elif r is not None:
                 if r.output_positive or (r.cost_units or 0)>0:
                     # Native counts are not charter counts. Retain token hold.
-                    resolve_record(s,records,i,now,"failed",r.evidence_digest,cost=cost)
+                    exact=fixture_cost(s,i,w,r)
+                    resolve_record(s,records,i,now,"failed",r.evidence_digest,cost=cost if exact is None else exact)
                 elif r.zero_proven and (event.get("zeroPolicy")==2 or r.native_prompt==0) and not (s["wires"][i]["observedTokens"] or 0):
                     # C7 policy 2: native prompt count is evidence, not output.
                     # Policy 1 is retained for previously written records.
@@ -419,13 +468,16 @@ def reduce_event(current,event):
                 if event["complete"] and len(raw)>=3 and raw[:3].isdigit():
                     try:r=parse_record(int(raw[:3]),raw[3:],w["generationId"],policy_v2=True)
                     except ManifestDenied:pass
+                if r is not None:prior.update(status="parsed",record=asdict(r))
+                r=bound_record(s,i,w,prior,r)
                 if r is not None:
-                    prior.update(status="parsed",record=asdict(r))
                     if r.cost_units is not None:
                         c=m.calls[m.attempts[i]]
                         # An offline witness can raise exposure, not release the
                         # hold. Scientific state and first ending receipt stay fixed.
                         cost=max(c.max_cost_units,a.reported_cost_units or 0,r.cost_units)
+                        exact=fixture_cost(s,i,w,r)
+                        if exact is not None:cost=exact
                         records[i]=Attempt(a.state,a.reserved_at_epoch,a.settled_at_epoch,
                             a.evidence_hash,a.reported_tokens,cost)
                         if cost>c.max_cost_units:s.update(paused=True,pauseReason=s["pauseReason"] or "record_overrun")
@@ -554,15 +606,15 @@ def reduce_event(current,event):
         # No external observation is accepted. Evidence is mechanically
         # derived from the prior durable attempt state, not caller testimony.
         policy=event.get("recoveryPolicy",1)
-        _require(type(policy) is int and policy in {1,2,3,4,5},"MEA_PHASE_RECOVERY_POLICY")
+        _require(type(policy) is int and policy in {1,2,3,4,5,6},"MEA_PHASE_RECOVERY_POLICY")
         # Policy 2 preserves a durably closed complete wire for the local
         # validator/checker. It is NOT success and does not release liability.
         # Policy 1 remains available only for historical replay.
-        pending={i for i,a in records.items() if policy in {2,3,4,5} and a.state=="started"
+        pending={i for i,a in records.items() if policy in {2,3,4,5,6} and a.state=="started"
                  and s.get("wireCandidates",{}).get(i,{}).get("ending")=="wire_complete"}
         _require(not s["paused"] or any(a.state in OPEN and i not in pending
-                     for i,a in records.items()) or (policy==5 and any(w["inFlight"] for w in s.get("recordWaits",{}).values())),"MEA_PHASE_RECOVERED")
-        if policy==5:
+                     for i,a in records.items()) or (policy in {5,6} and any(w["inFlight"] for w in s.get("recordWaits",{}).values())),"MEA_PHASE_RECOVERED")
+        if policy in {5,6}:
             for i,w in s.get("recordWaits",{}).items():
                 if records[i].state!="started" or w["ending"] is not None:continue
                 if now>=w["cutoffEpoch"]:
@@ -572,14 +624,25 @@ def reduce_event(current,event):
                         w["observations"].append({"epoch":now,"status":"abandoned"})
                         w["inFlight"]=False
                     pending.add(i)
-        if policy in {3,4,5}:
+        if policy in {3,4,5,6}:
             # Reconstruct a missing close from already durable wire only. A
             # complete answer remains pending, even if the transport died.
             for i,a in records.items():
                 if a.state!="started" or i not in wires or i in s.get("wireCandidates",{}): continue
                 candidate=wire.conclude(wires[i],m,m.calls[m.attempts[i]],fault="worker_lost")
+                if policy==6 and i in s.get("httpRequests",{}):
+                    # SSE terminal/usage cannot prove HTTP framing completed.
+                    # On missing durable HTTP closure, never reconstruct a
+                    # scientific artifact or a zero-reissuable disposition.
+                    head=s.get("httpHeads",{}).get(i,{}).get("head")
+                    refusal={401:"key_refusal",402:"balance_refusal"}.get(head["status"]) if head else None
+                    candidate=wire.WireCandidate("indeterminate",refusal or "http_close_not_durable",None,None,
+                        candidate.generation_id or (head["generation_id"] if head else None),
+                        candidate.evidence_digest,None,None,candidate.stop_phase or refusal is not None)
+                    s.setdefault("httpClosures",{})[i]={"complete":False,"errorBase64":None,"recovered":True}
+                    if candidate.stop_phase:s.update(paused=True,pauseReason=s["pauseReason"] or candidate.reason)
                 s.setdefault("wireCandidates",{})[i]=asdict(candidate)
-                if candidate.ending=="wire_complete" or (policy==5 and record_wait(s,i,candidate,now)):
+                if candidate.ending=="wire_complete" or (policy in {5,6} and record_wait(s,i,candidate,now)):
                     if i in s.get("recordWaits",{}) and now>=s["recordWaits"][i]["cutoffEpoch"]:
                         resolve_record(s,records,i,now,"indeterminate",digest(canonical_json(s["recordWaits"][i]).encode()))
                     else:pending.add(i)
