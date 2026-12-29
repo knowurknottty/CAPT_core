@@ -130,9 +130,12 @@ def evaluate_admission(manifest: Manifest, *, attempt_id: str, now_epoch: int,
 
     def exhausted(i: str) -> bool:
         history = chains[i]
-        return bool(history and history[-1].state in REISSUABLE and
-                    (len(history) == 1 + len(manifest.calls[i].reissues)
-                     or now >= history[0].reserved_at_epoch + REISSUE_WINDOW_SECONDS))
+        return bool(history and (
+            (history[-1].state in REISSUABLE and
+             (len(history) == 1 + len(manifest.calls[i].reissues)
+              or now >= history[0].reserved_at_epoch + REISSUE_WINDOW_SECONDS))
+            or (len(history) > 1 and history[-1].state == "reserved"
+                and now >= history[0].reserved_at_epoch + REISSUE_WINDOW_SECONDS)))
 
     def row_done(row_id: str) -> bool:
         if row_id in stopped_rows or any(exhausted(i) or

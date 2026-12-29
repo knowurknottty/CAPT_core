@@ -3,7 +3,7 @@ import base64
 import time
 from . import commands
 from .aggregates import CapabilityAggregate, HumanApprovalAggregate
-from .aggregates.manifest_phase import EVENTS,KIND_STREAM,stream_id,source_bytes,decode,reduce_event,fixture_body,project
+from .aggregates.manifest_phase import EVENTS,KIND_STREAM,stream_id,source_bytes,decode,reduce_event,fixture_body,project,attempts,require_dispatch_row
 from .authority import require_authority
 from .manifest_execution_contract import ManifestDenied,_require,digest,_integer
 from .manifest_external_approval import ApprovalVerifier
@@ -157,7 +157,9 @@ class ManifestPhaseRuntime:
                 with self.store.authority_section():
                     s=self.store.require_state(stream_id(grant_id))
                     _require(not s["paused"] and not self._storage_fenced,"MEA_PHASE_DISPATCH_FENCED")
-                    guard(s,self.store.load_state,self.verifier,self.commit,self.clock())
+                    now=self.clock()
+                    guard(s,self.store.load_state,self.verifier,self.commit,now)
+                    require_dispatch_row(s,project(s),attempts(s),attempt_id,now)
                     transport.send(body,deadline)
             except ManifestDenied:
                 fault="dispatch_fenced"

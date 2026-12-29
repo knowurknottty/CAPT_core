@@ -73,10 +73,24 @@ def chain(call,records):
 def row_stop_reason(m,records,row_id,now):
     histories=[(c,chain(c,records)) for c in m.calls.values() if c.row_id==row_id]
     if any(a.state=="indeterminate" for _,h in histories for a in h):return "indeterminate"
-    if any(h and h[-1].state in REISSUABLE and (len(h)==1+len(c.reissues)
-            or now>=h[0].reserved_at_epoch+REISSUE_WINDOW_SECONDS) for c,h in histories):
+    if any(h and ((h[-1].state in REISSUABLE and (len(h)==1+len(c.reissues)
+            or now>=h[0].reserved_at_epoch+REISSUE_WINDOW_SECONDS)) or
+            (len(h)>1 and h[-1].state=="reserved"
+             and now>=h[0].reserved_at_epoch+REISSUE_WINDOW_SECONDS))
+            for c,h in histories):
         return "reissue_exhausted"
     return None
+
+def require_dispatch_row(s,m,records,attempt_id,now):
+    """Reservation is not a permit: recheck row and window at start/write."""
+    call=m.calls[m.attempts[attempt_id]]
+    _require(call.row_id not in s.get("stoppedRows",{}),"MEA_PHASE_ROW_STOPPED")
+    reason=row_stop_reason(m,records,call.row_id,now)
+    _require(reason!="indeterminate","MEA_PHASE_ROW_INDETERMINATE")
+    _require(reason!="reissue_exhausted","MEA_PHASE_ROW_REISSUE_EXHAUSTED")
+    if attempt_id!=call.invocation_id:
+        _require(now<chain(call,records)[0].reserved_at_epoch+REISSUE_WINDOW_SECONDS,
+                 "MEA_PHASE_REISSUE_EXPIRED")
 
 def finalizer_not_required(m,records,call):
     workers=[c for c in m.calls.values() if c.row_id==call.row_id and c.call_role=="work"]
@@ -146,7 +160,7 @@ def reduce_event(current,event):
         i=event["attemptId"]
         _require(i in records and records[i].state=="reserved","MEA_PHASE_NOT_RESERVED")
         c=m.calls[m.attempts[i]]
-        _require(c.row_id not in s.get("stoppedRows",{}),"MEA_PHASE_ROW_STOPPED")
+        require_dispatch_row(s,m,records,i,now)
         for other,record in records.items():
             x=m.calls[m.attempts[other]]
             if x.row_id!=c.row_id: continue

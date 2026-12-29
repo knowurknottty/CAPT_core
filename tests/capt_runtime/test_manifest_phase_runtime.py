@@ -395,3 +395,59 @@ def test_denial_after_durable_start_before_first_pipe_write(denial,tmp_path):
         assert reopened.head_sequence()==head
         assert reopened.require_state(sid)==s
         assert full_replay(reopened).aggregates[sid]==s
+
+
+def test_exhaustion_fences_already_reserved_sibling_before_start():
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store,parallel=True);issue(svc,i,g,opts);rt=attach(svc,g,opts)
+        gid=g["grantId"];sid=stream_id(gid)
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve-c1")
+        rt.reserve(gid,"c2",actor=ACTOR,command_id="reserve-c2")
+        for aid in ("c1","c1-R1","c1-R2"):
+            if aid!="c1":
+                clock[0]+=1
+                rt.reserve(gid,aid,actor=ACTOR,command_id="reserve-"+aid)
+            rt.release_unstarted(gid,aid,actor=ACTOR,command_id="release-"+aid)
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied,match="ROW_REISSUE_EXHAUSTED"):
+            rt.start(gid,"c2",actor=ACTOR,command_id="late-start")
+        assert store.head_sequence()==head
+        assert store.require_state(sid)["attempts"]["c2"]["state"]=="reserved"
+        rt.stop_row(gid,"r1",actor=GOV,command_id="stop-exhausted")
+        s=store.require_state(sid)
+        assert s["attempts"]["c2"]["state"]=="never_dispatched_proven"
+        assert s["liability"]=={"tokens":0,"cost_units":0}
+        assert full_replay(store).aggregates[sid]==s
+
+
+def test_reissue_window_fences_reserved_and_started_before_write():
+    from capt_runtime.aggregates.manifest_phase import attempts,project,require_dispatch_row,row_stop_reason
+    from dataclasses import replace
+    from capt_runtime.manifest_execution_admission import REISSUE_WINDOW_SECONDS,evaluate_admission
+    from capt_runtime.aggregates.manifest_phase import liability
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store,parallel=True);issue(svc,i,g,opts);rt=attach(svc,g,opts)
+        gid=g["grantId"];sid=stream_id(gid)
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve-c1")
+        rt.release_unstarted(gid,"c1",actor=ACTOR,command_id="release-c1")
+        clock[0]+=1
+        rt.reserve(gid,"c1-R1",actor=ACTOR,command_id="reserve-reissue")
+        s=store.require_state(sid);m=project(s);r=attempts(s)
+        edge=ISSUED+REISSUE_WINDOW_SECONDS
+        require_dispatch_row(s,m,r,"c1-R1",edge-1)
+        assert row_stop_reason(m,r,"r1",edge)=="reissue_exhausted"
+        # The original synthetic grant expires sooner than the 24h window.
+        # Exercise pure admission under a longer synthetic grant, not an
+        # actual extension of the signed fixture.
+        long_manifest=replace(m,expires_at_epoch=edge+100)
+        with pytest.raises(ManifestDenied,match="ROW_REISSUE_EXHAUSTED"):
+            evaluate_admission(long_manifest,attempt_id="c2",now_epoch=edge,revoked=False,
+                               attempts=r,omitted=frozenset(),stopped_rows=frozenset(),
+                               liability=liability(m,r))
+        with pytest.raises(ManifestDenied,match="ROW_REISSUE_EXHAUSTED"):
+            require_dispatch_row(s,m,r,"c1-R1",edge)
+        rt.start(gid,"c1-R1",actor=ACTOR,command_id="start-reissue")
+        s=store.require_state(sid);r=attempts(s)
+        require_dispatch_row(s,m,r,"c1-R1",edge-1)
+        with pytest.raises(ManifestDenied,match="REISSUE_EXPIRED"):
+            require_dispatch_row(s,m,r,"c1-R1",edge)
