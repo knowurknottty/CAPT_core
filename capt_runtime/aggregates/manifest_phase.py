@@ -214,9 +214,17 @@ def reduce_event(current,event):
     elif typ=="ManifestPhaseRecovered":
         # No external observation is accepted. Evidence is mechanically
         # derived from the prior durable attempt state, not caller testimony.
-        _require(not s["paused"] or any(a.state in OPEN for a in records.values()),"MEA_PHASE_RECOVERED")
+        policy=event.get("recoveryPolicy",1)
+        _require(type(policy) is int and policy in {1,2},"MEA_PHASE_RECOVERY_POLICY")
+        # Policy 2 preserves a durably closed complete wire for the local
+        # validator/checker. It is NOT success and does not release liability.
+        # Policy 1 remains available only for historical replay.
+        pending={i for i,a in records.items() if policy==2 and a.state=="started"
+                 and s.get("wireCandidates",{}).get(i,{}).get("ending")=="wire_complete"}
+        _require(not s["paused"] or any(a.state in OPEN and i not in pending
+                     for i,a in records.items()),"MEA_PHASE_RECOVERED")
         for i,a in records.items():
-            if a.state not in OPEN: continue
+            if a.state not in OPEN or i in pending: continue
             proof=digest(("offline-recovery-v1:"+s["grantId"]+":"+i+":"+a.state+":"+str(now)).encode())
             zero=a.state=="reserved"
             records[i]=Attempt("never_dispatched_proven" if zero else "indeterminate",

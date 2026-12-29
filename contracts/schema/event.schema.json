@@ -481,7 +481,8 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 253402300799
-            }
+            },
+            "recoveryPolicy": {"type": "integer", "const": 2}
           }
         },
         {

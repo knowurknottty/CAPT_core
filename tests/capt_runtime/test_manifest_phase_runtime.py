@@ -451,3 +451,48 @@ def test_reissue_window_fences_reserved_and_started_before_write():
         require_dispatch_row(s,m,r,"c1-R1",edge-1)
         with pytest.raises(ManifestDenied,match="REISSUE_EXPIRED"):
             require_dispatch_row(s,m,r,"c1-R1",edge)
+
+
+def test_recovery_preserves_durable_complete_candidate_for_local_validation(tmp_path):
+    from capt_runtime.aggregates.manifest_phase import project,reduce_event
+    from test_manifest_phase_wire import chunks
+    from test_manifest_probe_stream import Peer
+    path=str(tmp_path/"pending-complete.sqlite")
+    key=os.urandom(32)
+    with closing(EventStore(path,explicit_state_key=key)) as store:
+        svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts)
+        gid=g["grantId"];sid=stream_id(gid)
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve-complete")
+        peer=Peer([chunks(project(store.require_state(sid)))])
+        try:
+            receipt=rt.execute_offline_fixture(gid,"c1",transport=peer.transport,
+                                               actor=ACTOR,command_id="complete")
+        finally:peer.close()
+        assert receipt["ending"]=="wire_complete"
+        rt.reserve(gid,"c3",actor=ACTOR,command_id="reserve-unsent")
+        before=store.require_state(sid)
+        # Old events retain their original replay semantics.
+        historical=reduce_event(before,{"eventType":"ManifestPhaseRecovered",
+                                         "grantId":gid,"nowEpoch":ISSUED+1})
+        assert historical["attempts"]["c1"]["state"]=="indeterminate"
+        verifier=svc._manifest_phase_verifier
+    with closing(EventStore(path,explicit_state_key=key)) as store:
+        svc=RuntimeService(store,manifest_phase_verifier=verifier,manifest_phase_commit=COMMIT,
+                           manifest_phase_clock=lambda:ISSUED+1)
+        rt=svc.manifest_phase_runtime()
+        rt.recover(gid,actor=GOV,command_id="recover-pending")
+        s=store.require_state(sid)
+        assert s["paused"] and s["wireCandidates"]["c1"]==receipt
+        assert s["attempts"]["c1"]==before["attempts"]["c1"]
+        assert s["attempts"]["c1"]["state"]=="started"
+        assert s["attempts"]["c3"]["state"]=="never_dispatched_proven"
+        assert s["liability"]=={"tokens":10,"cost_units":100}
+        assert full_replay(store).aggregates[sid]==s
+        head=store.head_sequence()
+        with pytest.raises(ManifestDenied,match="RECOVERED"):
+            rt.recover(gid,actor=GOV,command_id="recover-again")
+        with pytest.raises(ManifestDenied,match="OPEN_LIABILITY"):
+            rt.close_phase(gid,actor=GOV,command_id="cannot-close-pending")
+        with pytest.raises(ManifestDenied):
+            rt.reserve(gid,"c1-R1",actor=ACTOR,command_id="cannot-retry-pending")
+        assert store.head_sequence()==head

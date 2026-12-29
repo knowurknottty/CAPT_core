@@ -122,7 +122,7 @@ class ManifestPhaseRuntime:
         return self._apply(dict(eventType="ManifestPhasePaused",grantId=grant_id),actor,command_id)
 
     def recover(self,grant_id,*,actor,command_id):
-        return self._apply(dict(eventType="ManifestPhaseRecovered",grantId=grant_id),actor,command_id)
+        return self._apply(dict(eventType="ManifestPhaseRecovered",grantId=grant_id,recoveryPolicy=2),actor,command_id)
 
     def execute_offline_fixture(self,grant_id,attempt_id,*,transport,actor,command_id,local_timeout=5):
         """One deterministic local pipe witness, never a study/model prompt.
