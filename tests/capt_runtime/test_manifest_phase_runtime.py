@@ -25,7 +25,9 @@ from test_manifest_probe_authority import ISSUED,EXPIRES
 GOV=("governance_kernel","gov-1")
 ACTOR=("execution_plane","exec-cvw")
 
-def provision(store,*,parallel=False,finalizer=False,key=None,suffix="",pool_tokens=30,pool_cost=300):
+def provision(store,*,parallel=False,finalizer=False,key=None,suffix="",pool_tokens=30,pool_cost=300,
+              manifest_obj=None,running_commit=COMMIT,validation_host=None,checker_host=None,
+              schedule_bytes=SCHEDULE,call_list_bytes=CALL_LIST):
     clock=[ISSUED]
     key=key or Ed25519PrivateKey.generate()
     pub=key.public_key().public_bytes_raw()
@@ -35,32 +37,32 @@ def provision(store,*,parallel=False,finalizer=False,key=None,suffix="",pool_tok
         for obj in (i,p,g):
             for field in ("missionId","taskId","requestId","policyDecisionId","grantId","approvalRequestId","correlationId"):
                 if field in obj:obj[field]+=suffix
-    obj=candidate()
-    obj.update(phase="P1a",expires_at_epoch=EXPIRES)
+    obj=candidate() if manifest_obj is None else json.loads(json.dumps(manifest_obj))
+    obj.update(phase="P1a",expires_at_epoch=EXPIRES,code_commit=running_commit)
     if parallel:obj["calls"][1].update(wave=1,step=1,chain_index=2,parents=[])
     if finalizer:obj["calls"][1].update(chain_index=0,step=1,call_role="finalizer",
                                         role_id="finalizer",artifact_order=["C1"])
     raw=json.dumps(obj,sort_keys=True,separators=(",",":")).encode()
     account="synthetic-offline-account"
-    ctx=ApprovalContext("P1a","synthetic-p1a",raw,COMMIT,g["grantId"],ACTOR[1],account,H,ISSUED,EXPIRES)
+    ctx=ApprovalContext("P1a","synthetic-p1a",raw,running_commit,g["grantId"],ACTOR[1],account,obj["credential_identity"],ISSUED,EXPIRES)
     signature=base64.b64encode(key.sign(approval_message(ctx,operator_public_key=pub))).decode()
     bindings=[commitment(raw,"synthetic-p1a"),provider_proof_commitment(signature,g["grantId"])]
     i.update(requestedCapability=CAPABILITY,scope=SCOPE,operations=[OPERATION],
-             capabilityConditions=CONDITIONS,capabilityMaxUses=9,externalCommitments=bindings)
+             capabilityConditions=CONDITIONS,capabilityMaxUses=obj["attempt_ceiling"],externalCommitments=bindings)
     p.update(requestedScope=SCOPE,requestedOperations=[OPERATION],conditions=CONDITIONS,externalCommitments=bindings)
     g.update(capabilityId=CAPABILITY,scope=SCOPE,operations=[OPERATION],conditions=CONDITIONS,
-             maxUses=9,externalCommitments=bindings,validFrom=g["issuedAt"])
-    svc=RuntimeService(store,manifest_phase_verifier=verifier,manifest_phase_commit=COMMIT,
-                       manifest_phase_clock=lambda:clock[0])
+             maxUses=obj["attempt_ceiling"],externalCommitments=bindings,validFrom=g["issuedAt"])
+    svc=RuntimeService(store,manifest_phase_verifier=verifier,manifest_phase_commit=running_commit,
+                       manifest_phase_clock=lambda:clock[0],manifest_validation_host=validation_host,manifest_checker_host=checker_host)
     svc.create_mission_with_approval(i,meta("create-phase"+suffix,"human","captain"))
     svc.submit_human_approval_decision({"schemaVersion":"1.0.0","requestId":i["requestId"],"decision":"approve",
         "operatorId":"captain","decidedAt":"2026-09-28T03:00:05Z","note":"Synthetic only",
         "idempotencyKey":"phase-fixture-approval"+suffix,"correlationId":i["correlationId"],"sessionId":"fixture"},
         meta("decide-phase"+suffix,"human","captain"),now="2026-09-28T03:00:05Z")
     svc.evaluate_policy(p,meta("policy-phase"+suffix,*GOV))
-    budget=AccountBudget("synthetic-pool",account,H,digest(pub),pool_tokens,pool_cost)
+    budget=AccountBudget("synthetic-pool",account,obj["credential_identity"],digest(pub),pool_tokens,pool_cost)
     budget_sig=base64.b64encode(key.sign(budget.message())).decode()
-    return svc,clock,i,g,dict(account_budget=budget,account_budget_signature=budget_sig,manifest_raw=raw,schedule=SCHEDULE,call_list=CALL_LIST,
+    return svc,clock,i,g,dict(account_budget=budget,account_budget_signature=budget_sig,manifest_raw=raw,schedule=schedule_bytes,call_list=call_list_bytes,
                              signature=signature,account_id=account)
 
 def issue(svc,i,g,opts,suffix=""):
