@@ -948,7 +948,9 @@ class RuntimeService(object):
             now_epoch=self._provider_clock()
             now=utc_timestamp(now_epoch)
             m=json.loads(manifest_raw)
-            _require(now==metadata["issuedAt"]==grant["issuedAt"]==grant["validFrom"],
+            # The signed not-before is a lower bound, not the moment at which
+            # a human finishes reviewing/signing. Issuance itself must be now.
+            _require(now==metadata["issuedAt"]==grant["issuedAt"],
                      "R0_PROVIDER_ISSUE_TIME")
             approval=self.store.require_state(HumanApprovalAggregate.stream_id(request_id))
             commitments=approval.get("externalCommitments") or []

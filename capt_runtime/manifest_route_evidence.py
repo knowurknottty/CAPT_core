@@ -132,6 +132,10 @@ def route_observation_report(store, grant_id):
                 "manifestDigest": census["phaseManifestDigest"], "rows": rows,
                 "nativeRecordCounts": census["counts"],
                 "allNativeRecordChecksPassed": census["allNativeRecordChecksPassed"],
+                "streamRecordMismatchCallCount": sum(
+                    "mismatch" in (r["comparisons"] or {}).values() for r in rows),
+                "streamRecordMismatchFieldCount": sum(
+                    v == "mismatch" for r in rows for v in (r["comparisons"] or {}).values()),
                 "highestDurablyObservedOutstandingBurstRequests": peak,
                 "physicalProviderConcurrency": None,
                 "longGenerationAbove90000ObservedInBothCounts": long_observed,
