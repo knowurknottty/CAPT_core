@@ -16,6 +16,10 @@ from .manifest_phase_sources import verify_task
 from .manifest_phase_settlement import canonical_artifact
 from .manifest_prompt_host import prepare_prompt as compile_prompt
 from .provider_http_evidence import RECORD_BODY_LIMIT
+from .manifest_phase_account import AccountBudget,PhaseExposure,parse_budget,verify_budget,require_binding,capacity
+from .manifest_execution_contract import Liability
+from .aggregates.manifest_phase import liability
+from dataclasses import asdict
 
 ACTIVE={"ManifestPhaseAttached","ManifestPhaseReserved","ManifestPhaseStarted","ManifestPhaseReservationReleased","ManifestPhasePromptPrepared"}
 
@@ -34,7 +38,65 @@ def guard(s,load,verifier,commit,now):
                      account_id=s["accountId"],now=now)
     return (CapabilityAggregate.stream_id(s["grantId"]),HumanApprovalAggregate.stream_id(g["approvalRequestId"]))
 
-def validate_context(current,envelope,load):
+ACCOUNT_ACTIVE={"ManifestPhaseAttached","ManifestPhaseReserved","ManifestPhaseStarted"}
+ACCOUNT_FENCE={"wire_overrun","record_overrun","usage_overrun","route_mismatch","duplicate_generation_id","key_refusal","balance_refusal","request_refusal"}
+
+def account_states(store):
+    return [store.require_state(sid) for sid,kind,_ in store.all_aggregates() if kind==KIND_STREAM]
+
+def account_guard(s,event,states,load):
+    """Recompute every relevant grant under storage transaction or replay."""
+    typ=event["eventType"]
+    _require(s.get("accountPolicy")==2,"MEA_ACCOUNT_MIGRATION_REQUIRED")
+    m=project(s);b=parse_budget(decode(s["accountBudgetBase64"]))
+    verify_budget(b,s["accountBudgetSignature"],decode(s["operatorPublicKey"]),s["operatorKeyDigest"])
+    require_binding(b,m,s["accountId"],s["operatorKeyDigest"])
+    from .aggregates.offline_probe import STREAM as R0_STREAM,project as r0_project
+    r0=load(R0_STREAM)
+    if r0:
+        _require(b.account_id not in r0["accounts"],"MEA_ACCOUNT_R0_OVERLAP")
+        for phase in r0["phases"].values():
+            rm,_=r0_project(phase["manifestRaw"])
+            _require(rm.get("credential_identity")!=b.credential_identity,"MEA_ACCOUNT_R0_OVERLAP")
+    exposures=[]
+    for prior in states:
+        pm=project(prior)
+        if prior["accountId"]!=b.account_id and pm.credential_identity!=b.credential_identity:continue
+        _require(prior.get("accountPolicy")==2,"MEA_ACCOUNT_MIGRATION_REQUIRED")
+        pb=parse_budget(decode(prior["accountBudgetBase64"]))
+        verify_budget(pb,prior["accountBudgetSignature"],decode(prior["operatorPublicKey"]),prior["operatorKeyDigest"])
+        require_binding(pb,pm,prior["accountId"],prior["operatorKeyDigest"])
+        amount=liability(pm,attempts(prior),prior.get("wires",{}))
+        _require(asdict(amount)==prior["liability"],"MEA_ACCOUNT_PROJECTION")
+        fenced=(prior.get("pauseReason") in ACCOUNT_FENCE or
+                amount.tokens>pm.token_ceiling or amount.cost_units>pm.cost_ceiling_units
+                or any(v.get("stop_phase") for v in prior.get("wireCandidates",{}).values())
+                or any((a.reported_cost_units or 0)>pm.calls[pm.attempts[i]].max_cost_units
+                       for i,a in attempts(prior).items()))
+        exposures.append(PhaseExposure(prior["grantId"],prior["accountId"],pm.credential_identity,
+            pb.commitment,amount,fenced))
+    increment=Liability(0,0)
+    if typ=="ManifestPhaseReserved":
+        i=event["attemptId"];_require(i in m.attempts,"MEA_UNKNOWN_ATTEMPT")
+        c=m.calls[m.attempts[i]];increment=Liability(c.token_limit,c.max_cost_units)
+    return capacity(b,exposures,s["grantId"],increment,attach=typ=="ManifestPhaseAttached")
+
+def deny_r0_overlap(event,states):
+    typ=event["eventType"]
+    if typ not in {"OfflineProbeAccountOpened","OfflineProbePhaseAttached","OfflineProbeAccountReopened"}:return
+    credential=None
+    if typ=="OfflineProbePhaseAttached":
+        from .aggregates.offline_probe import project as r0_project
+        m,_=r0_project(event["manifestRaw"]);account=m["account_identity"];credential=m.get("credential_identity")
+    elif typ=="OfflineProbeAccountReopened":
+        account=event["statement"]["accountId"];credential=event["statement"]["newCredentialIdentity"]
+    else:account=event["accountId"]
+    for prior in states:
+        if prior.get("accountPolicy")!=2:continue
+        _require(prior["accountId"]!=account and (credential is None or
+                 project(prior).credential_identity!=credential),"MEA_ACCOUNT_R0_OVERLAP")
+
+def validate_context(current,envelope,load,states=()):
     e=envelope["payload"]; typ=e["eventType"]; a=envelope["actor"]
     require_authority(EVENTS[typ],a["kind"])
     _require(envelope["streamId"]==stream_id(e["grantId"])
@@ -46,6 +108,9 @@ def validate_context(current,envelope,load):
         verifier=ApprovalVerifier(trusted_public_key=decode(s["operatorPublicKey"]),
                                   expected_key_digest=s["operatorKeyDigest"])
         guard(s,load,verifier,s["runningCommit"],e["nowEpoch"])
+    if typ in ACCOUNT_ACTIVE and (e.get("accountPolicy")==2 or s.get("accountPolicy")==2):
+        _require(e.get("accountPolicy")==2,"MEA_ACCOUNT_POLICY_REQUIRED")
+        account_guard(s,e,states,load)
 
 class ManifestPhaseRuntime:
     def __init__(self,service):
@@ -107,6 +172,7 @@ class ManifestPhaseRuntime:
             if typ in ACTIVE:
                 guards={i:self.store.aggregate_version(i) for i in guard(s,self.store.load_state,self.verifier,self.commit,now)}
             nxt=reduce_event(current,e)
+            if typ in ACCOUNT_ACTIVE:account_guard(s,e,account_states(self.store),self.store.load_state)
             meta=commands.command(command_id,command_id,commands.fingerprint(action,e),"manhattan-offline-phase",
                                   actor[1],actor[0],utc_timestamp(now))
             env=commands.envelope(command_id+"-ev1",sid,typ,e,meta,utc_timestamp(now))
@@ -124,18 +190,20 @@ class ManifestPhaseRuntime:
             if typ in {"ManifestPhasePaused","ManifestPhaseRecovered","ManifestPhaseClosed"}: self._attached.discard(e["grantId"])
             return result
 
-    def attach(self,*,grant_id,manifest_raw,schedule,call_list,signature,account_id,actor_id,actor,command_id):
+    def attach(self,*,grant_id,manifest_raw,schedule,call_list,signature,account_id,actor_id,actor,command_id,account_budget,account_budget_signature):
+        _require(type(account_budget) is AccountBudget,"MEA_ACCOUNT_BUDGET")
         return self._apply(dict(eventType="ManifestPhaseAttached",grantId=grant_id,actorId=actor_id,
             accountId=account_id,manifestBase64=encode(manifest_raw),scheduleBase64=encode(schedule),
             callListBase64=encode(call_list),manifestDigest=digest(manifest_raw),runningCommit=self.commit,
             operatorKeyDigest=self.verifier.key_digest,operatorPublicKey=encode(self.verifier.public_key_bytes),
-            signature=signature),actor,command_id)
+            signature=signature,accountPolicy=2,accountBudgetBase64=encode(account_budget.message()),
+            accountBudgetSignature=account_budget_signature),actor,command_id)
 
     def reserve(self,grant_id,attempt_id,*,actor,command_id):
-        return self._apply(dict(eventType="ManifestPhaseReserved",grantId=grant_id,attemptId=attempt_id),actor,command_id)
+        return self._apply(dict(eventType="ManifestPhaseReserved",grantId=grant_id,attemptId=attempt_id,accountPolicy=2),actor,command_id)
 
     def start(self,grant_id,attempt_id,*,actor,command_id):
-        return self._apply(dict(eventType="ManifestPhaseStarted",grantId=grant_id,attemptId=attempt_id),actor,command_id)
+        return self._apply(dict(eventType="ManifestPhaseStarted",grantId=grant_id,attemptId=attempt_id,accountPolicy=2),actor,command_id)
 
     def pause(self,grant_id,*,actor,command_id):
         return self._apply(dict(eventType="ManifestPhasePaused",grantId=grant_id),actor,command_id)
@@ -214,7 +282,7 @@ class ManifestPhaseRuntime:
                 else:
                     body=fixture_body(s,attempt_id);binding={"fixtureRequestDigest":digest(body)}
                 self._apply(dict(eventType="ManifestPhaseStarted",grantId=grant_id,attemptId=attempt_id,
-                                 **binding),actor,command_id+"-start")
+                                 accountPolicy=2,**binding),actor,command_id+"-start")
                 started=True
             deadline=time.monotonic()+local_timeout
             fault=None
@@ -227,6 +295,7 @@ class ManifestPhaseRuntime:
                     now=self.clock()
                     guard(s,self.store.load_state,self.verifier,self.commit,now)
                     require_dispatch_row(s,project(s),attempts(s),attempt_id,now)
+                    account_guard(s,{"eventType":"ManifestPhaseStarted"},account_states(self.store),self.store.load_state)
                     _require(s["fixtureRequests"][attempt_id]==digest(body),"MEA_INPUT_SEND_BINDING")
                     transport.send(body,deadline)
             except ManifestDenied:
@@ -241,7 +310,7 @@ class ManifestPhaseRuntime:
                 if raw:
                     sequence+=1
                     self._apply(dict(eventType="ManifestPhaseWireChunk",grantId=grant_id,attemptId=attempt_id,
-                                     sequence=sequence,dataBase64=encode(raw),recordPolicy=2),actor,command_id+"-chunk-"+str(sequence))
+                                     sequence=sequence,dataBase64=encode(raw),recordPolicy=3),actor,command_id+"-chunk-"+str(sequence))
                     state=self.store.require_state(stream_id(grant_id))["wires"][attempt_id]
                     if state["terminal"] is not None: break
             self._apply(dict(eventType="ManifestPhaseWireClosed",grantId=grant_id,attemptId=attempt_id,
@@ -303,7 +372,7 @@ class ManifestPhaseRuntime:
             if len(raw)>RECORD_BODY_LIMIT+3:
                 complete=False; del raw[RECORD_BODY_LIMIT+3:]
             event=dict(eventType="ManifestPhaseRecordLookupObserved",grantId=grant_id,
-                attemptId=attempt_id,lastStart=last,responseBase64=encode(bytes(raw)),complete=complete)
+                attemptId=attempt_id,lastStart=last,responseBase64=encode(bytes(raw)),complete=complete,zeroPolicy=2)
             with self.store.authority_section():
                 self._validation_observations[key]=event
                 return self._apply(event,actor,command_id+"-observe")

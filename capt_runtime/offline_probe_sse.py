@@ -118,7 +118,16 @@ def _usage(w, usage):
         _require(type(details) is dict, "WIRE_COMPLETION_DETAILS")
         if details.get("reasoning_tokens") is not None:
             record["reasoning"] = _integer(details["reasoning_tokens"], 0, completion)
-    _require(w["usage"] is None or w["usage"] == record, "WIRE_CONFLICTING_USAGE")
+    prior=w["usage"]
+    if w.get("usagePolicy")==2 and prior is not None:
+        _require(all(prior[k]==record[k] for k in ("prompt","completion","total","cost")),
+                 "WIRE_CONFLICTING_USAGE")
+        if "reasoning" in prior:
+            _require("reasoning" not in record or record["reasoning"]==prior["reasoning"],
+                     "WIRE_CONFLICTING_USAGE")
+            record["reasoning"]=prior["reasoning"]
+    else:
+        _require(prior is None or prior == record, "WIRE_CONFLICTING_USAGE")
     w["usage"] = record
 
 

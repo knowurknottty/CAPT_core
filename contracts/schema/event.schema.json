@@ -345,7 +345,7 @@
               "minLength": 1,
               "maxLength": 87384
             },
-            "recordPolicy": {"type": "integer", "const": 2}
+            "recordPolicy": {"type": "integer", "enum": [2, 3]}
           }
         },
         {
@@ -475,7 +475,8 @@
             },
             "complete": {
               "type": "boolean"
-            }
+            },
+            "zeroPolicy": {"type": "integer", "const": 2}
           }
         },
         {
@@ -590,7 +591,10 @@
               "type": "string",
               "minLength": 88,
               "maxLength": 88
-            }
+            },
+            "accountPolicy": {"type":"integer","const":2},
+            "accountBudgetBase64": {"type":"string","minLength":1,"maxLength":2732},
+            "accountBudgetSignature": {"type":"string","minLength":88,"maxLength":88}
           }
         },
         {
@@ -622,7 +626,8 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 255
-            }
+            },
+            "accountPolicy": {"type":"integer","const":2}
           }
         },
         {
@@ -656,7 +661,8 @@
               "maxLength": 255
             },
             "fixtureRequestDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
-            "preparedRequestDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+            "preparedRequestDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+            "accountPolicy": {"type":"integer","const":2}
           }
         },
         {

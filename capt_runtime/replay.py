@@ -135,12 +135,15 @@ def _apply(state: ReplayState, envelope: Dict[str, Any]) -> None:
 
     if event_type.startswith("ManifestPhase"):
         from .manifest_phase_runtime import validate_context, reduce_event
-        validate_context(current,envelope,state.aggregates.get)
+        validate_context(current,envelope,state.aggregates.get,
+                         [v for k,v in state.aggregates.items() if k.startswith("manifest_phase-")])
         nxt=reduce_event(current,payload)
     elif event_type.startswith("OfflineProbe"):
         from .manifest_probe_runtime import STREAM, reduce_event, validate_context
         if stream_id != STREAM:
             raise IntegrityViolation("offline probe stream mismatch")
+        from .manifest_phase_runtime import deny_r0_overlap
+        deny_r0_overlap(payload,[v for k,v in state.aggregates.items() if k.startswith("manifest_phase-")])
         validate_context(current, envelope, state.aggregates.get, state.versions.get)
         nxt = reduce_event(current, payload)
     elif event_type == "MissionCreated":

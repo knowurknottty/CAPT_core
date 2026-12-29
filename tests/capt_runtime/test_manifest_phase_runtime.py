@@ -11,6 +11,7 @@ from capt_runtime.aggregates.manifest_phase import stream_id
 from capt_runtime.errors import AuthorityViolation
 from capt_runtime.manifest_execution_contract import ManifestDenied,digest
 from capt_runtime.manifest_external_approval import ApprovalContext,ApprovalVerifier,approval_message
+from capt_runtime.manifest_phase_account import AccountBudget
 from capt_runtime.manifest_phase_authority import CAPABILITY,CONDITIONS,SCOPE,OPERATION,commitment
 from capt_runtime.manifest_provider_authority import provider_proof_commitment
 from capt_runtime.manifest_probe_authority import utc_timestamp
@@ -24,12 +25,16 @@ from test_manifest_probe_authority import ISSUED,EXPIRES
 GOV=("governance_kernel","gov-1")
 ACTOR=("execution_plane","exec-cvw")
 
-def provision(store,*,parallel=False,finalizer=False):
+def provision(store,*,parallel=False,finalizer=False,key=None,suffix="",pool_tokens=30,pool_cost=300):
     clock=[ISSUED]
-    key=Ed25519PrivateKey.generate()
+    key=key or Ed25519PrivateKey.generate()
     pub=key.public_key().public_bytes_raw()
     verifier=ApprovalVerifier(trusted_public_key=pub,expected_key_digest=digest(pub))
     i,p,g=intent(),policy(),grant()
+    if suffix:
+        for obj in (i,p,g):
+            for field in ("missionId","taskId","requestId","policyDecisionId","grantId","approvalRequestId","correlationId"):
+                if field in obj:obj[field]+=suffix
     obj=candidate()
     obj.update(phase="P1a",expires_at_epoch=EXPIRES)
     if parallel:obj["calls"][1].update(wave=1,step=1,chain_index=2,parents=[])
@@ -47,22 +52,27 @@ def provision(store,*,parallel=False,finalizer=False):
              maxUses=9,externalCommitments=bindings,validFrom=g["issuedAt"])
     svc=RuntimeService(store,manifest_phase_verifier=verifier,manifest_phase_commit=COMMIT,
                        manifest_phase_clock=lambda:clock[0])
-    svc.create_mission_with_approval(i,meta("create-phase","human","captain"))
+    svc.create_mission_with_approval(i,meta("create-phase"+suffix,"human","captain"))
     svc.submit_human_approval_decision({"schemaVersion":"1.0.0","requestId":i["requestId"],"decision":"approve",
         "operatorId":"captain","decidedAt":"2026-09-28T03:00:05Z","note":"Synthetic only",
-        "idempotencyKey":"phase-fixture-approval","correlationId":i["correlationId"],"sessionId":"fixture"},
-        meta("decide-phase","human","captain"),now="2026-09-28T03:00:05Z")
-    svc.evaluate_policy(p,meta("policy-phase",*GOV))
-    return svc,clock,i,g,dict(manifest_raw=raw,schedule=SCHEDULE,call_list=CALL_LIST,
+        "idempotencyKey":"phase-fixture-approval"+suffix,"correlationId":i["correlationId"],"sessionId":"fixture"},
+        meta("decide-phase"+suffix,"human","captain"),now="2026-09-28T03:00:05Z")
+    svc.evaluate_policy(p,meta("policy-phase"+suffix,*GOV))
+    budget=AccountBudget("synthetic-pool",account,H,digest(pub),pool_tokens,pool_cost)
+    budget_sig=base64.b64encode(key.sign(budget.message())).decode()
+    return svc,clock,i,g,dict(account_budget=budget,account_budget_signature=budget_sig,manifest_raw=raw,schedule=SCHEDULE,call_list=CALL_LIST,
                              signature=signature,account_id=account)
 
-def issue(svc,i,g,opts):
-    return svc.issue_manifest_phase_grant(i["requestId"],g,grant_meta("phase-grant",g,"fixture-use"),
-                                         use_id="fixture-use",**opts)
+def issue(svc,i,g,opts,suffix=""):
+    from capt_runtime import commands
+    metadata=grant_meta("phase-grant"+suffix,g,"fixture-use"+suffix)
+    metadata["operationFingerprint"]=commands.fingerprint("issue_grant_from_human_approval",{"requestId":i["requestId"],"grant":g,"useId":"fixture-use"+suffix})
+    return svc.issue_manifest_phase_grant(i["requestId"],g,metadata,
+                                         use_id="fixture-use"+suffix,**{k:v for k,v in opts.items() if k not in {"account_budget","account_budget_signature"}})
 
-def attach(svc,g,opts):
+def attach(svc,g,opts,suffix=""):
     rt=svc.manifest_phase_runtime()
-    rt.attach(grant_id=g["grantId"],actor_id=ACTOR[1],actor=GOV,command_id="phase-attach",**opts)
+    rt.attach(grant_id=g["grantId"],actor_id=ACTOR[1],actor=GOV,command_id="phase-attach"+suffix,**opts)
     return rt
 
 def test_signed_transfer_and_scope():
@@ -550,7 +560,7 @@ def test_storage_rejects_forged_phase_projection_atomically():
     with closing(EventStore(":memory:")) as store:
         svc,clock,i,g,opts=provision(store);issue(svc,i,g,opts);rt=attach(svc,g,opts)
         gid=g["grantId"];sid=stream_id(gid);before=store.require_state(sid)
-        event=dict(eventType="ManifestPhaseReserved",grantId=gid,attemptId="c1",nowEpoch=clock[0])
+        event=dict(eventType="ManifestPhaseReserved",grantId=gid,attemptId="c1",nowEpoch=clock[0],accountPolicy=2)
         stamp=utc_timestamp(clock[0])
         meta=commands.command("forged-phase","forged-phase",commands.fingerprint("manifest_phase_reserve",event),
                               "manhattan-offline-phase",ACTOR[1],ACTOR[0],stamp)

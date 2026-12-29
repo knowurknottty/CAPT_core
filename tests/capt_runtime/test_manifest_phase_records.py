@@ -41,7 +41,9 @@ def lookup(rt,store,gid,sid,raw,cmd):
     ({"total_cost":1e-30},"failed",100),
     ({"total_cost":0.000001},"failed",10000),
     ({"native_tokens_reasoning":None},"started",100),
-    ({"native_tokens_prompt":1},"started",100),
+    ({"native_tokens_prompt":1},"refused_zero_proven",0),
+    ({"native_tokens_prompt":70},"refused_zero_proven",0),
+    ({"native_tokens_prompt":None},"refused_zero_proven",0),
     ({"id":"gen-other"},"started",100),
 ])
 def test_record_evidence(fields,state,cost):
@@ -108,3 +110,28 @@ def test_cannot_forge_lookup_observation():
             rt._apply({"eventType":"ManifestPhaseRecordLookupObserved","grantId":gid,
                 "attemptId":"c1","responseBase64":"","complete":True,"lastStart":clock[0]},ACTOR,"forge")
         assert store.head_sequence()==head
+
+@pytest.mark.parametrize("first,second,ending",[
+    (None,1,"wire_complete"),(1,None,"wire_complete"),(1,0,"indeterminate"),
+])
+def test_usage_optional_reasoning_metadata(first,second,ending):
+    with closing(EventStore(":memory:")) as store:
+        svc,clock,i,g,opts=provision(store)
+        issue(svc,i,g,opts);rt=attach(svc,g,opts);gid=g["grantId"];sid=stream_id(gid)
+        rt.reserve(gid,"c1",actor=ACTOR,command_id="reserve")
+        m=project(store.require_state(sid))
+        identity={"id":"gen-usage-details","model":m.model,"provider":m.endpoint}
+        raw=frame({**identity,"choices":[{"delta":{"content":"x"},"finish_reason":None}]})
+        raw+=frame({**identity,"choices":[{"delta":{},"finish_reason":"stop"}]})
+        for detail in (first,second):
+            usage={"prompt_tokens":2,"completion_tokens":2,"total_tokens":4,"cost":0}
+            if detail is not None:usage["completion_tokens_details"]={"reasoning_tokens":detail}
+            raw+=frame({**identity,"choices":[],"usage":usage})
+        raw+=b"data: [DONE]\n\n"
+        peer=Peer([raw])
+        try:result=rt.execute_offline_fixture(gid,"c1",transport=peer.transport,actor=ACTOR,command_id="wire")
+        finally:peer.close()
+        assert result["ending"]==ending
+        s=store.require_state(sid)
+        assert s["liability"]=={"tokens":10,"cost_units":100}
+        assert full_replay(store).aggregates[sid]==s

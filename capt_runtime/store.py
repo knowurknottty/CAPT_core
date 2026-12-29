@@ -587,6 +587,8 @@ class EventStore(object):
                     and append.kind == KIND_STREAM and envelope["eventType"] in EVENTS
                     and envelope["payload"]["eventType"] == envelope["eventType"]):
                 raise IntegrityViolation("offline probe event/stream mismatch")
+            from .manifest_phase_runtime import deny_r0_overlap,account_states
+            deny_r0_overlap(envelope["payload"],account_states(self))
             current = self.load_state(STREAM)
             validate_context(current, envelope, self.load_state, self.aggregate_version)
             expected = reduce_event(current, envelope["payload"])
@@ -595,7 +597,7 @@ class EventStore(object):
 
         # P1a/P1b/P2 share the same pure reducer in replay and insertion.
         # Never accept a caller-computed projection at the storage boundary.
-        from .manifest_phase_runtime import validate_context as phase_context
+        from .manifest_phase_runtime import validate_context as phase_context,account_states,ACCOUNT_ACTIVE
         from .aggregates.manifest_phase import (EVENTS as PHASE_EVENTS,
             KIND_STREAM as PHASE_KIND, stream_id as phase_stream, reduce_event as phase_reduce)
         phase_relevant = (append.stream_id.startswith("manifest_phase-")
@@ -620,7 +622,7 @@ class EventStore(object):
                     payload["grantId"],payload["attemptId"]) in observations:
                 raise IntegrityViolation("manifest phase has an active prompt owner")
             if ((typ=="ManifestPhaseStarted" and "preparedRequestDigest" in payload) or
-                    (typ in {"ManifestPhaseWireChunk","ManifestPhaseWireClosed"} and payload.get("recordPolicy")==2)):
+                    (typ in {"ManifestPhaseWireChunk","ManifestPhaseWireClosed"} and payload.get("recordPolicy") in {2,3})):
                 from .offline_probe_pipe import OfflinePipe
                 if type(owners.get((payload["grantId"],payload["attemptId"]))) is not OfflinePipe:
                     raise IntegrityViolation("prepared request requires transport owner")
@@ -633,7 +635,9 @@ class EventStore(object):
             if typ=="ManifestPhaseRecordWaitExpired" and (payload["grantId"],payload["attemptId"]) in observations:
                 raise IntegrityViolation("manifest record lookup is active")
             current = self.load_state(append.stream_id)
-            phase_context(current, envelope, self.load_state)
+            if typ in ACCOUNT_ACTIVE and payload.get("accountPolicy")!=2:
+                raise IntegrityViolation("manifest phase account policy required")
+            phase_context(current, envelope, self.load_state, account_states(self))
             if phase_reduce(current, envelope["payload"]) != append.state:
                 raise IntegrityViolation("manifest phase state does not follow event")
 

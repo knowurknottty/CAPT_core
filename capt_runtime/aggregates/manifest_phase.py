@@ -255,9 +255,10 @@ def reduce_event(current,event):
                  and i not in s.get("wireCandidates",{}),"MEA_PHASE_WIRE_STATE")
         c=m.calls[m.attempts[i]]
         if typ=="ManifestPhaseWireChunk":
+            if event.get("recordPolicy")==3:wires[i]["usagePolicy"]=2
             wires[i]=wire.ingest(wires[i],decode(event["dataBase64"]),event["sequence"])
             observed=wires[i]
-            if event.get("recordPolicy")==2 and observed["terminal"]=="error":
+            if event.get("recordPolicy") in {2,3} and observed["terminal"]=="error":
                 s.setdefault("errorEpochs",{}).setdefault(i,now)
             if (observed["unboundedUsage"] or (observed["observedTokens"] or 0)>c.token_limit
                     or (observed["observedCostUnits"] or 0)>c.max_cost_units):
@@ -310,9 +311,9 @@ def reduce_event(current,event):
                 if r.output_positive or (r.cost_units or 0)>0:
                     # Native counts are not charter counts. Retain token hold.
                     resolve_record(s,records,i,now,"failed",r.evidence_digest,cost=cost)
-                elif r.zero_proven and r.native_prompt==0 and not (s["wires"][i]["observedTokens"] or 0):
-                    # Explicitly synthetic lane: zero prompt is additionally
-                    # required before releasing the charter-token reservation.
+                elif r.zero_proven and (event.get("zeroPolicy")==2 or r.native_prompt==0) and not (s["wires"][i]["observedTokens"] or 0):
+                    # C7 policy 2: native prompt count is evidence, not output.
+                    # Policy 1 is retained for previously written records.
                     resolve_record(s,records,i,now,"refused_zero_proven",r.evidence_digest,cost=0,tokens=0)
     elif typ=="ManifestPhaseArtifactShapeObserved":
         i=event["attemptId"]

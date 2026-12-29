@@ -4,7 +4,7 @@
 // regenerate:     python3 contracts/tools/generate.py
 // drift check:    python3 contracts/tools/check_drift.py
 // schema version: 1.0.0
-// source digest:  sha256:5dbea6aad6618bc72de75c8b4f15251947dc8c180b8e8e19f6802e47894e4ee3
+// source digest:  sha256:ea74a56d68b0f88b086706b6e06f34cda98afcecb46147667f33e7d61acc8f46
 //
 // The JSON Schema source is normative (ADR-0101). Edits made here are
 // erased on the next generation and will fail the CI drift check.
@@ -2035,6 +2035,9 @@ export interface ManifestPhaseAttachedPayload {
   readonly runningCommit: string;
   readonly scheduleBase64: string;
   readonly signature: string;
+  readonly accountBudgetBase64?: string;
+  readonly accountBudgetSignature?: string;
+  readonly accountPolicy?: number;
 }
 
 /** ManifestPhaseClosedPayload */
@@ -2090,6 +2093,7 @@ export interface ManifestPhaseRecordLookupObservedPayload {
   readonly lastStart: number;
   readonly nowEpoch: number;
   readonly responseBase64: string;
+  readonly zeroPolicy?: number;
 }
 
 /** ManifestPhaseRecordLookupStartedPayload */
@@ -2131,6 +2135,7 @@ export interface ManifestPhaseReservedPayload {
   readonly eventType: "ManifestPhaseReserved";
   readonly grantId: string;
   readonly nowEpoch: number;
+  readonly accountPolicy?: number;
 }
 
 /** ManifestPhaseRowStoppedPayload */
@@ -2147,6 +2152,7 @@ export interface ManifestPhaseStartedPayload {
   readonly eventType: "ManifestPhaseStarted";
   readonly grantId: string;
   readonly nowEpoch: number;
+  readonly accountPolicy?: number;
   readonly fixtureRequestDigest?: string;
   readonly preparedRequestDigest?: string;
 }
