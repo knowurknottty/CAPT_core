@@ -284,7 +284,7 @@ class ManifestPhaseRuntime:
         return self._apply(dict(eventType="ManifestPhasePaused",grantId=grant_id),actor,command_id)
 
     def recover(self,grant_id,*,actor,command_id):
-        return self._apply(dict(eventType="ManifestPhaseRecovered",grantId=grant_id,recoveryPolicy=6),actor,command_id)
+        return self._apply(dict(eventType="ManifestPhaseRecovered",grantId=grant_id,recoveryPolicy=7),actor,command_id)
 
     def prepare_prompt(self,grant_id,attempt_id,*,task_text,covered,actor,command_id):
         """Prepare exact provider-shaped bytes, but do not send them."""
@@ -436,6 +436,7 @@ class ManifestPhaseRuntime:
                 try:
                     proof=transport.finish();response=transport.response()
                     h=response.read_head(clock=self.clock)
+                except TimeoutError:fault="deadline" if time.monotonic()>=deadline else "connection_lost"
                 except (ManifestDenied,OSError,http.client.HTTPException):fault="connection_lost"
             if fault is None:
                 observe(dict(eventType="ManifestPhaseHTTPHeadObserved",grantId=g,attemptId=i,
@@ -446,9 +447,13 @@ class ManifestPhaseRuntime:
                 else:
                     sequence=0
                     while True:
+                        # C7: a passed deadline fails the call; a broken body is a
+                        # lost connection. Neither undoes a complete answer.
                         try:raw=response.read_chunk()
+                        except TimeoutError:
+                            fault="deadline" if time.monotonic()>=deadline else "connection_lost";break
                         except (ManifestDenied,OSError,http.client.HTTPException):
-                            fault="wire_bound";break
+                            fault="connection_lost";break
                         if not raw:complete=True;break
                         state=self.store.require_state(stream_id(g))["wires"][i]
                         if state["terminal"] is not None:
@@ -461,7 +466,7 @@ class ManifestPhaseRuntime:
         finally:
             if response is not None:response.close()
         observe(dict(eventType="ManifestPhaseWireClosed",grantId=g,attemptId=i,fault=fault,
-                     endingPolicy=2,accountingPolicy=2,recordPolicy=2,httpComplete=complete,recordBindingPolicy=2,
+                     endingPolicy=2,accountingPolicy=2,recordPolicy=2,httpComplete=complete,httpEndingPolicy=2,recordBindingPolicy=2,
                      **({"httpErrorBase64":encode(error)} if error is not None else {})),"-close")
         candidate=self.store.require_state(stream_id(g))["wireCandidates"][i]
         if candidate["ending"]=="wire_complete":

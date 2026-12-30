@@ -102,8 +102,8 @@ def test_https_dispatch(tmp_path,case,monkeypatch):
             assert s["wires"][i]["terminal"]=="done" and i not in s.get("wireCandidates",{})
             rt.recover(r.grant_id,actor=GOV,command_id="recover-http")
             s=store.require_state(sid)
-            assert s["wireCandidates"][i]["ending"]=="indeterminate"
-            assert s["wireCandidates"][i]["reason"]=="http_close_not_durable"
+            assert s["wireCandidates"][i]["ending"]=="wire_complete"  # C7: finish and usage were saved
+            assert s["attempts"][i]["state"]=="started"
             assert s["httpClosures"][i]["recovered"] and s["liability"]=={"tokens":10,"cost_units":100}
             assert full_replay(store).aggregates[sid]==s
             return
@@ -116,7 +116,7 @@ def test_https_dispatch(tmp_path,case,monkeypatch):
             assert receipt["requestProof"]["tlsHost"]=="fixture.invalid"
         else:assert i not in s.get("httpHeads",{})
         assert s["httpClosures"][i]["complete"]==(case not in {"truncated","trailing","framing"})
-        if case=="success":assert result["ending"]=="wire_complete"
+        if case in {"success","truncated"}:assert result["ending"]=="wire_complete"
         else:
             assert result["ending"]==("failed" if case.startswith("terminal_") and case not in {"terminal_after_close","terminal_header_only"} else "indeterminate")
             assert s["liability"]=={"tokens":10,"cost_units":100}

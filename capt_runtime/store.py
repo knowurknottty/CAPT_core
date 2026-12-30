@@ -650,6 +650,10 @@ class EventStore(object):
                 raise IntegrityViolation("manifest phase lineage policy required")
             if typ in GENERATION_OBSERVATIONS and "generationConflicts" not in payload:
                 raise IntegrityViolation("manifest generation conflict observation required")
+            if typ=="ManifestPhaseRecovered" and payload.get("recoveryPolicy")!=7:
+                raise IntegrityViolation("manifest phase current recovery policy required")
+            if typ=="ManifestPhaseWireClosed" and "httpComplete" in payload and payload.get("httpEndingPolicy")!=2:
+                raise IntegrityViolation("manifest phase current HTTP ending policy required")
             phase_context(current, envelope, self.load_state, account_states(self))
             if phase_reduce(current, envelope["payload"]) != append.state:
                 raise IntegrityViolation("manifest phase state does not follow event")

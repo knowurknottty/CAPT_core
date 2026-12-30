@@ -429,6 +429,9 @@ def reduce_event(current,event):
             candidate=wire.conclude(wires[i],m,c,fault=event["fault"],ending_policy=event.get("endingPolicy",1))
             if is_http:
                 _require(type(event.get("httpComplete")) is bool,"MEA_HTTP_CLOSE")
+                # Policy 2 (C7): finish and full usage arrived in time, so an
+                # untidy end of the HTTP body stays a recorded observation.
+                _require(type(event.get("httpEndingPolicy",1)) is int and event.get("httpEndingPolicy",1) in {1,2},"MEA_HTTP_CLOSE")
                 complete=event["httpComplete"]
                 error=decode(event["httpErrorBase64"]) if "httpErrorBase64" in event else None
                 _require((error is None or (head is not None and head["status"]!=200 and len(error)<=ERROR_BODY_LIMIT))
@@ -445,7 +448,7 @@ def reduce_event(current,event):
                         s.setdefault("errorEpochs",{})[i]=head["observed_epoch"]
                     candidate=wire.WireCandidate("indeterminate",reason,None,None,head["generation_id"],
                         digest(error) if error is not None else None,None,None,stop)
-                elif not complete and candidate.ending=="wire_complete":
+                elif not complete and event.get("httpEndingPolicy",1)==1 and candidate.ending=="wire_complete":
                     candidate=wire.WireCandidate("indeterminate","http_incomplete",None,None,candidate.generation_id,
                         candidate.evidence_digest,None,None,candidate.stop_phase)
                 elif head is not None and head["generation_id"] is not None and candidate.generation_id is not None and head["generation_id"]!=candidate.generation_id:
@@ -701,15 +704,15 @@ def reduce_event(current,event):
         # No external observation is accepted. Evidence is mechanically
         # derived from the prior durable attempt state, not caller testimony.
         policy=event.get("recoveryPolicy",1)
-        _require(type(policy) is int and policy in {1,2,3,4,5,6},"MEA_PHASE_RECOVERY_POLICY")
+        _require(type(policy) is int and policy in {1,2,3,4,5,6,7},"MEA_PHASE_RECOVERY_POLICY")
         # Policy 2 preserves a durably closed complete wire for the local
         # validator/checker. It is NOT success and does not release liability.
         # Policy 1 remains available only for historical replay.
-        pending={i for i,a in records.items() if policy in {2,3,4,5,6} and a.state=="started"
+        pending={i for i,a in records.items() if policy in {2,3,4,5,6,7} and a.state=="started"
                  and s.get("wireCandidates",{}).get(i,{}).get("ending")=="wire_complete"}
         _require(not s["paused"] or any(a.state in OPEN and i not in pending
-                     for i,a in records.items()) or any(i in conflicts and a.state=="started" for i,a in records.items()) or (policy in {5,6} and any(w["inFlight"] for w in s.get("recordWaits",{}).values())),"MEA_PHASE_RECOVERED")
-        if policy in {5,6}:
+                     for i,a in records.items()) or any(i in conflicts and a.state=="started" for i,a in records.items()) or (policy in {5,6,7} and any(w["inFlight"] for w in s.get("recordWaits",{}).values())),"MEA_PHASE_RECOVERED")
+        if policy in {5,6,7}:
             for i,w in s.get("recordWaits",{}).items():
                 if records[i].state!="started" or w["ending"] is not None:continue
                 if now>=w["cutoffEpoch"]:
@@ -719,13 +722,22 @@ def reduce_event(current,event):
                         w["observations"].append({"epoch":now,"status":"abandoned"})
                         w["inFlight"]=False
                     pending.add(i)
-        if policy in {3,4,5,6}:
+        if policy in {3,4,5,6,7}:
             # Reconstruct a missing close from already durable wire only. A
             # complete answer remains pending, even if the transport died.
             for i,a in records.items():
                 if a.state!="started" or i not in wires or i in s.get("wireCandidates",{}): continue
                 candidate=wire.conclude(wires[i],m,m.calls[m.attempts[i]],fault="worker_lost")
-                if policy==6 and i in s.get("httpRequests",{}):
+                http_head=s.get("httpHeads",{}).get(i,{}).get("head")
+                kept=(policy==7 and http_head is not None and http_head["status"]==200
+                      and candidate.ending=="wire_complete"
+                      and (http_head["generation_id"] is None or candidate.generation_id is None
+                           or http_head["generation_id"]==candidate.generation_id))
+                if kept:
+                    # C7: the saved bytes hold finish and full usage. The lost
+                    # close is recorded; the answer is judged as usual.
+                    s.setdefault("httpClosures",{})[i]={"complete":False,"errorBase64":None,"recovered":True}
+                elif policy in {6,7} and i in s.get("httpRequests",{}):
                     # SSE terminal/usage cannot prove HTTP framing completed.
                     # On missing durable HTTP closure, never reconstruct a
                     # scientific artifact or a zero-reissuable disposition.
@@ -737,7 +749,7 @@ def reduce_event(current,event):
                     s.setdefault("httpClosures",{})[i]={"complete":False,"errorBase64":None,"recovered":True}
                     if candidate.stop_phase:s.update(paused=True,pauseReason=s["pauseReason"] or candidate.reason)
                 s.setdefault("wireCandidates",{})[i]=asdict(candidate)
-                if candidate.ending=="wire_complete" or (policy in {5,6} and record_wait(s,i,candidate,now)):
+                if candidate.ending=="wire_complete" or (policy in {5,6,7} and record_wait(s,i,candidate,now)):
                     if i in s.get("recordWaits",{}) and now>=s["recordWaits"][i]["cutoffEpoch"]:
                         resolve_record(s,records,i,now,"indeterminate",digest(canonical_json(s["recordWaits"][i]).encode()))
                     else:pending.add(i)

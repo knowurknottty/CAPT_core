@@ -4,7 +4,7 @@
 # regenerate:     python3 contracts/tools/generate.py
 # drift check:    python3 contracts/tools/check_drift.py
 # schema version: 1.0.0
-# source digest:  sha256:662dd99d485cce1ac4d0e8149681ff4e3b07ee183a46f62b2a34f6a22f409309
+# source digest:  sha256:d7820b91ff69ec9b75e0bdba29976d57365cc929ba777238112208a4b8ec7bbf
 #
 # The JSON Schema source is normative (ADR-0101). Edits made here are
 # erased on the next generation and will fail the CI drift check.
@@ -2404,6 +2404,7 @@ class ManifestPhaseWireClosedPayload(object):
     endingPolicy: Optional[int] = None
     generationConflicts: List[str] = field(default_factory=list)
     httpComplete: Optional[bool] = None
+    httpEndingPolicy: Optional[int] = None
     httpErrorBase64: Optional[str] = None
     recordBindingPolicy: Optional[int] = None
     recordPolicy: Optional[int] = None
