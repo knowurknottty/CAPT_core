@@ -271,6 +271,21 @@ def complete_usage(w):
             and w["usage"] is not None and w["usage"]["cost"] is not None)
 
 
+def _reported_charge(w):
+    """Streamed tokens and cost that may replace the full hold, else None.
+
+    A cut-off call ends as failed and gets no native record lookup, so an
+    untrustworthy report would stay in the account for good. Zero input,
+    counters that contradict received output, and zero cost prove nothing.
+    """
+    u = w["usage"]
+    if (u is None or u["prompt"] == 0
+            or (w["contentBytes"] or w["reasoningBytes"]) and u["completion"] == 0
+            or w["contentBytes"] and u.get("reasoning") == u["completion"]):
+        return None, None
+    return u["total"], u["cost"] or None
+
+
 def decision(w, manifest, call, fault=None):
     """Derive scores and accounting from persisted parser state, not callback claims."""
     evidence = w["chain"] if w["sequence"] else None
@@ -294,17 +309,18 @@ def decision(w, manifest, call, fault=None):
     if w["terminal"] != "done" and not complete_usage(w):
         return "indeterminate", None, None, evidence, "wire_malformed"
     u = w["usage"]
+    tokens, cost = _reported_charge(w)
     if w["finish"] not in {"stop", "length"}:
         positive = (w["contentBytes"] or w["reasoningBytes"] or
                     (w["observedTokens"] or 0) or (w["observedCostUnits"] or 0))
         if w["finish"] is not None:
-            return "failed", u["total"] if u and positive else None, u["cost"] if u and positive else None, evidence, "provider_cutoff"
+            return "failed", tokens if positive else None, cost if positive else None, evidence, "provider_cutoff"
         return "indeterminate", None, None, evidence, "wire_malformed"
     if w["finish"] == "length" and u is not None and u["completion"] < call.generated_tokens:
-        return "failed", u["total"], u["cost"], evidence, "cutoff_below_limit"
+        return "failed", tokens, cost, evidence, "cutoff_below_limit"
     if ((w["model"] is not None and w["model"] not in manifest["accepted_model_names"])
             or (w["provider"] is not None and w["provider"] not in manifest["accepted_provider_names"])):
-        return "failed", u["total"] if u else None, u["cost"] if u else None, evidence, "route_mismatch"
+        return "failed", tokens, cost, evidence, "route_mismatch"
     if u is None or u["cost"] is None:
         return "failed", u["total"] if u else None, None, evidence, "unknown_usage"
     if u["prompt"] == 0:
